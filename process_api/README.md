@@ -158,82 +158,56 @@ values are errors. There is no global PDF normalization hook.
 
 ## Check a sampler
 
-[check_sampler.py](check_sampler.py) exercises a process sampler without a
-GammaBoard server or database. The checker environment needs NumPy and the SDK;
-`pip install ./process_api/python` installs both. An executable worker still uses
-its own interpreter and installed dependencies.
-
-Use the same command, working directory and constructor arguments as the run card:
+[check_sampler.py](check_sampler.py) checks the process protocol and checkpoint
+lifecycle without a GammaBoard server or database. Install NumPy and the SDK in
+the checker environment (`pip install ./process_api/python`). Executable workers
+use their own interpreter and dependencies.
 
 ```bash
-python -B process_api/check_sampler.py "/path/to/venv/bin/my-sampler" \
-  --init-args '{"seed": 42, "save_path": "/tmp/gammaboard-sampler-check"}'
+python -B process_api/check_sampler.py /path/to/sampler --init-args @source.json
 
-python -B process_api/check_sampler.py \
-  --command '["/path/to/venv/bin/python", "-u", "worker.py"]' \
-  --cwd /path/to/worker
+# Optional stage handoff; {} enables it without destination arguments.
+python -B process_api/check_sampler.py /path/to/sampler --init-args @source.json \
+  --stage-init-args @destination.json
 ```
 
-For development, `module:Class` or `/path/module.py:Class` uses the checker's
-interpreter and SDK; imports happen in child processes. Use disposable sampler
-output paths: the checker creates no runs, database records or persistent reports,
-but your sampler can create or modify its own files.
+Use `--command '["/path/to/python", "worker.py"]'` for an argument array and
+`--cwd` for the worker directory. Python `module:Class` and `/path/module.py:Class`
+are also accepted, using the checker's interpreter and SDK.
 
-The required checks cover bounded generation, shutdown, JSON snapshots, recovery
-without a commit notice, preservation of a committed snapshot after a failed save,
-and pending-feedback recovery for training samplers. Other checks exercise commit
-notifications, PDFs/masses, diagnostics, stage handoff and optional toy statistics.
-Recovery scenarios use separate sequential worker processes, avoiding simultaneous
-copies of a GPU model. Database commit notifications are simulated; PostgreSQL
-transaction behavior is not tested here.
+Arguments and snapshots are passed unchanged. Only one fresh source is created;
+subsequent processes restore checkpoints, sequentially. Stage handoff receives the
+checkpoint's original arguments as `source_args` and exactly `--stage-init-args`
+as `init_args`, without merging them. The sampler decides how to inherit settings.
+
+Checks cover generation, synthetic FIFO training feedback, restoration (including
+pending feedback), failed saves, missed/duplicate commit notices, and available
+probability/output callbacks. Commit events are simulated, not database tests.
+No unit-cube support, sampling algorithm, batch size, or training quality is assumed.
 
 | Option | Purpose |
 | --- | --- |
-| `--init-args JSON`, `--domain JSON`, `--evaluator-metadata JSON` | Match the run's inputs; each also accepts `@file` |
-| `--stage-init-args JSON` | Override fresh-stage constructor arguments |
-| `--require-stratified` | Require complete stratum-prefix masses; the default domain has two strata |
-| `--extra-domains` | Also exercise discrete-only, mixed and ragged domains |
-| `--feedback` | Choose `positive`, `zero`, or `signed` toy training feedback |
-| `--statistics` | Check PDF/weight consistency and toy integrals for frozen inference, including stratified domains |
-| `--max-samples`, `--max-calls`, `--batch-sizes` | Bound the test trajectories; default maximum is 128 samples per trajectory |
-| `--timeout`, `--time-limit` | Per-RPC and total time limits; defaults are 60 and 300 seconds |
-| `--rtol`, `--atol` | Explicit replay tolerances; defaults require exact replay |
+| `--init-args`, `--domain`, `--evaluator-metadata` | JSON or `@file`; defaults are `{}`, two continuous dimensions, and `{}` |
+| `--stage-init-args` | Enable handoff with exact destination arguments; omitted means skip |
+| `--compare-replay`, `--rtol`, `--atol` | Opt into numerical continuation comparisons; tolerances default to zero |
+| `--require-stratified` | Require complete prefix masses in an explicitly supplied stratum domain |
+| `--feedback` | Synthetic `positive` (default), `zero`, or `signed` training values |
+| `--max-samples`, `--max-calls`, `--batch-sizes` | Bound each trajectory; defaults are 128, 64, and `1,7,3,16` |
+| `--timeout`, `--time-limit` | Per-RPC and total seconds; defaults are 60 and 300 |
 
-The ordinary toy check integrates `1` on a rectangular unit domain. With strata,
-it splits the first continuous coordinate into equal intervals, one per prefix
-in domain order, and integrates both `1` and `x[0] - 1/2`. For two strata and no
-integrand discrete axes, the signed contributions are `-1/8` and `+1/8`. Multiple
-stratum dimensions and ragged prefixes work when every prefix has the same
-rectangular integrand domain. Remaining discrete axes use counting measure.
+The summary separates required, conditional, and optional checks. Unavailable
+optional features are `SKIP`; unexercised checks are `INCONCLUSIVE`, not passes.
+Without `--compare-replay`, recovery checks establish that checkpoints load and
+continuations obey the protocol, not that numerical samples match. The checker
+does not test normalization or statistical independence.
 
-The stratified check queries exact prefix masses `p_k`, masks points outside their
-intended interval, retains zeros, and averages `p_k * weight * masked_value` over
-each stratum's attempted draws. It checks each contribution and the combined
-estimate against the exact integrals; combined variance is the sum of the
-per-stratum variances. This exercises probability weighting and prevents signed
-cancellation from hiding wrong contributions.
+The checker creates no GammaBoard records or persistent reports. **Your sampler
+may create or modify artifacts.** Supply appropriate source/destination paths in
+your own arguments and clean up those artifacts yourself; the checker never
+rewrites paths or manages files referenced by snapshots.
 
-Use frozen inference with continuous coordinates in `[0,1]` and proposal support
-covering each intended toy interval. The check needs at least 32 attempts and two
-matches **per stratum** (32 total draws without strata). For example:
-
-```bash
-python -B process_api/check_sampler.py "/path/to/venv/bin/my-sampler" \
-  --require-stratified --statistics --max-samples 1024 --max-calls 128
-```
-
-Training draws, unavailable masses, unsupported domains, or insufficient coverage
-leave the numerical check inconclusive. A discrepancy beyond six estimated
-standard errors also reports inconclusive and needs investigation. These smoke
-checks do not certify normalization, independence or statistical coverage.
-
-Unavailable optional operations are **SKIP**; invalid responses are **FAIL**.
-**INCONCLUSIVE** means a check could not establish its result and is not a pass.
-Exit codes are `0` for required checks passed, `1` for a failed check, `2` for
-invalid setup or an inconclusive required check, and `130` for interruption.
-Optional inconclusive results do not fail the run. Over RPC the checker cannot
-distinguish a successful no-op from a custom optional implementation; class mode
-can skip inherited defaults. See `--help` for all options.
+Exit codes: `0` required checks passed, `1` a check failed, `2` invalid setup or an
+inconclusive required check, `130` interrupted.
 
 ## Working examples
 

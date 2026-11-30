@@ -258,45 +258,134 @@ class NoMass(UniformSampler):
         return None
 
 
-class NonuniformSampler(UniformSampler):
-    """Known density 2*x on the first continuous axis, with optional bad weights."""
-
-    def point(self, node):
-        discrete, continuous, weight = super().point(node)
-        # Transform only once, after walking a possibly nested domain.
-        if node is self.domain:
-            continuous[0] = math.sqrt(continuous[0])
-            weight *= self.extra.get("weight_scale", 1) / (2 * continuous[0])
-        return discrete, continuous, weight
-
-    def pdf(self, xs_discrete, xs_continuous):
-        return super().pdf(xs_discrete, xs_continuous) * np.array(
-            [2 * row[0] for row in xs_continuous]
-        )
-
-
-class ScriptedStrataSampler(UniformSampler):
-    """Fixed draws for an exact accounting oracle, not an independent sampler."""
+class CorrelatedSampler(UniformSampler):
+    """Valid protocol, without unit-cube support or weight/PDF reciprocity."""
 
     def generate(self, max_samples):
-        batch = super().generate(max_samples)
-        if not isinstance(batch, SampleBatch):
-            return batch
-        n = len(batch.weights)
-        indices = np.arange(self.generated - n, self.generated)
-        labels = (indices % 4 != 0).astype(int)
-        xs = np.where(indices % 8 < 4, 0.25, 0.75)
-        if self.extra.get("miss_only"):
-            xs = np.where(labels == 0, 0.75, 0.25)
-        batch.xs_discrete[:, 0] = labels
-        batch.xs_continuous[:, 0] = xs
-        batch.weights[:] = np.where(labels == 0, 4.0, 4.0 / 3)
-        batch.weights *= self.extra.get("weight_scale", 1)
+        batch = super().generate(min(max_samples, 1))
+        if isinstance(batch, SampleBatch):
+            batch.xs_continuous[:] = 42.0
+            batch.weights[:] = 7.0
         return batch
 
-    def discrete_mass(self, subspaces):
-        p = self.extra.get("reported_p", 0.25)
-        return [1.0 if not q else (p if q[0] == 0 else 1 - p) for q in subspaces]
+
+class DelayedSampler(UniformSampler):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.ready = False
+
+    def generate(self, max_samples):
+        if not self.ready:
+            self.ready = True
+            return GenerationStatus.WAITING
+        return super().generate(max_samples)
+
+
+class OpaqueArgsSampler(UniformSampler):
+    """The source config must not leak into destination init_args."""
+
+    @classmethod
+    def from_stage(
+        cls, *, source_state, source_args, init_args, domain, evaluator_metadata
+    ):
+        assert source_args == {
+            "seed": 91,
+            "save_path": None,
+            "private": {"setting": [1, 2]},
+        }
+        assert init_args in ({}, {"private": {"destination": True}})
+        return cls(domain=domain, evaluator_metadata=evaluator_metadata, **init_args)
+
+
+class ArtifactSampler(UniformSampler):
+    """One fresh construction per directory; latest-commit retention only.
+
+    Unacknowledged candidates disappear on the next sampling call. This catches
+    lost-notice simulations that continue the original worker instead of exiting.
+    """
+
+    def __init__(self, *, artifact_store, _restoring=False, **kwargs):
+        super().__init__(**kwargs)
+        self.root = Path(artifact_store)
+        self.root.mkdir(parents=True, exist_ok=True)
+        if not _restoring:
+            with (self.root / "fresh.marker").open("x") as marker:
+                marker.write("fresh")
+        self.active = None
+        self.candidate = None
+
+    def snapshot(self):
+        self.cleanup_candidate()
+        self.candidate = self.root / (uuid.uuid4().hex + ".json")
+        self.candidate.write_text(json.dumps(self.state()))
+        return {"opaque_resource": str(self.candidate)}
+
+    def cleanup_candidate(self):
+        if self.candidate is not None:
+            self.candidate.unlink()
+            self.candidate = None
+
+    def generate(self, max_samples):
+        self.cleanup_candidate()
+        return super().generate(max_samples)
+
+    def feedback(self, feedback):
+        self.cleanup_candidate()
+        super().feedback(feedback)
+
+    def checkpoint_committed(self, *, snapshot):
+        new = Path(snapshot["opaque_resource"])
+        if self.active and self.active != new:
+            self.active.unlink()
+        self.active = new
+        self.candidate = None
+
+    @classmethod
+    def from_snapshot(cls, *, snapshot, domain, init_args, evaluator_metadata):
+        state = json.loads(Path(snapshot["opaque_resource"]).read_text())
+        result = cls(
+            domain=domain,
+            evaluator_metadata=evaluator_metadata,
+            _restoring=True,
+            **init_args,
+        )
+        rng = state["rng"]
+        result.rng.set_state((rng[0], np.asarray(rng[1], dtype=np.uint32), *rng[2:]))
+        result.generated = state["generated"]
+        result.returned = state["returned"]
+        result.pending = list(state["pending"])
+        result.training = state["training"]
+        result.active = Path(snapshot["opaque_resource"])
+        return result
+
+    @classmethod
+    def from_stage(
+        cls, *, source_state, source_args, init_args, domain, evaluator_metadata
+    ):
+        json.loads(Path(source_state["opaque_resource"]).read_text())
+        assert "source_only" in source_args
+        assert set(init_args) == {"artifact_store", "training"}, init_args
+        result = cls(
+            domain=domain,
+            evaluator_metadata=evaluator_metadata,
+            **{**source_args, **init_args},
+        )
+        (result.root / "handoff.args").write_text(
+            json.dumps(
+                {
+                    "source_args": source_args,
+                    "init_args": init_args,
+                }
+            )
+        )
+        return result
+
+
+class DestructiveStage(ArtifactSampler):
+    @classmethod
+    def from_stage(cls, *, source_state, **kwargs):
+        Path(source_state["opaque_resource"]).unlink()
+        raise ValueError("stage initialization destroyed its source")
 
 
 class InvalidWeights(UniformSampler):
@@ -318,8 +407,8 @@ class Deadlock(UniformSampler):
 
 class HungSampler(UniformSampler):
     def generate(self, max_samples):
-        if self.save_path:
-            Path(self.save_path).write_text(str(os.getpid()))
+        if self.extra.get("pid_file"):
+            Path(self.extra["pid_file"]).write_text(str(os.getpid()))
         time.sleep(60)
 
 

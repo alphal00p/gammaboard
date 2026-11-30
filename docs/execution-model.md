@@ -425,6 +425,6 @@ from evaluator `max_batch_retries` and do not re-evaluate completed samples.
 
 Native and process implementations obey the same ownership and replay contract.
 Use the [process-worker guide](../process_api/README.md#python-callbacks) for Python
-constructors, callback signatures, array shapes and the standalone sampler checker.
+constructors, callback signatures, array shapes and the opt-in sampler lifecycle checks.
 The [wire protocol](../process_api/protocol.md) defines JSON-RPC and binary framing
 for workers written in any language.

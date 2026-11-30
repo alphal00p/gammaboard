@@ -44,7 +44,8 @@ sampler artifacts or generated physics states.
 Local probes belong on the intended execution host. The
 [evaluator checker](../process_api/integration.md) and
 [sampler checker](../process_api/README.md#check-a-sampler) exercise process workers
-without a service or database. Use clean Python package builds and run
+without a service or database. Sampler stage handoff and numerical replay checks
+are opt-in; configuration and artifact ownership remain with the user. Use clean Python package builds and run
 `python -m pip check` in each worker environment.
 
 ## Contract references

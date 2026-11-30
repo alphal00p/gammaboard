@@ -116,6 +116,10 @@ class Sampler(ABC):
     ) -> Self:
         """Transfer a trained proposal into a fresh stage; no pending feedback/counters.
 
+        source_args are the arguments associated with source_state. init_args are
+        the destination arguments (possibly empty), passed without merging with
+        source_args. The implementation decides which source settings to inherit.
+
         Exact restoration is from_snapshot. Stratified inference assumes independent
         draws from a frozen proposal and exact normalized discrete_mass probabilities.
         No capability declaration certifies those statistical assumptions.

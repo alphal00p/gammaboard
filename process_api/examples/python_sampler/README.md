@@ -25,17 +25,14 @@ repository root:
 ./gb run create process_api/examples/python_sampler/run.toml
 ```
 
-Run the checker in the SDK environment:
+Run the checker in the SDK environment. This example keeps state inline;
+the destination arguments select inference without configuring artifact paths:
 
 ```bash
 python -B process_api/check_sampler.py \
   process_api/examples/python_sampler/src/demo_sampler.py:UniformSampler \
-  --require-stratified --statistics --max-samples 1024
-
-python -B process_api/check_sampler.py \
-  process_api/examples/python_sampler/src/demo_sampler.py:UniformSampler \
   --init-args '{"training_samples":128,"feedback_window":32}' \
-  --stage-init-args '{"training_samples":0}'
+  --stage-init-args '{"training_samples":0}' --compare-replay
 ```
 
 All recovery state is inline JSON; this example writes no checkpoint files and

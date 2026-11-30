@@ -323,8 +323,8 @@ A partition and proposal remain fixed within an inference stage. Centres can be
 tuned across independent runs, with fresh statistics for every candidate.
 
 For process samplers, the [standalone checker](../process_api/README.md#check-a-sampler)
-can exercise exact prefix masses and known per-stratum/combined toy integrals with
-`--require-stratified --statistics`.
+validates available prefix-mass responses with `--require-stratified --domain @domain.json`.
+It does not establish sampling independence or statistical correctness.
 
 The [validation archive](validation/README.md#stratification-and-observables) links
 the implementation and recovery checks. The [A/B benchmark](../benchmarks/stratification/README.md)

@@ -1,34 +1,22 @@
 #!/usr/bin/env python3
-"""Check a process sampler without a GammaBoard server or database.
+"""Check a process sampler's public protocol and checkpoint lifecycle.
 
-Use the same executable as your GammaBoard process_sampler command:
-  python -B process_api/check_sampler.py ../my_sampler/.venv/bin/my-sampler
-  python -B process_api/check_sampler.py ../my_sampler/.venv/bin/my-sampler \
-    --init-args '{"seed": 42, "save_path": "/tmp/my-sampler-check"}'
-  python -B process_api/check_sampler.py \
-    --command '["/path/to/python", "-u", "worker.py"]' --cwd /path/to/worker
+Use the executable and arguments from your run card:
+  python -B process_api/check_sampler.py /path/to/sampler --init-args @source.json
+  python -B process_api/check_sampler.py /path/to/sampler --init-args @source.json \
+    --stage-init-args @destination.json
 
-Executables use their own interpreter and installed SDK, without a test wrapper.
-Commands are argument arrays, never shell strings. The worker inherits the current
-directory unless --cwd is supplied; relative executables resolve from that directory.
-The checker itself needs NumPy and this checkout's SDK (or an installed SDK).
-For Python class checks, module:Class or /path/module.py:Class are also accepted;
-these use the checker's interpreter and SDK, importing only in child processes.
-Test state stays in memory; Python bytecode and persistent reports are disabled.
-The sampler itself may create/modify files.
-Commit notifications are simulated; PostgreSQL transaction behavior is not tested.
-
-Defaults: two continuous coordinates, positive toy feedback, exact replay,
-128 samples per trajectory, and 60 seconds per RPC. Each recovery scenario
-uses separate, sequential processes (no simultaneous copies of a GPU model).
-The entire run has a configurable deadline. Executable checks use only the public
-protocol: unavailable optional values are SKIP, invalid responses are FAIL. A
-successful no-op cannot be distinguished from a custom implementation over RPC.
-Class checks additionally inspect optional methods and skip SDK defaults.
+Executable workers use their own environment. Python module:Class and
+/path/module.py:Class also work using the checker's interpreter and SDK.
+Configuration and snapshots are opaque: no arguments or artifact paths are changed.
+Only one fresh source is constructed; subsequent processes restore checkpoints.
+Stage testing is opt-in, and numerical replay requires --compare-replay.
+The checker needs NumPy and the SDK. It creates no GammaBoard records or reports;
+users must clean up artifacts created by their sampler. Commit events are simulated.
 
 Exit codes: 0 = required checks passed, 1 = failed check, 2 = invalid setup or
-inconclusive required check, 130 = interrupted. Optional INCONCLUSIVE results
-do not fail the run; they are not counted as passes.
+inconclusive required check, 130 = interrupted. Optional unexercised checks do not
+fail the run. Time and sample budgets bound the checks, not the sampler's lifetime.
 """
 
 from __future__ import annotations
@@ -43,8 +31,8 @@ import math
 import os
 import sys
 import time
-import uuid
 from collections import Counter, deque
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -54,7 +42,7 @@ sys.path.insert(0, os.getcwd())
 if SDK_SOURCE.is_dir():
     sys.path.insert(0, str(SDK_SOURCE))
 
-sys.path.insert(0,str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from check_common import CheckError, RemoteError, RpcWorker, Unexercised, Unsupported
 
 NOTICE = (
@@ -62,7 +50,6 @@ NOTICE = (
     "Your sampler may create or modify files during initialization, snapshots or cleanup. "
     "Use disposable sampler output paths; you are responsible for cleaning up those artifacts."
 )
-MAX_FRAME_BYTES = 64 * 1024 * 1024
 HOOKS = (
     "feedback",
     "from_stage",
@@ -155,16 +142,40 @@ def validate_snapshot(state, label="snapshot"):
 class Worker(RpcWorker):
     def __init__(self, options, init_args, domain, initialization):
         from gammaboard_process.protocol import PROTOCOL
-        command=options.command or [sys.executable,"-B",str(Path(__file__).resolve()),"--_worker",options.entry]
-        super().__init__(options,command,"sampler",{
-            "protocol":PROTOCOL,"role":"sampler","domain":domain.to_dict(),"args":init_args,
-            "evaluator_metadata":options.metadata,"initialization":initialization,
-        })
+
+        self.crashed = False
+        command = options.command or [
+            sys.executable,
+            "-B",
+            str(Path(__file__).resolve()),
+            "--_worker",
+            options.entry,
+        ]
         try:
-            self.hooks=(self.call("_sampler_check_info",{})[0] if options.command is None else
-                {"checkpoint_committed":self.initialized.get("checkpoint_committed") is True})
+            super().__init__(
+                options,
+                command,
+                "sampler",
+                {
+                    "protocol": PROTOCOL,
+                    "role": "sampler",
+                    "domain": domain.to_dict(),
+                    "args": init_args,
+                    "evaluator_metadata": options.metadata,
+                    "initialization": initialization,
+                },
+            )
+            self.hooks = (
+                self.call("_sampler_check_info", {})[0]
+                if options.command is None
+                else {
+                    "checkpoint_committed": self.initialized.get("checkpoint_committed")
+                    is True
+                }
+            )
         except BaseException:
-            self.close()
+            if hasattr(self, "process"):
+                self.close(force=True)
             raise
 
     def snapshot(self):
@@ -179,10 +190,24 @@ class Worker(RpcWorker):
 
     def acknowledge(self, snapshot):
         if self.initialized.get("checkpoint_committed") is True:
-            response, binary = self.call("checkpoint_committed", {"snapshot": snapshot})
-            if response.get("ok") is not True or binary:
-                raise CheckError("checkpoint_committed must acknowledge with ok=true")
+            require_ack(*self.call("checkpoint_committed", {"snapshot": snapshot}))
 
+    def crash(self):
+        # A lost commit notification is followed by process exit, not another
+        # callback that could legitimately clean up an unacknowledged candidate.
+        self.crashed = True
+        self.close(force=True)
+
+    def __exit__(self, exc_type, *rest):
+        if self.crashed:
+            self.close()
+        else:
+            super().__exit__(exc_type, *rest)
+
+
+def require_ack(response, binary):
+    if response.get("ok") is not True or binary:
+        raise CheckError("callback did not acknowledge with ok=true")
 
 
 @dataclass
@@ -200,6 +225,8 @@ class Trajectory:
     samples: int = 0
     feedback_draws: int = 0
     statuses: set[str] = field(default_factory=set)
+    pending: list = field(default_factory=list)
+    last_batch: object = None
 
 
 def decode_draw(domain, limit, result, binary):
@@ -284,25 +311,11 @@ def bounded_prefixes(domain, limit=128):
     return result
 
 
-def toy_integrand_domain(domain, prefix):
-    """Remove a complete stratum prefix, including ragged tree branches."""
-    from gammaboard_process.domain import RectangularDomain
-
-    for depth, label in enumerate(prefix):
-        if isinstance(domain, RectangularDomain):
-            return RectangularDomain(
-                domain.discrete_cardinalities[len(prefix) - depth :],
-                domain.continuous_dims,
-            )
-        domain = next(b.domain for b in domain.branches if b.index == label)
-    return domain
-
-
 def record_call(worker, trajectory, method, params, binary=b""):
     response, output = worker.call(method, params, binary)
     trajectory.events.append(Event(method, params, binary, response, output))
-    if method != "generate" and (response.get("ok") is not True or output):
-        raise CheckError(f"{method} did not return ok=true")
+    if method != "generate":
+        require_ack(response, output)
     return response, output
 
 
@@ -311,27 +324,28 @@ def drive(
     domain,
     options,
     *,
-    pending=None,
-    max_samples=None,
-    max_calls=None,
-    allow_empty=False,
+    pending=(),
+    pause_on_feedback=False,
+    pause_on_batch=False,
 ):
+    """Supply bounded synthetic feedback only for draws that request it."""
     trajectory = Trajectory()
-    pending = deque(pending or [])
-    budget = options.max_samples if max_samples is None else max_samples
-    calls = options.max_calls if max_calls is None else max_calls
+    pending = deque(pending)
 
     def feedback():
         params, binary = pending.popleft()
         record_call(worker, trajectory, "feedback", params, binary)
         trajectory.feedback_draws += 1
 
-    for index in range(calls):
-        if trajectory.samples >= budget:
+    # Saved pending draws precede any new generation after recovery.
+    while pending:
+        feedback()
+    for index in range(options.max_calls):
+        if trajectory.samples >= options.max_samples:
             break
         limit = min(
             options.batch_sizes[index % len(options.batch_sizes)],
-            budget - trajectory.samples,
+            options.max_samples - trajectory.samples,
         )
         response, binary = record_call(
             worker, trajectory, "generate", {"max_samples": limit}
@@ -342,29 +356,32 @@ def drive(
         if kind == "finished":
             break
         if kind == "waiting":
-            if not pending:
-                raise CheckError(
-                    "WAITING with no outstanding feedback: this runner cannot make progress"
-                )
-            feedback()
+            if pending:
+                feedback()
+            else:
+                # WAITING need not mean that feedback is the only way to progress.
+                time.sleep(min(0.05, max(0, options.deadline - time.monotonic())))
             continue
         trajectory.samples += len(batch.weights)
+        trajectory.last_batch = batch
         if response.get("training_remaining") is not None:
             pending.append(feedback_request(domain, batch, options.feedback))
-        # Delay feedback to exercise more than one outstanding draw, but preserve FIFO.
+        if pause_on_batch or (pause_on_feedback and pending):
+            trajectory.pending = list(pending)
+            return trajectory
+        # Exercise multiple outstanding draws while retaining FIFO feedback.
         if len(pending) >= 4:
             feedback()
     while pending:
         feedback()
-    if trajectory.samples == 0 and not allow_empty:
-        raise Unexercised(
-            "no sample batch was produced; generation could not be assessed"
-        )
     return trajectory
 
 
 def replay(worker, domain, options, trajectory):
     import numpy as np
+
+    if trajectory.samples == 0:
+        raise Unexercised("no samples available for numerical replay comparison")
 
     for index, event in enumerate(trajectory.events):
         response, binary = worker.call(event.method, event.params, event.binary)
@@ -453,25 +470,34 @@ class Report:
         return 0
 
 
+@dataclass
+class Checkpoint:
+    state: object
+    args: dict
+    pending: list = field(default_factory=list)
+
+
 class Suite:
     def __init__(self, options, report):
         self.options, self.report = options, report
         self.domain = options.domain
         self.hooks = {}
         self.training = False
+        self.checkpoint = None
 
-    def worker(self, *, args=None, initialization=None, domain=None):
-        return Worker(
-            self.options,
-            self.options.init_args if args is None else args,
-            self.domain if domain is None else domain,
-            {"kind": "fresh"} if initialization is None else initialization,
-        )
+    def worker(self, args, initialization):
+        return Worker(self.options, args, self.domain, initialization)
 
-    def restore(self, snapshot, *, args=None):
-        return self.worker(
-            args=args, initialization={"kind": "restore", "state": snapshot}
-        )
+    @contextmanager
+    def restored(self, checkpoint=None, *, ready=True):
+        checkpoint = self.checkpoint if checkpoint is None else checkpoint
+        with self.worker(
+            checkpoint.args, {"kind": "restore", "state": checkpoint.state}
+        ) as worker:
+            if ready:
+                for params, binary in checkpoint.pending:
+                    require_ack(*worker.call("feedback", params, binary))
+            yield worker
 
     def optional(self, name):
         if self.hooks.get(name) is False:
@@ -479,195 +505,151 @@ class Suite:
                 "method absent, SDK default, or capability not advertised"
             )
 
-    def baseline(self):
-        try:
-            worker = self.worker()
-        except Unexercised:
-            raise
-        except Exception as exc:
-            self.report.add(
-                "Entry point and initialization", "required", "FAIL", str(exc)
-            )
-            raise Unexercised("initialization failed") from exc
-        with worker:
+    def initialize(self):
+        with self.worker(self.options.init_args, {"kind": "fresh"}) as worker:
             self.hooks = worker.hooks
-            self.report.add(
-                "Entry point and initialization",
-                "required",
-                "PASS",
-                "process sampler initialized via public protocol"
-                if self.options.command is not None
-                else "Python class initialized in SDK subprocess",
-            )
-            result = drive(worker, self.domain, self.options, allow_empty=True)
-            self.training = result.feedback_draws > 0
-            self.report.add(
-                "Training feedback and draw ordering",
-                "conditional",
-                "PASS" if self.training else "SKIP",
-                f"{result.feedback_draws} feedback draws"
-                if self.training
-                else "draws did not request feedback",
-            )
-            for status in ("waiting", "finished"):
-                self.report.add(
-                    f"GenerationStatus.{status.upper()}",
-                    "optional",
-                    "PASS" if status in result.statuses else "INCONCLUSIVE",
-                    "handled"
-                    if status in result.statuses
-                    else "not observed within test budget; not required to occur",
-                )
-            if result.samples == 0:
-                raise Unexercised(
-                    "sampler finished without producing samples; generation/recovery could not be assessed"
-                )
-        limits = sorted(
-            {e.params["max_samples"] for e in result.events if e.method == "generate"}
-        )
-        return f"{result.samples} valid samples; tested generation limits {limits}; clean shutdown"
-
-    def roundtrip(self, *, acknowledge=False, failed_save=False):
-        with self.worker() as worker:
             state = worker.snapshot()
-            if acknowledge:
-                worker.acknowledge(state)
-            first = drive(worker, self.domain, self.options)
-            if failed_save:
-                worker.snapshot()  # Candidate B; deliberately no commit notification.
-                second = drive(worker, self.domain, self.options, allow_empty=True)
-                first.events.extend(second.events)
-        with self.restore(state) as restored:
-            replay(restored, self.domain, self.options, first)
-        return "continuation matches across a fresh process" + (
-            "; A survived unacknowledged B"
-            if failed_save
-            else "; commit notification was omitted"
+            self.checkpoint = Checkpoint(state, self.options.init_args)
+            worker.acknowledge(state)
+        return "one fresh source initialized; JSON checkpoint recorded; clean shutdown"
+
+    def baseline(self):
+        with self.restored() as worker:
+            result = drive(worker, self.domain, self.options)
+        self.training = result.feedback_draws > 0
+        self.report.add(
+            "Training feedback and draw ordering",
+            "conditional",
+            "PASS" if self.training else "SKIP",
+            f"{result.feedback_draws} synthetic feedback draws"
+            if self.training
+            else "no draws requested feedback",
         )
+        for status in ("waiting", "finished"):
+            self.report.add(
+                f"GenerationStatus.{status.upper()}",
+                "optional",
+                "PASS" if status in result.statuses else "INCONCLUSIVE",
+                "handled"
+                if status in result.statuses
+                else "not observed; not required to occur",
+            )
+        if not result.samples:
+            raise Unexercised("no samples within the configured budget")
+        return f"{result.samples} valid samples after restoration; clean shutdown"
+
+    def resume(self, checkpoint, expected):
+        with self.restored(checkpoint, ready=False) as worker:
+            if self.options.compare_replay:
+                replay(worker, self.domain, self.options, expected)
+            else:
+                drive(worker, self.domain, self.options, pending=checkpoint.pending)
+        return (
+            "numerical continuation matches"
+            if self.options.compare_replay
+            else "checkpoint restored and continuation protocol validated; numerical equality not checked"
+        )
+
+    def roundtrip(self):
+        with self.restored() as worker:
+            advanced = drive(worker, self.domain, self.options, pause_on_batch=True)
+            for request, binary in advanced.pending:
+                require_ack(*worker.call("feedback", request, binary))
+            checkpoint = Checkpoint(worker.snapshot(), self.checkpoint.args)
+            self.checkpoint = checkpoint
+            worker.acknowledge(checkpoint.state)
+            expected = drive(worker, self.domain, self.options)
+        return self.resume(checkpoint, expected)
+
+    def missed_notification(self):
+        with self.restored() as worker:
+            checkpoint = Checkpoint(worker.snapshot(), self.checkpoint.args)
+            # Simulate a durable save followed by a crash before the notice.
+            worker.crash()
+        self.checkpoint = checkpoint
+        with self.restored(checkpoint) as worker:
+            expected = drive(worker, self.domain, self.options)
+        return self.resume(checkpoint, expected)
+
+    def failed_save(self):
+        checkpoint = self.checkpoint
+        with self.restored(checkpoint, ready=False) as worker:
+            expected = drive(
+                worker, self.domain, self.options, pending=checkpoint.pending
+            )
+            worker.snapshot()  # Candidate B is deliberately not committed.
+            second = drive(worker, self.domain, self.options)
+            expected.events.extend(second.events)
+            expected.samples += second.samples
+        return "committed A after uncommitted B: " + self.resume(checkpoint, expected)
 
     def pending_feedback(self):
         if not self.training:
-            raise Unsupported("no training draws observed in baseline")
-        with self.worker() as worker:
-            initial = worker.snapshot()
-            worker.acknowledge(initial)
-            response, binary = worker.call(
-                "generate", {"max_samples": self.options.batch_sizes[0]}
+            raise Unsupported("no training draws observed")
+        with self.restored() as worker:
+            trajectory = drive(
+                worker, self.domain, self.options, pause_on_feedback=True
             )
-            batch = decode_draw(
-                self.domain, self.options.batch_sizes[0], response, binary
+            if not trajectory.pending:
+                raise Unexercised("no pending feedback within the configured budget")
+            checkpoint = Checkpoint(
+                worker.snapshot(), self.checkpoint.args, trajectory.pending
             )
-            if batch is None or response.get("training_remaining") is None:
-                raise Unexercised("first draw did not request feedback")
-            pending = feedback_request(self.domain, batch, self.options.feedback)
-            state = worker.snapshot()
+            worker.crash()
+        self.checkpoint = checkpoint
+        with self.restored(checkpoint, ready=False) as worker:
             expected = drive(
-                worker, self.domain, self.options, pending=[pending], allow_empty=True
+                worker, self.domain, self.options, pending=checkpoint.pending
             )
-        with self.restore(state) as restored:
-            replay(restored, self.domain, self.options, expected)
-        return "restored pending feedback and subsequent generation match"
+        return self.resume(checkpoint, expected)
 
     def notifications(self):
         self.optional("checkpoint_committed")
-        with self.worker() as worker:
-            if worker.initialized.get("checkpoint_committed") is not True:
-                raise Unsupported(
-                    "SDK does not advertise checkpoint notifications; update the SDK"
-                )
-            state = worker.snapshot()
-            worker.acknowledge(state)
-            drive(worker, self.domain, self.options)
-            state = worker.snapshot()
-            worker.acknowledge(state)
-            worker.acknowledge(state)
-            expected = drive(worker, self.domain, self.options, allow_empty=True)
-        with self.restore(state) as restored:
-            replay(restored, self.domain, self.options, expected)
-        return (
-            "duplicate notifications accepted; latest committed state remains restorable"
-            + (
-                "; protocol check cannot distinguish a no-op hook"
-                if self.options.command is not None
-                else ""
-            )
-        )
+        with self.restored() as worker:
+            checkpoint = Checkpoint(worker.snapshot(), self.checkpoint.args)
+            # Only this latest checkpoint is used after acknowledging it: samplers
+            # may legitimately retire older artifacts on a successful commit.
+            self.checkpoint = checkpoint
+            worker.acknowledge(checkpoint.state)
+            worker.acknowledge(checkpoint.state)
+            expected = drive(worker, self.domain, self.options)
+        return "duplicate notices accepted; " + self.resume(checkpoint, expected)
 
     def output(self, method, field):
         self.optional(method)
-        with self.worker() as worker:
-            values = []
-            for after_draws in (False, True):
-                if after_draws:
-                    drive(worker, self.domain, self.options, allow_empty=True)
-                response, binary = worker.call(method, {})
-                if field not in response or binary:
-                    raise CheckError(f"missing {field} or unexpected binary output")
-                json.dumps(response[field], allow_nan=False)
-                values.append(response[field])
-        if all(value is None for value in values):
-            raise Unsupported("callback returned None (unavailable)")
-        if self.options.command is not None and all(value == {} for value in values):
-            raise Unsupported("empty JSON output; no custom data observed")
-        return "JSON-compatible output before and after sampling"
+        with self.restored() as worker:
+            response, binary = worker.call(method, {})
+            if field not in response or binary:
+                raise CheckError(f"missing {field} or unexpected binary output")
+            value = response[field]
+            json.dumps(value, allow_nan=False)
+            if method == "diagnostics" and not isinstance(value, dict):
+                raise CheckError("diagnostics must return a JSON object")
+            if value is None:
+                raise Unsupported("callback returned None (unavailable)")
+        return "valid JSON output; no assumptions about its contents"
 
     def pdf(self):
-        import numpy as np
         from gammaboard_process.batch_codec import BatchCodec
 
         self.optional("pdf")
-        with self.worker() as worker:
-            response, binary = worker.call(
-                "generate", {"max_samples": max(self.options.batch_sizes)}
-            )
-            training = response.get("training_remaining") is not None
-            batch = decode_draw(
-                self.domain, max(self.options.batch_sizes), response, binary
-            )
+        with self.restored() as worker:
+            trajectory = drive(worker, self.domain, self.options, pause_on_batch=True)
+            batch = trajectory.last_batch
             if batch is None:
-                raise Unexercised("no points available for PDF query")
+                raise Unexercised("no generated points available for PDF query")
             params = BatchCodec(self.domain).encode(batch, len(batch.weights))
             params.pop("weights")
             params["nr_samples"] = len(batch.weights)
-            response, binary = worker.call("pdf", params)
             values = probability_values(
-                response, binary, len(batch.weights), mass=False
+                *worker.call("pdf", params), len(batch.weights), mass=False
             )
-            available = [i for i, v in enumerate(values) if v is not None]
-            if not available:
-                raise Unsupported("all queried densities unavailable")
-            if self.options.statistics:
-                if training:
-                    self.report.add(
-                        "PDF / sampling-weight consistency",
-                        "optional",
-                        "INCONCLUSIVE",
-                        "requires inference draws from a frozen proposal",
-                    )
-                else:
-                    products = np.array(
-                        [values[i] * batch.weights[i] for i in available]
-                    )
-                    if not np.allclose(
-                        products,
-                        1.0,
-                        rtol=max(self.options.rtol, 1e-6),
-                        atol=max(self.options.atol, 1e-8),
-                    ):
-                        self.report.add(
-                            "PDF / sampling-weight consistency",
-                            "optional",
-                            "FAIL",
-                            f"weight × PDF ranges from {products.min():.6g} to {products.max():.6g}",
-                        )
-                    else:
-                        self.report.add(
-                            "PDF / sampling-weight consistency",
-                            "optional",
-                            "PASS",
-                            "weight × PDF agrees with 1 at generated points",
-                        )
-        return f"{len(available)}/{len(values)} finite nonnegative densities"
+            for request, binary in trajectory.pending:
+                require_ack(*worker.call("feedback", request, binary))
+        available = sum(v is not None for v in values)
+        if not available:
+            raise Unsupported("all queried densities unavailable")
+        return f"{available}/{len(values)} finite nonnegative densities; normalization not tested"
 
     def masses(self):
         from gammaboard_process.domain import RectangularDomain
@@ -699,7 +681,7 @@ class Suite:
             {"fixed_dims": [{"dim": d, "value": v} for d, v in query.items()]}
             for query in queries
         ]
-        with self.worker() as worker:
+        with self.restored() as worker:
             response, binary = worker.call("discrete_mass", {"subspaces": wire})
             values = probability_values(response, binary, len(queries), mass=True)
         if values[0] is not None and not math.isclose(
@@ -735,268 +717,85 @@ class Suite:
         )
 
     def stage(self):
+        if self.options.stage_init_args is None:
+            raise Unsupported(
+                "supply --stage-init-args ({} enables handoff without overrides)"
+            )
         self.optional("from_stage")
-        destination = dict(self.options.init_args)
-        source_path = destination.get("save_path")
-        if isinstance(source_path, str) and source_path:
-            destination["save_path"] = (
-                source_path.rstrip("/") + ".check-stage-" + uuid.uuid4().hex
-            )
-        destination.update(self.options.stage_init_args)
-        if (
-            source_path
-            and destination.get("save_path")
-            and Path(source_path).resolve() == Path(destination["save_path"]).resolve()
-        ):
-            raise Unexercised(
-                "stage save_path must differ from source; supply --stage-init-args"
-            )
-        print("Stage init_args:", json.dumps(destination, sort_keys=True), flush=True)
-        with self.worker() as worker:
+        destination = self.options.stage_init_args
+        with self.restored() as worker:
             drive(worker, self.domain, self.options)
-            source = worker.snapshot()
-            worker.acknowledge(source)
-            source_continuation = drive(
-                worker, self.domain, self.options, allow_empty=True
-            )
+            source = Checkpoint(worker.snapshot(), self.checkpoint.args)
+            self.checkpoint = source
+            worker.acknowledge(source.state)
+            source_continuation = drive(worker, self.domain, self.options)
+        # Always check the source after attempting destination work, including
+        # failures, without inspecting any private artifact paths.
         try:
-            with self.worker(
-                args=destination,
-                initialization={
-                    "kind": "from_stage",
-                    "source_state": source,
-                    "source_args": self.options.init_args,
-                },
-            ) as target:
-                state = target.snapshot()
-                continuation = drive(target, self.domain, self.options)
-        except RemoteError as exc:
-            if (
-                str(exc).startswith("NotImplementedError:")
-                or str(exc).splitlines()[0]
-                == "TypeError: sampler does not support from_stage"
-            ):
-                raise Unsupported(str(exc)) from exc
-            raise
-        with self.restore(state, args=destination) as restored:
-            replay(restored, self.domain, self.options, continuation)
-        with self.restore(source) as original:
-            replay(original, self.domain, self.options, source_continuation)
-        return "destination generates/restores; source continuation remains unchanged"
-
-    def extra_domains(self):
-        from gammaboard_process import Domain
-
-        if not self.options.extra_domains:
-            self.report.add(
-                "Additional domain shapes", "optional", "SKIP", "enable --extra-domains"
-            )
-            return
-        definitions = {
-            "discrete-only": {
-                "rectangular": {"discrete_cardinalities": [2, 3], "continuous_dims": 0}
-            },
-            "mixed": {
-                "rectangular": {"discrete_cardinalities": [2], "continuous_dims": 2}
-            },
-            "ragged": {
-                "discrete": {
-                    "branches": [
-                        {
-                            "index": 0,
-                            "domain": {
-                                "rectangular": {
-                                    "discrete_cardinalities": [],
-                                    "continuous_dims": 1,
-                                }
-                            },
-                        },
-                        {
-                            "index": 2,
-                            "domain": {
-                                "rectangular": {
-                                    "discrete_cardinalities": [],
-                                    "continuous_dims": 3,
-                                }
-                            },
-                        },
-                    ]
-                }
-            },
-        }
-        for name, definition in definitions.items():
-            domain = Domain.from_dict(definition)
-
-            def check(domain=domain):
-                try:
-                    worker = self.worker(domain=domain)
-                except RemoteError as exc:
-                    raise Unexercised(
-                        f"fixture rejected during initialization: {exc}"
-                    ) from exc
-                with worker:
-                    result = drive(worker, domain, self.options)
-                return f"{result.samples} valid samples"
-
-            self.report.check(f"Domain: {name}", "optional", check)
-
-    def statistics(self):
-        import numpy as np
-        from gammaboard_process.domain import RectangularDomain
-
-        if not self.options.statistics:
-            raise Unsupported("enable --statistics for toy-integral smoke checks")
-        prefixes = bounded_prefixes(self.domain)
-        stratified = prefixes != [()]
-        integrand = toy_integrand_domain(self.domain, prefixes[0])
-        if not isinstance(integrand, RectangularDomain) or any(
-            toy_integrand_domain(self.domain, prefix) != integrand
-            for prefix in prefixes
-        ):
-            raise Unexercised(
-                "toy-integral check needs the same rectangular integrand domain under every prefix"
-            )
-        if stratified and integrand.continuous_dims == 0:
-            raise Unexercised("stratified toy integrals need a continuous coordinate")
-        volume = math.prod(integrand.discrete_cardinalities)
-        count = len(prefixes)
-        values = [[] for _ in prefixes]
-        matches = [0] * count
-        masses = None
-        with self.worker() as worker:
-            samples = 0
-            calls = 0
-            while samples < self.options.max_samples and calls < self.options.max_calls:
-                limit = min(
-                    max(self.options.batch_sizes),
-                    self.options.max_samples - samples,
+            try:
+                target = self.worker(
+                    destination,
+                    {
+                        "kind": "from_stage",
+                        "source_state": source.state,
+                        "source_args": source.args,
+                    },
                 )
-                response, binary = worker.call("generate", {"max_samples": limit})
-                calls += 1
-                batch = decode_draw(self.domain, limit, response, binary)
-                if batch is None:
-                    break
-                if response.get("training_remaining") is not None:
-                    raise Unexercised(
-                        "toy-integral statistics require inference draws from a frozen proposal"
-                    )
-                if any(np.any((row < 0) | (row > 1)) for row in batch.xs_continuous):
-                    raise Unexercised("fixture is not sampled on the unit hypercube")
-                if stratified and masses is None:
-                    queries = [
-                        {
-                            "fixed_dims": [
-                                {"dim": d, "value": v} for d, v in enumerate(p)
-                            ]
-                        }
-                        for p in prefixes
-                    ]
-                    response, binary = worker.call(
-                        "discrete_mass", {"subspaces": queries}
-                    )
-                    masses = probability_values(response, binary, count, mass=True)
-                    if any(p is None for p in masses):
-                        raise Unexercised("toy integrals need exact stratum-prefix masses")
-                    if any(p <= 0 for p in masses) or not math.isclose(
-                        sum(masses), 1, rel_tol=1e-8, abs_tol=1e-10
-                    ):
-                        raise CheckError(
-                            "toy integrals need positive prefix masses summing to 1"
-                        )
-                for discrete, continuous, weight in zip(
-                    batch.xs_discrete, batch.xs_continuous, batch.weights
+            except RemoteError as exc:
+                if (
+                    str(exc).startswith("NotImplementedError:")
+                    or str(exc).splitlines()[0]
+                    == "TypeError: sampler does not support from_stage"
                 ):
-                    if not stratified:
-                        values[0].append([weight])
-                        continue
-                    k = next(
-                        i
-                        for i, p in enumerate(prefixes)
-                        if tuple(discrete[: len(p)]) == p
-                    )
-                    x = continuous[0]
-                    hit = min(int(x * count), count - 1) == k
-                    matches[k] += int(hit)
-                    # Full weights include 1/p_k. Misses remain zero-valued attempts.
-                    conditional = masses[k] * weight if hit else 0.0
-                    values[k].append([conditional, conditional * (x - 0.5)])
-                samples += len(batch.weights)
-
-        details, disagreements = [], []
-
-        def compare(label, estimate, error, expected):
-            details.append(
-                f"{label}: {estimate:.6g} ± {error:.3g}; expected {expected:.6g}"
-            )
-            if abs(estimate - expected) > max(6 * error, 1e-8 * volume):
-                disagreements.append(label)
-
-        means, variances = [], []
-        names = (
-            ["integral of 1", "integral of x[0]-1/2"]
-            if stratified else ["integral of 1"]
-        )
-        for k, (prefix, observations) in enumerate(zip(prefixes, values)):
-            n = len(observations)
-            label = f"stratum {prefix}" if stratified else "inference"
-            if n < 32 or (stratified and matches[k] < 2):
+                    raise Unsupported(str(exc)) from exc
+                raise
+            with target:
+                checkpoint = Checkpoint(target.snapshot(), destination)
+                target.acknowledge(checkpoint.state)
+                continuation = drive(target, self.domain, self.options)
+            self.resume(checkpoint, continuation)
+            if not continuation.samples:
                 raise Unexercised(
-                    f"{label}: N={n}"
-                    + (f", matches={matches[k]}" if stratified else "")
-                    + "; need at least 32 attempts"
-                    + (" and 2 matches per stratum" if stratified else "")
-                    + "; increase --max-samples/--max-calls"
+                    "destination produced no samples within the configured budget"
                 )
-            mean = np.mean(observations, axis=0)
-            variance = np.var(observations, axis=0, ddof=1) / n
-            if not np.isfinite(mean).all() or not np.isfinite(variance).all():
-                raise Unexercised("toy-integral moments overflowed")
-            means.append(mean)
-            variances.append(variance)
-            details.append(
-                f"{label}: N={n}"
-                + (f", matches={matches[k]}, p={masses[k]:.6g}" if stratified else "")
+        finally:
+            self.report.check(
+                "Source checkpoint after stage handoff",
+                "conditional",
+                lambda: self.resume(source, source_continuation),
             )
-            expected = (
-                [volume / count, volume / count * ((k + 0.5) / count - 0.5)]
-                if stratified else [volume]
-            )
-            for name, value, var, exact in zip(names, mean, variance, expected):
-                compare(f"{label} {name}", value, math.sqrt(var), exact)
-        if stratified:
-            # Each conditional estimate already contains p_k; do not weight again.
-            for name, value, var, exact in zip(
-                names, np.sum(means, axis=0), np.sum(variances, axis=0), [volume, 0]
-            ):
-                compare(f"combined {name}", value, math.sqrt(var), exact)
-        detail = "; ".join(details)
-        if disagreements:
-            raise Unexercised(
-                detail
-                + "; disagreement needs investigation: "
-                + ", ".join(disagreements)
-                + " (statistical evidence, not proof)"
-            )
-        return detail + "; smoke check only, not a normalization certificate"
+        return "destination initialized with exact stage args, sampled, and restored"
 
     def run(self):
         if not self.report.check(
-            "Generation, bounds and shutdown", "required", self.baseline
+            "Initialization and snapshot", "required", self.initialize
         ):
             self.report.add(
                 "Dependent checks",
                 "required",
                 "INCONCLUSIVE",
-                "baseline must generate valid samples first",
+                "no usable source checkpoint",
+            )
+            return
+        baseline = self.report.check(
+            "Generation, bounds and shutdown", "required", self.baseline
+        )
+        if not baseline and self.report.results[-1].status == "FAIL":
+            self.report.add(
+                "Dependent checks",
+                "required",
+                "INCONCLUSIVE",
+                "invalid baseline generation",
             )
             return
         checks = [
-            ("Snapshot JSON and recovery without notice", "required", self.roundtrip),
+            ("Checkpoint restoration", "required", self.roundtrip),
             (
-                "Uncommitted B preserves committed A",
+                "Recovery after missed commit notice",
                 "required",
-                lambda: self.roundtrip(acknowledge=True, failed_save=True),
+                self.missed_notification,
             ),
+            ("Uncommitted B preserves committed A", "required", self.failed_save),
             (
                 "Recovery with pending feedback",
                 "required" if self.training else "conditional",
@@ -1019,12 +818,10 @@ class Suite:
                 "optional",
                 lambda: self.output("persisted_output", "output"),
             ),
-            ("Stage handoff and source preservation", "optional", self.stage),
-            ("Toy-integral statistics", "optional", self.statistics),
+            ("Stage handoff", "optional", self.stage),
         ]
         for name, importance, check in checks:
             self.report.check(name, importance, check)
-        self.extra_domains()
 
 
 def probability_values(response, binary, length, *, mass):
@@ -1037,7 +834,7 @@ def probability_values(response, binary, length, *, mass):
         raise CheckError("probability response length does not match query count")
     for value in values:
         if value is not None and (
-            not isinstance(value, (int, float))
+            type(value) not in (int, float)
             or not math.isfinite(value)
             or value < 0
             or (mass and value > 1)
@@ -1098,13 +895,13 @@ def parse_args(argv):
         "--init-args",
         type=json_object,
         default={},
-        help="JSON object or @file; overlays per-case constructor defaults",
+        help="source arguments as JSON or @file; passed unchanged",
     )
     parser.add_argument(
         "--stage-init-args",
         type=json_object,
-        default={},
-        help="destination overrides; defaults to source args with a unique save_path suffix",
+        default=None,
+        help="enable stage handoff with these exact JSON arguments or @file; {} means no overrides",
     )
     parser.add_argument(
         "--domain",
@@ -1142,6 +939,11 @@ def parse_args(argv):
         "--time-limit", type=float, default=300, help="overall time budget in seconds"
     )
     parser.add_argument(
+        "--compare-replay",
+        action="store_true",
+        help="also compare restored numerical continuations (off by default)",
+    )
+    parser.add_argument(
         "--rtol",
         type=float,
         default=0,
@@ -1159,17 +961,7 @@ def parse_args(argv):
     parser.add_argument(
         "--require-stratified",
         action="store_true",
-        help="require complete prefix masses; default domain becomes two strata",
-    )
-    parser.add_argument(
-        "--extra-domains",
-        action="store_true",
-        help="also try discrete-only, mixed and ragged domains",
-    )
-    parser.add_argument(
-        "--statistics",
-        action="store_true",
-        help="separate toy-integral and PDF/weight smoke checks",
+        help="require complete prefix masses in the supplied stratum domain",
     )
     parser.add_argument(
         "--verbose",
@@ -1208,7 +1000,7 @@ def parse_args(argv):
             raise ValueError("timeouts must be finite and positive")
         if any(not math.isfinite(v) or v < 0 for v in (options.rtol, options.atol)):
             raise ValueError("replay tolerances must be finite and nonnegative")
-        for args in (options.init_args, options.stage_init_args):
+        for args in (options.init_args, options.stage_init_args or {}):
             if {"domain", "evaluator_metadata"}.intersection(args):
                 raise ValueError(
                     "domain/evaluator_metadata are reserved; use their dedicated options"
@@ -1217,13 +1009,14 @@ def parse_args(argv):
             options.domain
             or {
                 "rectangular": {
-                    "discrete_cardinalities": [2] if options.require_stratified else [],
+                    "discrete_cardinalities": [],
                     "continuous_dims": 2,
-                    "strata_dims": 1 if options.require_stratified else 0,
+                    "strata_dims": 0,
                 }
             }
         )
-        bounded_prefixes(options.domain)
+        if options.require_stratified and bounded_prefixes(options.domain) == [()]:
+            raise ValueError("--require-stratified needs --domain with stratum axes")
     except (ValueError, TypeError, KeyError, ImportError, Unexercised) as exc:
         parser.error(str(exc))
     options.deadline = time.monotonic() + options.time_limit
@@ -1246,7 +1039,8 @@ def main(argv=None):
     print("Domain:", json.dumps(options.domain.to_dict(), sort_keys=True))
     print("Init args:", json.dumps(options.init_args, sort_keys=True))
     print(
-        f"Replay tolerances: rtol={options.rtol:g}, atol={options.atol:g}; feedback={options.feedback}",
+        f"Numerical replay: {'enabled' if options.compare_replay else 'disabled'} "
+        f"(rtol={options.rtol:g}, atol={options.atol:g}); synthetic feedback={options.feedback}",
         flush=True,
     )
     interrupted = False

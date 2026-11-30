@@ -10,6 +10,6 @@ python -m pip install .
 
 Use the SDK from the same GammaBoard revision. The [process-worker guide](../README.md)
 is the reference for setup, Python callbacks, snapshots, examples and the standalone
-sampler checker. The [execution model](../../docs/execution-model.md) defines runtime
+protocol/lifecycle checker. The [execution model](../../docs/execution-model.md) defines runtime
 ownership and recovery; the [wire protocol](../protocol.md) specifies encoding for
 workers in any language.

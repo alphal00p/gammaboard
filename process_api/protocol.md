@@ -85,9 +85,10 @@ Sampler initialization is exactly one of:
 
 `restore` preserves RNG state, counters and pending feedback. `from_stage` passes
 an earlier sampler's private state and source arguments to the destination's
-explicit handoff hook; destination `args` configure the new stage. The adapter
-transfers the learned proposal into fresh counters/feedback state. An unsupported
-handoff fails explicitly. The Python hooks are `from_snapshot` and `from_stage`.
+explicit handoff hook; destination `args` are passed separately, without merging
+with `source_args`, and may be empty. The adapter transfers the learned proposal
+into fresh counters/feedback state. An unsupported handoff fails explicitly.
+The Python hooks are `from_snapshot` and `from_stage`.
 Initialization requires the tagged form above; nullable `snapshot` fallbacks are unsupported.
 
 For stratification the sampler/materializer receives the augmented domain; evaluator
