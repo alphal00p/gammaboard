@@ -21,6 +21,7 @@ include = [
     "/gammaboard.toml",
     "/ops/local/instance.example.toml",
     "/tools/prepare-gammaloop/**",
+    "/tools/prepare-gammaloop-custom/**",
     "/process_api/examples/rust_gammaloop/**",
     "/process_api/examples/common/**",
     "/tools/launch.sh",
@@ -108,6 +109,12 @@ crate-type = ["rlib"]
 name = "prepare_gammaloop"
 path = "tools/prepare-gammaloop/main.rs"
 required-features = ["gammaloop"]
+
+[[example]]
+name = "prepare_gammaloop_custom"
+path = "tools/prepare-gammaloop-custom/main.rs"
+required-features = ["gammaloop"]
+test = true
 
 [[example]]
 name = "gammaloop_process"

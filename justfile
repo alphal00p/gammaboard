@@ -13,6 +13,11 @@ process-rust-evaluator-sif:
 prepare-gammaloop *args:
     cargo run --locked --example prepare_gammaloop -- {{args}}
 
+# Prepare a state from a user-supplied GammaLoop card.
+[positional-arguments]
+prepare-gammaloop-custom *args:
+    cargo run --locked --example prepare_gammaloop_custom -- "$@"
+
 # Separate 1D path experiment; the dashboard examples use a 2D surface.
 stratification-ab *args:
     cargo run --locked --profile dev-optim --no-default-features --features symbolica --example stratification_ab -- {{args}}

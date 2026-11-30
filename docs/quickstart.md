@@ -75,6 +75,9 @@ python3 -m pip install ./process_api/python
 just prepare-gammaloop resources/states/showcase/gg_hhh
 ```
 
+For your own generation cards, use the separate
+[`prepare-gammaloop-custom` helper](../tools/prepare-gammaloop-custom/README.md).
+
 The [preparation tool](../tools/prepare-gammaloop/README.md) uses GammaBoard's pinned GammaLoop library, refuses to overwrite an
 existing state, and prepares the GL15 contribution to gg → HHH at the upstream
 physical benchmark point. It includes threshold subtraction and native real/imaginary
