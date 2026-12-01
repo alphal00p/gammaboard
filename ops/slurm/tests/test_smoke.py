@@ -69,7 +69,17 @@ elif args[:2]==['worker','launch']:
     (root/'workers-ready').write_text('yes')
     print('{"request_ids":["1"]}')
 elif args[:3]==['config','reload','--origins']:print('{"allow_loopback_origins":true}')
-elif args[:2]==['run','create']:print('created run_id=1 name=image-smoke')
+elif args[:2]==['run','create']:
+    if args[2]=='provider-run.toml':
+        assert '--start' in args
+        card=tomllib.loads((root/'provider-run.toml').read_text())
+        sampler=card['task_queue'][0]['sampler']['config']
+        assert sampler['command'][-2:]==['python3','/opt/provider/run_sampler.py']
+        assert '--cleanenv' in sampler['command'] and '--bind' in sampler['command']
+        assert sampler['args']['events']==str(root/'provider-events.jsonl')
+        if mode=='provider_failure':sys.exit(22)
+        (root/'provider-events.jsonl').write_text(''.join(json.dumps({'event':e})+'\n' for e in ('initialized','generate','checkpoint_committed','exited')))
+    print('created run_id=1 name=image-smoke')
 elif args[:2]==['run','start']:
     ready=(root/'workers-ready').exists()
     assignment={'assigned_samplers':['smoke-1'] if ready and mode!='empty_assignment' else [],'assigned_evaluators':['smoke-2'] if ready and mode!='empty_assignment' else []}
@@ -156,3 +166,18 @@ def test_native_preparation_is_required_before_publication(smoke, mode):
     if mode != "success":
         assert not (work / "supervisor.pid").exists()
         assert "Smoke test failed during" in result.stderr
+
+
+@pytest.mark.parametrize("mode", ["success", "provider_failure"])
+def test_provider_image_failure_prevents_publication(smoke, mode):
+    work, env = smoke
+    result = subprocess.run(
+        ["bash", str(ROOT / "jobs/smoke.sh"), str(work), "/test/frontend"],
+        env=dict(env, GAMMABOARD_SMOKE_PROVIDER="/test/provider.sif", SMOKE_TEST_MODE=mode),
+        capture_output=True, text=True, timeout=15,
+    )
+    assert (result.returncode == 0) == (mode == "success"), result.stderr
+    assert (work / "smoke.result").exists() == (mode == "success")
+    assert (work / "supervisor-stopped").exists()
+    if mode != "success":
+        assert "running external sampler image" in result.stderr
