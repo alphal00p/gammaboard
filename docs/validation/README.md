@@ -24,6 +24,7 @@ Numerical results and historical method/field names are preserved as recorded.
 - [Campaign concurrency — 2026-10-29](2026-10-29-campaign-concurrency.md)
 - [UBELIX lifecycle and checkout deployment — 2026-10-29](2026-10-29-ubelix-lifecycle.md)
 - [Default examples validation — 2026-10-30](2026-10-30-default-examples.md)
+- [Slurm native preparation and main compatibility — 2026-12-01](2026-12-01-slurm-native-preparation.md)
 
 ## Benchmark records
 
