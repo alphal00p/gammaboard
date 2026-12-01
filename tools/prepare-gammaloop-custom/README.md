@@ -16,8 +16,9 @@ just prepare-gammaloop-custom --card CARD [--cwd DIR] [--command COMMAND] [--out
 - `--check`: validates syntax and prints resolved paths without executing commands.
   Imported files and physics generation are not checked.
 
-The output directory must not exist. The card or command must save a state there.
-Native save/quit behavior is retained without entering the interactive REPL.
+The output directory must not exist. Normal completion saves the final state,
+including changes after any intermediate saves. Explicit `quit -n` skips this save.
+Native quit behavior is retained without entering the interactive REPL.
 Explicit export paths within commands are not rewritten.
 
 Built-in JSON models are bundled; custom model paths resolve under `--cwd`.

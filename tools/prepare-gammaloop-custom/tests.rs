@@ -144,10 +144,10 @@ fn native_card_execution_saves_once_honors_quit_and_requires_output() {
                     true,
                 ),
                 (
-                    "no_save",
+                    "implicit_save",
                     r#"commands = ["import model scalars"]"#,
                     None,
-                    false,
+                    true,
                 ),
             ];
             for (name, source, command, success) in cases {
@@ -181,4 +181,51 @@ fn native_card_execution_saves_once_honors_quit_and_requires_output() {
         .unwrap()
         .join()
         .unwrap();
+}
+
+#[test]
+fn configuration_after_intermediate_save_is_persisted() {
+    initialize();
+    let temp = tempfile::tempdir().unwrap();
+    let source = r#"
+commands = ["import model scalars", "save state -o"]
+[[command_blocks]]
+name = "configure"
+commands = ["""set default-runtime string '
+[quantities.integral]
+type = "integral"
+[observables.jet_pt_002]
+quantity = "integral"
+title = "jet_pt"
+kind = "discrete"
+domain = { type = "single_bin" }
+labels = { type = "custom", labels = ["total"] }
+[observables.jet_pt_050]
+quantity = "integral"
+title = "jet_pt"
+kind = "discrete"
+domain = { type = "single_bin" }
+labels = { type = "custom", labels = ["total"] }
+'"""]
+"#;
+    std::fs::write(temp.path().join("run.toml"), source).unwrap();
+    let prepared = prepare(&args(temp.path(), "run.toml", Some("run configure"))).unwrap();
+    let output = prepared.output.clone();
+    execute(prepared).unwrap();
+    let saved: toml::Value = toml::from_str(
+        &std::fs::read_to_string(output.join("default_runtime_settings.toml")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        saved["observables"]["jet_pt_002"]["title"].as_str(),
+        Some("jet_pt")
+    );
+    assert_eq!(
+        saved["observables"]["jet_pt_050"]["title"].as_str(),
+        Some("jet_pt")
+    );
+    assert_eq!(
+        std::fs::read_to_string(temp.path().join("run.toml")).unwrap(),
+        source
+    );
 }

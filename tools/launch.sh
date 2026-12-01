@@ -15,6 +15,13 @@ case "$profile" in
     dev-optim) build_args=(--profile dev-optim); directory=dev-optim ;;
     *) echo "unsupported GAMMABOARD_PROFILE=$profile" >&2; exit 2 ;;
 esac
+backend="${GAMMABOARD_BACKEND:-gammaloop}"
+case "$backend" in
+    base) feature_args=(--no-default-features) ;;
+    symbolica) feature_args=(--no-default-features --features symbolica) ;;
+    gammaloop) feature_args=() ;;
+    *) echo "unsupported GAMMABOARD_BACKEND=$backend (expected base, symbolica, or gammaloop)" >&2; exit 2 ;;
+esac
 bin="${target_root}/${directory}/${family}"
 instance="${caller_dir}/gammaboard.toml"
 allow=false
@@ -66,10 +73,13 @@ else
         python3 "$repo_root/tools/frontend.py" "$instance" "$@"
     fi
     package=gammaboard
-    if [[ "$family" == gb ]]; then package=gammaboard-client; fi
+    if [[ "$family" == gb ]]; then
+        package=gammaboard-client
+        feature_args=()
+    fi
     (
         cd "$repo_root"
-        cargo build --package "$package" --bin "$family" "${build_args[@]}"
+        cargo build --package "$package" --bin "$family" "${build_args[@]}" "${feature_args[@]}"
     )
 fi
 if [[ "$family" == gb ]]; then

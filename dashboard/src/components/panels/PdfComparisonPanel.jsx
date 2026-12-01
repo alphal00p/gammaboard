@@ -1,14 +1,12 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef } from "react";
 import {
   Alert,
   Box,
   Button,
   Card,
   CardContent,
-  Checkbox,
   FormControlLabel,
   MenuItem,
-  Popover,
   Stack,
   Switch,
   TextField,
@@ -27,15 +25,16 @@ import { FULL_ZOOM, readDataZoomRanges } from "./panelView";
 import { pdfComparison } from "./pdfDiagnostics";
 import {
   comparisonModels,
-  colorGradient,
   curveOption,
   distributionOption,
   DENSITY_MAPS,
   mismatchValue,
+  pdfMismatchMetric,
   planeOption,
   rasterImage,
 } from "./pdfDisplay";
 import PdfExportMenu from "./PdfExportMenu";
+import PdfColorbar from "./PdfColorbar";
 
 const num = (v) => (finite(v) ? formatScientific(v, 3) : "Unavailable");
 const gridStyle = {
@@ -43,143 +42,6 @@ const gridStyle = {
   gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 320px), 1fr))",
   gap: 2,
 };
-
-function Colorbar({ model, onLimits, linked, onLink }) {
-  const [anchor, setAnchor] = useState(null),
-    [min, setMin] = useState(""),
-    [max, setMax] = useState("");
-  const [error, setError] = useState(false);
-  if (model.kind === "sign")
-    return (
-      <Typography variant="caption">
-        − orange · 0 white · + blue · unavailable grey
-      </Typography>
-    );
-  const lower = model.log ? 10 ** model.limits.min : model.limits.min;
-  const upper = model.log ? 10 ** model.limits.max : model.limits.max;
-  const zero = -model.limits.min / (model.limits.max - model.limits.min);
-  const open = (event) => {
-    setMin(String(lower));
-    setMax(String(upper));
-    setError(false);
-    setAnchor(event.currentTarget);
-  };
-  return (
-    <>
-      <Box
-        component="button"
-        aria-label={`${model.kind} color limits`}
-        onClick={open}
-        sx={{
-          display: "block",
-          width: "100%",
-          border: 0,
-          bgcolor: "transparent",
-          color: "text.primary",
-          cursor: "pointer",
-          px: 2,
-          py: 0.5,
-        }}
-      >
-        <Box
-          sx={{
-            height: 12,
-            background: colorGradient(model),
-            borderRadius: 0.5,
-          }}
-        />
-        <Box
-          sx={{
-            display: "flex",
-            justifyContent: "space-between",
-            position: "relative",
-            typography: "caption",
-          }}
-        >
-          <span>{num(lower)}</span>
-          <span>{num(upper)}</span>
-          {model.kind === "mismatch" && zero > 0.12 && zero < 0.88 && (
-            <Box
-              component="span"
-              sx={{ position: "absolute", left: `${zero * 100}%` }}
-            >
-              0
-            </Box>
-          )}
-        </Box>
-      </Box>
-      <Popover
-        open={Boolean(anchor)}
-        anchorEl={anchor}
-        onClose={() => setAnchor(null)}
-        anchorOrigin={{ vertical: "bottom", horizontal: "left" }}
-      >
-        <Stack spacing={1.5} sx={{ p: 2, width: 300 }}>
-          <Typography variant="subtitle2">
-            Color limits{model.log ? " (density units)" : ""}
-          </Typography>
-          <TextField
-            label="Min"
-            value={min}
-            onChange={(e) => setMin(e.target.value)}
-          />
-          <TextField
-            label="Max"
-            value={max}
-            onChange={(e) => setMax(e.target.value)}
-          />
-          {model.kind !== "mismatch" && (
-            <FormControlLabel
-              label="Link Target / Sampler"
-              control={
-                <Checkbox
-                  checked={linked}
-                  onChange={(e) => onLink(e.target.checked)}
-                />
-              }
-            />
-          )}
-          {error && (
-            <Alert severity="error">
-              Enter finite Min &lt; Max{model.log ? ", both positive" : ""}.
-            </Alert>
-          )}
-          <Stack direction="row" spacing={1}>
-            <Button
-              onClick={() => {
-                onLimits(null);
-                setAnchor(null);
-              }}
-            >
-              Auto
-            </Button>
-            <Button
-              onClick={() => {
-                const a = Number(min),
-                  b = Number(max);
-                if (
-                  !min.trim() ||
-                  !max.trim() ||
-                  !Number.isFinite(a) ||
-                  !Number.isFinite(b) ||
-                  a >= b ||
-                  (model.log && a <= 0)
-                ) {
-                  setError(true);
-                  return;
-                }
-                onLimits({ min: a, max: b });
-                setAnchor(null);
-              }}
-            >
-              Apply
-            </Button>
-          </Stack>
-        </Stack>
-      </Popover>
-    </>
-  );
-}
 
 const Figure = memo(function Figure({
   title,
@@ -346,10 +208,10 @@ function PdfComparisonPanel({ title, state, value = {}, onValueChange }) {
       : value?.normalization == null && reference
         ? "reference"
         : "slice";
-  const metric = value?.metric === "relative" ? "relative" : "log_ratio";
+  const metric = pdfMismatchMetric(value?.metric);
   const auxiliary =
     value?.auxiliary === "sign" && hasSign ? "sign" : "mismatch";
-  const log = Boolean(value?.log),
+  const log = value?.log !== false,
     palette = value?.palette || "Viridis",
     linked = value?.linked !== false;
   const limits = value?.limits;
@@ -362,7 +224,7 @@ function PdfComparisonPanel({ title, state, value = {}, onValueChange }) {
       palette,
       linked,
       limits,
-      histogramLog: Boolean(value?.histogramLog),
+      histogramLog: value?.histogramLog !== false,
       histogramWeighted: value?.histogramWeighted !== false,
     }),
     [
@@ -394,7 +256,7 @@ function PdfComparisonPanel({ title, state, value = {}, onValueChange }) {
     }),
     [models, settings, line],
   );
-  const histogramLog = Boolean(value?.histogramLog);
+  const histogramLog = value?.histogramLog !== false;
   const histogramWeighted = value?.histogramWeighted !== false;
   const densityHistogram = useMemo(
     () =>
@@ -452,7 +314,7 @@ function PdfComparisonPanel({ title, state, value = {}, onValueChange }) {
       },
     });
   const bar = (model) => (
-    <Colorbar
+    <PdfColorbar
       model={model}
       linked={linked}
       onLink={(next) => change({ linked: next })}

@@ -671,6 +671,9 @@ const pdfState = (plane=false) => ({kind:'pdf_comparison',panel_id:'pdf_comparis
 test('PDF defaults to source reference, exposes provenance, and keeps both histograms visible',()=>{
   render(<StratumHarness state={pdfState()}/>);
   expect(screen.getByRole('combobox',{name:'Normalization'})).toHaveTextContent('Source integral reference');
+  for (const scale of screen.getAllByRole('combobox', { name: 'Scale' }))
+    expect(scale).toHaveTextContent('Logarithmic');
+  expect(screen.getByRole('combobox', { name: 'Mismatch metric' })).toHaveTextContent('log₁₀(PDF / target)');
   expect(screen.getAllByTestId('histogram-chart')).toHaveLength(4);
   fireEvent.click(screen.getByRole('button',{name:'Normalization details'}));
   expect(screen.getByText(/Reference source:/)).toHaveTextContent('Train');

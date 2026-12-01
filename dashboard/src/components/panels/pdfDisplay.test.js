@@ -6,8 +6,14 @@ import {
   mismatchValue,
   planeOption,
   plotColor,
+  colorbarColorAt,
+  colorbarTicks,
+  colorScalePosition,
+  colorScaleValue,
+  distributionOption,
+  curveOption,
 } from "./pdfDisplay";
-import { diagnosticExportData } from "./pdfDiagnosticExport";
+import { diagnosticExportData, diagnosticPlotOption } from "./pdfDiagnosticExport";
 const state = {
   kind: "pdf_comparison",
   geometry: {
@@ -70,4 +76,41 @@ test("exports preserve raw data, selected extent, reference uncertainty and exce
   );
   expect(hist.points).toHaveLength(4);
   expect(hist.histograms).toHaveLength(2);
+});
+
+test("mismatch legends center zero without changing asymmetric limits, including exports", () => {
+  for (const metric of ["relative", "log_ratio"]) {
+    const chosen = { ...settings, metric, limits: { mismatch: { min: -1, max: 10 } } };
+    const model = comparisonModels(state, "overall", chosen).mismatch;
+    expect(model.limits).toMatchObject({ min: -1, max: 10 });
+    expect(colorbarColorAt(model, 0.5)).toBe(MATCH_COLOR);
+    expect(colorbarTicks(model)).toEqual([{ position: 0, value: -1 }, { position: 0.5, value: 0 }, { position: 1, value: 10 }]);
+    for (const value of [-1, -0.5, 0, 5, 10])
+      expect(colorScaleValue(colorScalePosition(value, model.limits, true), model.limits, true)).toBeCloseTo(value);
+    const exported = diagnosticPlotOption(state, chosen, "overall", "mismatch");
+    const graphics = exported.graphic[0].children;
+    expect(graphics.filter((item) => item.type === "rect")[32].style.fill).toBe(MATCH_COLOR);
+    expect(graphics.find((item) => item.type === "text" && item.style.text === "0").style).toMatchObject({ x: 192, align: "center" });
+  }
+  // A manual range excluding zero stays monotonic and retains its actual bounds.
+  expect(colorScaleValue(0.5, { min: 2, max: 10 }, true)).toBe(6);
+});
+
+test("density plots and histograms default to logarithmic scales and retain explicit linear choices", () => {
+  const defaults = { normalization: "reference" };
+  const models = comparisonModels(state, "overall", defaults);
+  expect(models.target.log).toBe(true);
+  expect(curveOption(models, defaults).yAxis[0].type).toBe("log");
+  expect(distributionOption(models, defaults).xAxis.type).toBe("log");
+  expect(comparisonModels(state, "overall", { ...defaults, log: false }).target.log).toBe(false);
+  expect(distributionOption(models, { histogramLog: false }).xAxis.type).toBe("value");
+  expect(models.mismatch.metric).toBe("log_ratio");
+  const mismatch = curveOption(models, { ...defaults, auxiliary: "mismatch" }, true);
+  expect(mismatch.series[0].name).toBe("log₁₀(PDF / target)");
+  expect(mismatch.series[0].data[3][1]).toBeCloseTo(Math.log10(2));
+  for (const plot of ["target", "sampler"]) {
+    const exported = diagnosticPlotOption(state, defaults, "overall", plot);
+    const labels = exported.graphic[0].children.filter((item) => item.type === "text").map((item) => item.style.text);
+    expect(labels.every((label) => /^-?[\d.]+e-?\d+$/.test(label))).toBe(true);
+  }
 });

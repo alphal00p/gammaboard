@@ -28,6 +28,27 @@ In a checkout, `./gb` builds the client and invokes `./gammaboard` for local run
 operations. These launchers default to `dev-optim`; set `GAMMABOARD_PROFILE=release`
 for release builds. Prepared binaries avoid build work at invocation time.
 
+`GAMMABOARD_BACKEND=base|symbolica|gammaloop` selects the service backend for
+the checkout launchers, independently of optimization. The default is `gammaloop`;
+the client stays lightweight in every case.
+
+| Nix shell | Launcher backend | FORM |
+| --- | --- | --- |
+| `nix develop` or `nix develop .#gammaloop` | `gammaloop` | Version pinned to GammaLoop's development environment |
+| `nix develop .#base` | `base` | Not included |
+
+Both shells provide shared development tools and set `GAMMABOARD_BACKEND`.
+Direct Cargo commands still require the feature flags above; changing Cargo flags
+does not change the shell's available tools. Outside Nix, install FORM separately
+when needed for GammaLoop state generation.
+
+Run and task validation reuse GammaLoop domain metadata for matching evaluator
+configurations. The bounded in-memory cache checks saved-state files for changes;
+it is cleared on service restart. Configurations with preprocessing commands or
+writable preprocessing bypass the cache. Workers still construct their own evaluators.
+Campaign edit confirmation rechecks queue revisions and state-file identities before
+committing; expensive discovery runs outside the controller lock.
+
 For an installed client, service discovery checks `GAMMABOARD_SERVICE_BINARY`, then
 a sibling `gammaboard`, then `PATH`. An invalid explicit override fails. Remote
 management needs only `gb`; local start/restart and `gb local` also need the service

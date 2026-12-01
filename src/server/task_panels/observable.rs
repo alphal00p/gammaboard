@@ -15,6 +15,11 @@ pub(super) fn histogram_bundle_panel(
     object.entry("actions").or_insert_with(|| json!({}))["upload_bundle"] = json!(true);
     object.entry("actions").or_insert_with(|| json!({}))["export"] = json!(true);
     let histograms = object.get("histograms")?.as_object()?;
+    let mut titles = std::collections::BTreeSet::new();
+    let repeated_titles = histograms
+        .values()
+        .filter_map(|h| h.get("title")?.as_str())
+        .any(|title| !titles.insert(title));
     let rows = histograms
         .iter()
         .map(|(name, histogram)| {
@@ -49,8 +54,35 @@ pub(super) fn histogram_bundle_panel(
         rows,
         Some(payload),
         TableStateOptions {
-            visible_column_indices: vec![1, 2, 3, 4],
+            visible_column_indices: if repeated_titles {
+                vec![0, 1, 2, 3, 4]
+            } else {
+                vec![1, 2, 3, 4]
+            },
             row_keys: Some(row_keys),
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_titles_show_the_distinct_observable_names() {
+        let panel = histogram_bundle_panel(
+            "campaign_histograms",
+            "Observables",
+            json!({
+                "histograms": {
+                    "jet_pt_002": {"title":"jet_pt","bins":[]},
+                    "jet_pt_050": {"title":"jet_pt","bins":[]}
+                }
+            }),
+        )
+        .unwrap();
+        let value = serde_json::to_value(panel).unwrap();
+        assert_eq!(value["row_keys"], json!(["jet_pt_002", "jet_pt_050"]));
+        assert_eq!(value["visible_column_indices"], json!([0, 1, 2, 3, 4]));
+    }
 }

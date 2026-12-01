@@ -1,6 +1,6 @@
+import SearchableSelect from "../common/SearchableSelect";
 import {
   Alert,
-  Autocomplete,
   IconButton,
   TextField,
   Tooltip,
@@ -466,9 +466,11 @@ const TablePanel = ({
             omitted from the combined result.
           </Alert>
         ) : null}
+        {isHistogramBundle && observableOptions.length === 0 && omittedHistogramCount === 0 &&
+          <Alert severity="info" sx={{ mb: 2 }}>{payload.empty_message || "No observable data is available yet."}</Alert>}
         {isHistogramBundle && observableOptions.length > 0 ? <>
           {selectedObservable && <Stack direction="row" spacing={1} alignItems="center" sx={{ my: 1.5, minWidth: 0 }}>
-            <Autocomplete size="small" disableClearable blurOnSelect clearOnBlur={false} selectOnFocus={false}
+            <SearchableSelect size="small" disableClearable blurOnSelect clearOnBlur={false} selectOnFocus={false}
               options={observableOptions} value={selectedObservable}
               inputValue={observableSearchActive ? observableQuery : selectedObservable.label}
               onFocus={() => setObservableSearchActive(true)}

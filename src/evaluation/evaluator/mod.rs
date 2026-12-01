@@ -9,6 +9,7 @@ pub(crate) mod process;
 mod symbolica;
 mod symbolica_config;
 pub(crate) mod unit;
+pub(crate) mod validation_cache;
 
 use crate::core::{AccumulatorConfig, EngineError, EvaluatorConfig};
 use crate::evaluation::Evaluator;
@@ -57,7 +58,14 @@ impl EvaluatorConfig {
     pub fn resolve_domain(&self) -> Result<Domain, EngineError> {
         match self {
             Self::Gammaloop { params } => {
-                GammaLoopEvaluator::resolve_domain_from_params(params.clone())
+                #[cfg(feature = "gammaloop")]
+                {
+                    validation_cache::resolve_domain(params.clone())
+                }
+                #[cfg(not(feature = "gammaloop"))]
+                {
+                    GammaLoopEvaluator::resolve_domain_from_params(params.clone())
+                }
             }
             Self::Unit { params } => Ok(Domain::rectangular(
                 params.continuous_dims,

@@ -1,5 +1,6 @@
+import SearchableSelect from "./common/SearchableSelect";
 import { useRef, useState } from "react";
-import { Autocomplete, Box, Chip, CircularProgress, FormControlLabel, Switch, TextField, Typography } from "@mui/material";
+import { Box, Chip, CircularProgress, FormControlLabel, Switch, TextField, Typography } from "@mui/material";
 import { formatRunLabel, formatRunSecondaryLabel, orderRunsForSelector } from "../utils/runs";
 import { useRunSearch } from "../hooks/useRunSearch";
 import StatusChip from "./common/StatusChip";
@@ -30,7 +31,7 @@ const RunSelector = ({
         control={<Switch size="small" checked={showChildRuns}
           onChange={(event) => onShowChildRunsChange?.(event.target.checked)} />} />
     </Box>
-    <Autocomplete fullWidth size="small" value={selected} options={options} disableClearable openOnFocus
+    <SearchableSelect fullWidth size="small" value={selected} options={options} disableClearable openOnFocus
       open={open} onOpen={() => setOpen(true)} onClose={(_, reason) => {
         if (reason === "selectOption" && keepOpen.current) { keepOpen.current = false; return; }
         setOpen(false);

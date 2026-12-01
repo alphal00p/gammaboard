@@ -1165,6 +1165,14 @@ fn estimate_eta_seconds(
 #[cfg(feature = "gammaloop")]
 fn gammaloop_histogram_bundle_panel(accumulator: AccumulatorState) -> Option<PanelState> {
     let mut payload = crate::services::results::observable_payload(&accumulator)?;
+    if payload["histograms"]
+        .as_object()
+        .is_some_and(|histograms| histograms.is_empty())
+    {
+        payload["empty_message"] = json!(
+            "No observables have been recorded. Check that observable definitions were saved in the GammaLoop state before starting this task."
+        );
+    }
     if let JsonValue::Object(payload) = &mut payload {
         payload.insert(
             "actions".to_string(),

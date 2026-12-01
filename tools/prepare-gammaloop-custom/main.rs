@@ -8,7 +8,7 @@ use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use gammaloop_api::{
     StateLoadOption,
-    commands::run::PreparedCommand,
+    commands::{run::PreparedCommand, save::SaveState},
     state::{CommandHistory, RunHistory},
 };
 
@@ -118,15 +118,22 @@ fn execute(prepared: Prepared) -> Result<()> {
             .map_err(|e| anyhow::anyhow!("{e:#}"))?
             .flow;
     }
-    if let ControlFlow::Break(save) = flow {
-        save.save(
-            &mut loaded.state,
-            &loaded.run_history,
-            &loaded.default_runtime_settings,
-            &loaded.cli_settings,
-        )
-        .map_err(|e| anyhow::anyhow!("{e:#}"))?;
-    }
+    let save = match flow {
+        ControlFlow::Break(save) => save,
+        // Cards can save intermediate generation stages before configuring
+        // observables. Persist the final session as the native CLI does.
+        ControlFlow::Continue(()) => SaveState {
+            override_state: Some(true),
+            ..Default::default()
+        },
+    };
+    save.save(
+        &mut loaded.state,
+        &loaded.run_history,
+        &loaded.default_runtime_settings,
+        &loaded.cli_settings,
+    )
+    .map_err(|e| anyhow::anyhow!("{e:#}"))?;
     ensure!(
         prepared.output.join("state_manifest.toml").is_file(),
         "no state was saved at {}; include 'save state' in the card or selected command",

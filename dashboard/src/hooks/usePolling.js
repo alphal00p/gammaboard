@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useRef } from "react";
 import { usePageVisible } from "./usePageVisible";
 import { useWorkspaceActive } from "../components/common/WorkspaceTabs";
+import { dropdownIsActive, subscribeDropdownActivity, useDropdownActivity } from "./dropdownActivity";
 
 export const usePolling = ({ enabled = true, intervalMs, poll, reset = null, paused = false }) => {
   const workspaceActive = useWorkspaceActive();
   const pageVisible = usePageVisible();
-  const active = workspaceActive && !paused && pageVisible;
+  const dropdownActive = useDropdownActivity();
+  const active = workspaceActive && !paused && pageVisible && !dropdownActive;
   const resetSource = useRef(null);
   const timeoutRef = useRef(null);
   const controllerRef = useRef(null);
@@ -19,8 +21,18 @@ export const usePolling = ({ enabled = true, intervalMs, poll, reset = null, pau
     }
   }, []);
 
+  useEffect(() => subscribeDropdownActivity(() => {
+    // Abort synchronously on open, including responses that arrive before
+    // React applies the paused render. Existing data stays on screen.
+    if (dropdownIsActive()) {
+      clearScheduled();
+      controllerRef.current?.abort();
+    }
+  }), [clearScheduled]);
+
   const run = useCallback(
     async (token) => {
+      if (dropdownIsActive()) return;
       const controller = new AbortController();
       controllerRef.current = controller;
       let nextIntervalMs = intervalMs;
@@ -33,7 +45,7 @@ export const usePolling = ({ enabled = true, intervalMs, poll, reset = null, pau
         }
       } finally {
         if (controllerRef.current === controller) controllerRef.current = null;
-        if (!cancelledRef.current && token === runTokenRef.current && nextIntervalMs != null) {
+        if (!cancelledRef.current && !dropdownIsActive() && token === runTokenRef.current && nextIntervalMs != null) {
           timeoutRef.current = setTimeout(() => {
             const nextToken = runTokenRef.current + 1;
             runTokenRef.current = nextToken;
@@ -46,7 +58,7 @@ export const usePolling = ({ enabled = true, intervalMs, poll, reset = null, pau
   );
 
   const trigger = useCallback(() => {
-    if (!enabled || !active || cancelledRef.current) return;
+    if (!enabled || !active || cancelledRef.current || dropdownIsActive()) return;
     clearScheduled();
     runTokenRef.current += 1;
     if (controllerRef.current) controllerRef.current.abort();

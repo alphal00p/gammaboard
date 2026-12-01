@@ -21,6 +21,7 @@ class FrontendStartupTests(unittest.TestCase):
         self.tools.mkdir()
         for name in ('launch.sh', 'frontend.py'):
             shutil.copy2(ROOT / 'tools' / name, self.tools / name)
+        shutil.copy2(ROOT / 'gammaboard', self.root / 'gammaboard')
         self.dashboard = self.root / 'dashboard'
         (self.dashboard / 'src').mkdir(parents=True)
         (self.dashboard / 'src/app.js').write_text('version one')
@@ -31,11 +32,13 @@ class FrontendStartupTests(unittest.TestCase):
         self.bin = self.root / 'bin'
         self.bin.mkdir()
         self.bash = shutil.which('bash')
-        for name in ('dirname', 'python3'):
+        for name in ('bash', 'dirname', 'python3'):
             (self.bin / name).symlink_to(shutil.which(name))
         self.events = self.root / 'events'
         self.env = dict(os.environ, PATH=str(self.bin), CARGO_TARGET_DIR=str(self.root / 'target'),
                         GAMMABOARD_PROFILE='debug', GB_TEST_EVENTS=str(self.events))
+        self.env.pop('GAMMABOARD_BACKEND', None)
+        self.env.pop('GAMMABOARD_SERVICE_BINARY', None)
         for name in ('cargo', 'rustc', 'node', 'npm'):
             script = self.bin / name
             script.write_text(f'#!{sys.executable}\n' + r'''
@@ -46,7 +49,8 @@ args=sys.argv[1:]
 with open(os.environ['GB_TEST_EVENTS'],'a') as log: log.write(json.dumps([name,*args])+'\n')
 if name=='node': print('v24.0.0')
 if name=='cargo':
-    binary=Path(os.environ['CARGO_TARGET_DIR'])/'debug'/args[args.index('--bin')+1]
+    profile='release' if '--release' in args else args[args.index('--profile')+1] if '--profile' in args else 'debug'
+    binary=Path(os.environ['CARGO_TARGET_DIR'])/profile/args[args.index('--bin')+1]
     binary.parent.mkdir(parents=True,exist_ok=True)
     if not binary.exists():
         binary.write_text("#!/bin/sh\nprintf '%s\\n' '{\"ready\":true}'\n")
@@ -67,8 +71,8 @@ if name=='npm':
     def configure(self, extra='', output='dashboard/build'):
         self.config.write_text(f'{extra}\n[paths]\n[database]\n[server]\ndashboard_dir={json.dumps(output)}\n')
 
-    def launch(self, *args, success=True):
-        result = subprocess.run([self.bash, str(self.tools / 'launch.sh'), 'gb', '--instance',
+    def launch(self, *args, success=True, family='gb'):
+        result = subprocess.run([self.bash, str(self.tools / 'launch.sh'), family, '--instance',
                                  str(self.config), *args], cwd='/', env=self.env,
                                 capture_output=True, text=True, timeout=15, check=False)
         if success:
@@ -186,6 +190,44 @@ if name=='npm':
         self.env['GAMMABOARD_FRONTEND_BASE'] = '/board/'
         self.launch('restart')
         self.assertEqual([call[1] for call in self.calls('npm')], ['ci', 'run', 'run'])
+
+    def test_service_backend_selection_is_independent_of_optimization(self):
+        for backend, profile, flags in [
+            (None, 'debug', []),
+            ('base', 'release', ['--release', '--no-default-features']),
+            ('symbolica', 'debug', ['--no-default-features', '--features', 'symbolica']),
+            ('gammaloop', 'dev-optim', ['--profile', 'dev-optim']),
+        ]:
+            with self.subTest(backend=backend, profile=profile):
+                if backend is not None:
+                    self.env['GAMMABOARD_BACKEND'] = backend
+                self.env['GAMMABOARD_PROFILE'] = profile
+                self.launch('build-info', family='gammaboard')
+                self.assertEqual(self.calls('cargo')[-1], [
+                    'cargo', 'build', '--package', 'gammaboard', '--bin', 'gammaboard', *flags,
+                ])
+
+    def test_client_passes_backend_selection_to_local_service(self):
+        self.env['GAMMABOARD_BACKEND'] = 'base'
+        client = self.root / 'target/debug/gb'
+        client.parent.mkdir(parents=True)
+        client.write_text(f'#!{sys.executable}\n' + '''
+import os, sys
+service = os.environ['GAMMABOARD_SERVICE_BINARY']
+os.execv(service, [service, *sys.argv[1:]])
+''')
+        client.chmod(0o700)
+        self.launch('start', '--api-only')
+        self.assertEqual(self.calls('cargo'), [
+            ['cargo', 'build', '--package', 'gammaboard-client', '--bin', 'gb'],
+            ['cargo', 'build', '--package', 'gammaboard', '--bin', 'gammaboard', '--no-default-features'],
+        ])
+
+    def test_unknown_backend_fails_before_building(self):
+        self.env['GAMMABOARD_BACKEND'] = 'unknown'
+        error = self.launch('start', success=False)
+        self.assertIn('unsupported GAMMABOARD_BACKEND=unknown', error.stderr)
+        self.assertFalse(self.events.exists())
 
 
 if __name__ == '__main__':

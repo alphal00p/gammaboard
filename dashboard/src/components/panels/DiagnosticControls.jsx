@@ -1,4 +1,5 @@
-import { Autocomplete, Button, MenuItem, TextField, Typography } from '@mui/material';
+import SearchableSelect from "../common/SearchableSelect";
+import { Button, MenuItem, TextField, Typography } from '@mui/material';
 import { prefixLabel } from './strataUtils';
 import { ControlBar } from '../common/PanelChrome';
 import {
@@ -23,7 +24,7 @@ export const scopeIndices = (scope, count, page = 0) => {
 export function DiagnosticSelect({ label, options, value, onChange, minWidth = 180 }) {
   if (options.length > 20)
     return (
-      <Autocomplete
+      <SearchableSelect
         size="small"
         disableClearable
         sx={{

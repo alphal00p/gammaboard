@@ -5,7 +5,8 @@ use crate::core::{
     RunTaskState, RunTaskStore, SamplerQueueTuning, SourceRefSpec,
 };
 use crate::core::{IntegrationParams, SamplingConfig};
-use crate::preprocess::{IntegrationDefinition, RunDefinition, prepare_run};
+use crate::evaluation::evaluator::validation_cache::ValidationResources;
+use crate::preprocess::{IntegrationDefinition, PreparedRun, RunDefinition, prepare_run};
 use crate::provenance::RunProvenance;
 use crate::stores::RunProgress;
 use serde::{Deserialize, Serialize};
@@ -173,15 +174,7 @@ pub struct RunValidation {
 pub fn validate_run(config: RunDefinition, probe: bool) -> Result<RunValidation, ApiError> {
     let processed = prepare_run(config)?;
     let domain = processed.domain.clone();
-    let mut context = TaskPreflightContext::from_existing_tasks(
-        &[],
-        processed.integration_params.evaluator.clone(),
-        domain.clone(),
-    )?;
-    // Preprocessing has already resolved this exact initial evaluator's domain.
-    context
-        .validated_evaluators
-        .extend(processed.integration_params.evaluator.clone());
+    let mut context = prepared_context(&processed)?;
     let tasks = &processed.task_queue;
     let mut probes = 0;
     for (index, task) in tasks.iter().enumerate() {
@@ -267,7 +260,12 @@ async fn create_run_with_parent(
     config: RunDefinition,
     parent: Option<&crate::core::traits::RunParentMetadata>,
 ) -> Result<CreatedRun, ApiError> {
-    let processed = prepare_run(config)?;
+    let processed = blocking_validation(move || {
+        let processed = prepare_run(config)?;
+        prepared_context(&processed)?.validate_batch(&processed.task_queue)?;
+        Ok(processed)
+    })
+    .await?;
     let domain = &processed.domain;
     let resolved_integration_params = &processed.integration_params;
     let mut integration_params =
@@ -277,15 +275,6 @@ async fn create_run_with_parent(
     integration_params["run_kind"] = serde_json::json!(processed.kind);
     let initial_tasks = &processed.task_queue;
     let initial_stage_snapshot = &processed.initial_stage;
-
-    preflight_task_batch(
-        store,
-        initial_stage_snapshot.run_id,
-        initial_tasks,
-        resolved_integration_params.evaluator.clone(),
-        domain.clone(),
-    )
-    .await?;
 
     let run_toml = &processed.original_toml;
     let effective_toml = if processed.kind != "integration" {
@@ -405,13 +394,29 @@ pub async fn append_tasks(
         .clone()
         .ok_or_else(|| ApiError::Internal(format!("run {run_id} is missing domain")))?;
     let existing = store.list_run_tasks(run_id).await?;
-    TaskPreflightContext::from_existing_tasks(&existing, integration_params.evaluator, domain)?
-        .validate_batch(&tasks)?;
-    if run.spawn_kind.as_deref() == Some("integration_campaign") {
-        let mut next = existing.iter().map(task_definition).collect::<Vec<_>>();
-        next.extend(tasks.iter().cloned());
-        validate_queue_definition(&run, &next)?;
-    }
+    let (validation_existing, validation_tasks) = (existing.clone(), tasks.clone());
+    blocking_validation(move || {
+        if run.spawn_kind.as_deref() == Some("integration_campaign") {
+            let mut next = validation_existing
+                .iter()
+                .map(task_definition)
+                .collect::<Vec<_>>();
+            next.extend(validation_tasks);
+            validate_queue_definition(&run, &next)
+        } else {
+            crate::services::validation::validate_integration_resources(
+                &integration_params,
+                &validation_tasks,
+            )?;
+            TaskPreflightContext::from_existing_tasks(
+                &validation_existing,
+                integration_params.evaluator,
+                domain,
+            )?
+            .validate_batch(&validation_tasks)
+        }
+    })
+    .await?;
     if tasks.is_empty() {
         return Err(ApiError::BadRequest("provide at least one task".into()));
     }
@@ -468,7 +473,9 @@ pub async fn remove_pending_task(
         .filter(|task| task.id != task_id)
         .map(task_definition)
         .collect::<Vec<_>>();
-    validate_queue_definition(&run, &definitions)?;
+    let accepted = tasks.clone();
+    blocking_validation(move || validate_queue_using_accepted(&run, &definitions, &accepted))
+        .await?;
     store
         .apply_task_queue_change(run_id, &tasks, TaskQueueChange::Remove { task_id })
         .await?;
@@ -750,7 +757,7 @@ pub async fn edit_pending_task(
             }
         })
         .collect::<Vec<_>>();
-    validate_queue_definition(&run, &definitions)?;
+    blocking_validation(move || validate_queue_definition(&run, &definitions)).await?;
     store
         .apply_task_queue_change(
             run_id,
@@ -767,6 +774,24 @@ pub async fn edit_pending_task(
 pub(crate) fn validate_queue_definition(
     run: &RunProgress,
     tasks: &[RunTaskInput],
+) -> Result<(), ApiError> {
+    validate_queue(run, tasks, None)
+}
+
+/// Eligibility/removal may reuse domains of configurations already accepted into this queue.
+/// New configurations still go through discovery; task dependencies are always revalidated.
+pub(crate) fn validate_queue_using_accepted(
+    run: &RunProgress,
+    tasks: &[RunTaskInput],
+    accepted: &[RunTask],
+) -> Result<(), ApiError> {
+    validate_queue(run, tasks, Some(accepted))
+}
+
+fn validate_queue(
+    run: &RunProgress,
+    tasks: &[RunTaskInput],
+    accepted: Option<&[RunTask]>,
 ) -> Result<(), ApiError> {
     if run.spawn_kind.as_deref() == Some("integration_campaign")
         && !tasks.iter().any(|task| {
@@ -793,28 +818,54 @@ pub(crate) fn validate_queue_definition(
         .domain
         .clone()
         .ok_or_else(|| ApiError::Internal("run has no domain".into()))?;
-    if run.spawn_kind.as_deref() == Some("integration_campaign") {
-        let raw = canonical_run_toml(
-            &run.run_name,
-            &params,
-            run.target.as_ref(),
-            run.target_error.as_ref(),
-            tasks,
-        )?;
-        campaign_component_schema(parse_run_add_config_toml(&raw)?)?;
+    if accepted.is_none() {
+        crate::services::validation::validate_integration_resources(&params, tasks)?;
     }
-    TaskPreflightContext::from_existing_tasks(&[], params.evaluator, domain)?.validate_batch(tasks)
+    let mut context =
+        TaskPreflightContext::from_existing_tasks(&[], params.evaluator.clone(), domain)?;
+    if let Some(accepted) = accepted {
+        context.validated_evaluators.extend(params.evaluator);
+        context.validated_evaluators.extend(
+            accepted
+                .iter()
+                .filter_map(|task| task.task.evaluator_config()),
+        );
+    }
+    if run.spawn_kind.as_deref() == Some("integration_campaign") {
+        campaign_schema(&mut context, tasks).map(|_| ())
+    } else {
+        context.validate_batch(tasks)
+    }
 }
 
-pub(crate) fn campaign_component_schema(config: RunDefinition) -> Result<Vec<String>, ApiError> {
-    let prepared = prepare_run(config)?;
+fn prepared_context(prepared: &PreparedRun) -> Result<TaskPreflightContext, ApiError> {
     let mut context = TaskPreflightContext::from_existing_tasks(
         &[],
-        prepared.integration_params.evaluator,
-        prepared.domain,
+        prepared.integration_params.evaluator.clone(),
+        prepared.domain.clone(),
     )?;
+    // The initial domain was discovered during preparation, including a task-local evaluator.
+    context
+        .validated_evaluators
+        .extend(prepared.integration_params.evaluator.clone().or_else(|| {
+            prepared
+                .task_queue
+                .iter()
+                .find_map(|task| task.task.evaluator_config())
+        }));
+    Ok(context)
+}
+
+pub(crate) fn prepared_campaign_schema(prepared: &PreparedRun) -> Result<Vec<String>, ApiError> {
+    campaign_schema(&mut prepared_context(prepared)?, &prepared.task_queue)
+}
+
+fn campaign_schema(
+    context: &mut TaskPreflightContext,
+    tasks: &[RunTaskInput],
+) -> Result<Vec<String>, ApiError> {
     let mut schema = None;
-    for task in &prepared.task_queue {
+    for task in tasks {
         context.validate_task(task)?;
         if matches!(
             task.task,
@@ -853,26 +904,26 @@ pub(crate) fn campaign_component_schema(config: RunDefinition) -> Result<Vec<Str
     schema.ok_or_else(|| ApiError::BadRequest("child has no publishing task".into()))
 }
 
-async fn preflight_task_batch(
-    store: &(impl AggregationStore + RunTaskStore),
-    run_id: i32,
+pub(crate) fn validation_resources(
+    params: &IntegrationParams,
     tasks: &[RunTaskInput],
-    evaluator: Option<EvaluatorConfig>,
-    domain: Domain,
-) -> Result<(), ApiError> {
-    let existing_tasks = if run_id > 0 {
-        store.list_run_tasks(run_id).await?
-    } else {
-        Vec::new()
-    };
-    let mut context =
-        TaskPreflightContext::from_existing_tasks(&existing_tasks, evaluator, domain)?;
-    if run_id == 0 {
-        context
-            .validated_evaluators
-            .extend(context.current_evaluator.clone());
+) -> Result<ValidationResources, ApiError> {
+    let mut resources = ValidationResources::default();
+    if let Some(evaluator) = &params.evaluator {
+        resources.include(evaluator)?;
     }
-    context.validate_batch(tasks)
+    for evaluator in tasks.iter().filter_map(|task| task.task.evaluator_config()) {
+        resources.include(&evaluator)?;
+    }
+    Ok(resources)
+}
+
+pub(crate) async fn blocking_validation<T: Send + 'static>(
+    validate: impl FnOnce() -> Result<T, ApiError> + Send + 'static,
+) -> Result<T, ApiError> {
+    tokio::task::spawn_blocking(validate)
+        .await
+        .map_err(|error| ApiError::Internal(format!("validation failed: {error}")))?
 }
 
 struct TaskPreflightContext {

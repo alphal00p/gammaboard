@@ -16,6 +16,7 @@ export const SIGN_COLORS = ["#d55e00", "#ffffff", "#0072b2"];
 export const MISSING_COLOR = "#888888";
 export const ZERO_COLOR = "#e5e5e5";
 export const MATCH_COLOR = "#c6e8c3";
+export const pdfMismatchMetric = (value) => value === "relative" ? "relative" : "log_ratio";
 const interpolate = (colors, fraction) => {
   const x = Math.max(0, Math.min(1, fraction)) * (colors.length - 1),
     i = Math.min(colors.length - 2, Math.floor(x));
@@ -72,28 +73,54 @@ export const plotColor = (model, i) => {
   if (model.c.status[i] === "both_zero") return ZERO_COLOR;
   return v == null ? MISSING_COLOR : mismatchColor(v, model.limits);
 };
+// Coordinates are linear values or already transformed logarithms. A diverging
+// scale gives each side of zero half the space without changing either bound.
+export const colorScalePosition = (value, { min, max }, centered = false) =>
+  centered && min < 0 && max > 0
+    ? value <= 0 ? (value - min) / -min / 2 : 0.5 + value / max / 2
+    : (value - min) / (max - min);
+export const colorScaleValue = (position, { min, max }, centered = false) =>
+  centered && min < 0 && max > 0
+    ? position <= 0.5 ? min * (1 - 2 * position) : max * (2 * position - 1)
+    : min + position * (max - min);
+
+export const colorbarColorAt = (model, position) => {
+  const value = colorScaleValue(position, model.limits, model.kind === "mismatch");
+  return model.kind === "mismatch"
+    ? mismatchColor(value, model.limits)
+    : densityColor(model.log ? 10 ** value : value, model.limits, model.log, model.palette);
+};
+export const colorbarTicks = (model) => {
+  const { min, max } = model.limits;
+  const ticks = [
+    { position: 0, value: model.log ? 10 ** min : min },
+    { position: 1, value: model.log ? 10 ** max : max },
+  ];
+  if (model.kind === "mismatch" && min < 0 && max > 0)
+    ticks.splice(1, 0, { position: 0.5, value: 0 });
+  return ticks;
+};
+export const formatColorLimit = (value, scientific = false) => {
+  if (!finite(value)) return "Unavailable";
+  if (value === 0) return scientific ? "0e0" : "0";
+  if (scientific || Math.abs(value) >= 1e4 || Math.abs(value) < 1e-3) {
+    const [mantissa, exponent] = value.toExponential(2).split("e");
+    return `${Number(mantissa)}e${Number(exponent)}`;
+  }
+  return String(Number(value.toPrecision(3)));
+};
+export const formatColorbarValue = (model, value) =>
+  formatColorLimit(value, model.log && ["target", "sampler"].includes(model.kind));
 export const colorGradient = (model) => {
-  const stops = Array.from({ length: 65 }, (_, i) => {
-    const t = i / 64,
-      v = model.limits.min + t * (model.limits.max - model.limits.min);
-    const color =
-      model.kind === "mismatch"
-        ? mismatchColor(v, model.limits)
-        : densityColor(
-            model.log ? 10 ** v : v,
-            model.limits,
-            model.log,
-            model.palette,
-          );
-    return `${color} ${100 * t}%`;
-  });
+  const stops = Array.from({ length: 65 }, (_, i) =>
+    `${colorbarColorAt(model, i / 64)} ${100 * i / 64}%`);
   return `linear-gradient(to right, ${stops.join(",")})`;
 };
 export const comparisonModels = (state, scope, settings, comparison) => {
   const c = comparison || pdfComparison(state, scope, settings.normalization);
-  const log = settings.log,
+  const log = settings.log !== false,
     palette = settings.palette || "Viridis",
-    metric = settings.metric || "log_ratio";
+    metric = pdfMismatchMetric(settings.metric);
   const limits = (role, arrays, logarithmic = false) =>
     sharedColorLimits(arrays, {
       log: logarithmic,
@@ -207,9 +234,9 @@ export const curveOption = (
   const kind = auxiliary ? settings.auxiliary : "density";
   const option = lineComparisonOption(models.c, {
     view: kind === "sign" ? "mismatch" : kind,
-    metric: settings.metric,
+    metric: pdfMismatchMetric(settings.metric),
     mode: settings.normalization === "slice" ? "shape" : "reference",
-    log: !auxiliary && settings.log,
+    log: !auxiliary && settings.log !== false,
     prefixes: [],
     value,
   });
@@ -239,7 +266,7 @@ export const distributionOption = (models, settings, mismatch = false) => {
   const arrays = mismatch
     ? [models.mismatch.values]
     : [models.c.target, models.c.pdf];
-  const log = !mismatch && Boolean(settings.histogramLog);
+  const log = !mismatch && settings.histogramLog !== false;
   const bins = diagnosticHistograms(
     arrays,
     40,

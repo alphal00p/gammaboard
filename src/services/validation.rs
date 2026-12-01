@@ -9,10 +9,17 @@ pub(crate) fn validate_resources(config: &RunDefinition) -> Result<(), EngineErr
     let Some(config) = config.integration() else {
         return Ok(());
     };
-    if let Some(evaluator) = &config.params.evaluator {
+    validate_integration_resources(&config.params, &config.task_queue)
+}
+
+pub(crate) fn validate_integration_resources(
+    params: &crate::core::IntegrationParams,
+    tasks: &[crate::core::RunTaskInput],
+) -> Result<(), EngineError> {
+    if let Some(evaluator) = &params.evaluator {
         validate_value(&serde_json::to_value(evaluator).unwrap(), "evaluator")?;
     }
-    for (index, task) in config.task_queue.iter().enumerate() {
+    for (index, task) in tasks.iter().enumerate() {
         validate_value(
             &serde_json::to_value(task).unwrap(),
             &format!("task_queue[{index}]"),

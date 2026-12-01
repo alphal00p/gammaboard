@@ -1,8 +1,11 @@
 {
-  description = "GammaBoard development shell";
+  description = "GammaBoard development shells";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
+
+    # Match the FORM package used by GammaLoop 00d7f4c9's development shell.
+    gammaloop-nixpkgs.url = "github:NixOS/nixpkgs/02f5696b0e6097e589076d886b317b83ff0437d7";
 
     crane = {
       url = "github:ipetkov/crane";
@@ -22,6 +25,7 @@
   outputs = {
     self,
     nixpkgs,
+    gammaloop-nixpkgs,
     crane,
     fenix,
     flake-utils,
@@ -84,8 +88,9 @@
           ' apptainer "$@"
       '';
 
-    in {
-      devShells.default = craneLib.devShell {
+      mkDevShell = backend: craneLib.devShell {
+
+        GAMMABOARD_BACKEND = backend;
 
         RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
         GLIBC_TUNABLES = "glibc.rtld.optional_static_tls=10000";
@@ -100,7 +105,7 @@
         LD_LIBRARY_PATH = runtimeLibPath;
         DYLD_LIBRARY_PATH = runtimeLibPath;
 
-        packages = with pkgs; [
+        packages = (with pkgs; [
           just
           openssl
           gmp
@@ -146,7 +151,15 @@
             };
             cargoHash = "sha256-GTixU2ZJZVMrEWLOfWjEnXMVLG2+cpkPbJuNnkTuFfo=";
           })
+        ]) ++ lib.optionals (backend == "gammaloop") [
+          gammaloop-nixpkgs.legacyPackages.${system}.form
         ];
+      };
+    in {
+      devShells = rec {
+        base = mkDevShell "base";
+        gammaloop = mkDevShell "gammaloop";
+        default = gammaloop;
       };
     });
 }

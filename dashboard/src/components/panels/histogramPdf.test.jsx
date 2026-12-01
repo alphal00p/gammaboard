@@ -15,7 +15,7 @@ const histogram = { title: "Energy", bins: [
 ] };
 const payload = { histograms: { hidden_key: histogram, angle: { ...histogram, title: "Angle" } } };
 const bundles = [{ label: "reference.json", id: "ref", histograms: {
-  fallback: { ...histogram, title: "Other" }, Energy: histogram, Angle: histogram,
+  fallback: { ...histogram, title: "Other" }, Energy: histogram, Angle: { ...histogram, title: "Angle" },
 }, selectionsByHistogram: { angle: { selectedHistograms: ["fallback"] } } }];
 
 test.each([false, true])("exports every observable on one page with display rebinning (comparisons: %s)", async (includeComparisons) => {

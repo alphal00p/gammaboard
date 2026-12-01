@@ -776,6 +776,25 @@ mod partial_observable_tests {
     }
 
     #[test]
+    fn campaign_variants_with_shared_titles_are_combined_by_name() {
+        let mut wide = histogram(2, 12., 80.);
+        wide["bins"][0]["x_max"] = json!(2.);
+        let a = json!({"histograms":{"jet_pt":histogram(2,2.,2.),"jet_pt_002":histogram(2,4.,10.),"jet_pt_050":wide}});
+        let mut b = a.clone();
+        b["histograms"]["jet_pt_002"] = histogram(2, 6., 20.);
+        let combined =
+            combine_observable_bundles(&[("A", 1., Some(a)), ("B", 2., Some(b))]).unwrap();
+        assert_eq!(combined["histograms"].as_object().unwrap().len(), 3);
+        assert_eq!(combined["histograms"]["jet_pt"]["bins"][0]["value"], 3.);
+        assert_eq!(combined["histograms"]["jet_pt_002"]["bins"][0]["value"], 8.);
+        assert_eq!(
+            combined["histograms"]["jet_pt_050"]["bins"][0]["value"],
+            18.
+        );
+        assert_eq!(combined["omitted_incompatible_histograms"], json!([]));
+    }
+
+    #[test]
     fn campaign_observables_do_not_require_errors_and_skip_unavailable_child_means() {
         let mut unavailable = histogram(10, 100., 1000.);
         unavailable["bins"][0]["estimate"] = json!({"mean":null,"error":null});

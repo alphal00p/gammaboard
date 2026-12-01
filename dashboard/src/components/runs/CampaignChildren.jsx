@@ -1,5 +1,6 @@
+import SearchableSelect from "../common/SearchableSelect";
 import { lazy, useEffect, useMemo, useState } from "react";
-import { Alert, Autocomplete, Box, Button, Card, CardContent, Checkbox, Dialog, DialogActions, DialogContent, DialogTitle, MenuItem, Stack, TextField, Typography } from "@mui/material";
+import { Alert, Box, Button, Card, CardContent, Checkbox, Dialog, DialogActions, DialogContent, DialogTitle, MenuItem, Stack, TextField, Typography } from "@mui/material";
 import { useAuth } from "../../auth/AuthProvider";
 import { useCampaign } from "../../hooks/useCampaign";
 import { applyCampaignEdit, fetchRunDefinition, fetchRuns, previewCampaignEdit } from "../../services/api";
@@ -82,7 +83,7 @@ export default function CampaignChildren({ runId, taskId }) {
     try { setRequestId(createRequestId()); setError(null); }
     catch (error) { invalidate(); setError(error.message); }
   };
-  const targets = <Autocomplete multiple disableCloseOnSelect options={rows} value={selected}
+  const targets = <SearchableSelect multiple disableCloseOnSelect options={rows} value={selected}
     isOptionEqualToValue={(a,b) => a.run_id === b.run_id} getOptionLabel={(child) => child.label || child.name || `#${child.run_id}`}
     getOptionDisabled={(child) => !child.applicable} disabled={!editable || busy}
     onChange={(_, next) => selectTargets(next)}
@@ -112,12 +113,12 @@ export default function CampaignChildren({ runId, taskId }) {
         {action === "remove_task" && <TextField select label="Task name" value={taskName} onChange={(e) => { setTaskName(e.target.value); invalidate(); }}>
           {(data?.task_names ?? []).map((task) => <MenuItem key={task.name} value={task.name}>{task.name} — {task.count}/{children.length} children</MenuItem>)}
         </TextField>}
-        {["create", "delete"].includes(action) && <Autocomplete options={children} value={source} disabled={busy}
+        {["create", "delete"].includes(action) && <SearchableSelect options={children} value={source} disabled={busy}
           getOptionLabel={(child) => `${child.label || child.name} (#${child.run_id})`} isOptionEqualToValue={(a,b) => a.run_id === b.run_id}
           onChange={(_,child) => { if (action === "create") chooseTemplate(child); else { setSource(child); invalidate(); } }}
           renderOption={(props,child) => { const {key,...rest}=props; return <li key={key} {...rest}><Box sx={{flex:1}}>{child.label || child.name}</Box><StatusChip status={child.status} /></li>; }}
           renderInput={(params) => <TextField {...params} label={action === "create" ? "Start from child (optional)" : "Child run"} />} />}
-        {action === "adopt" && <Autocomplete options={candidates} value={source} disabled={busy} filterOptions={(options) => options}
+        {action === "adopt" && <SearchableSelect options={candidates} value={source} disabled={busy} filterOptions={(options) => options}
           getOptionLabel={(run) => `${run.run_name} (#${run.run_id})`} isOptionEqualToValue={(a,b) => a.run_id === b.run_id}
           onInputChange={(_,value,reason) => { if (reason === "input" || reason === "clear") setSearch(value); }}
           onChange={(_,run) => { setSource(run); setLabel(run?.run_name || ""); invalidate(); }}

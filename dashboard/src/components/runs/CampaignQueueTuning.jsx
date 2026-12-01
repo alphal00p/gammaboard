@@ -1,4 +1,5 @@
-import { Alert, Autocomplete, Box, Button, Checkbox, MenuItem, Stack, TextField, Typography } from "@mui/material";
+import SearchableSelect from "../common/SearchableSelect";
+import { Alert, Box, Button, Checkbox, MenuItem, Stack, TextField, Typography } from "@mui/material";
 import { useMemo, useState } from "react";
 import { useAuth } from "../../auth/AuthProvider";
 import { updateCampaignTuning } from "../../services/api";
@@ -50,7 +51,7 @@ export default function CampaignQueueTuning({ runId, taskId, resource }) {
     <LoadingStatus loading={resource.isFetching || busy} label={busy ? "Applying queue tuning…" : "Loading child settings…"} />
     {resource.error && <Alert severity="error">{resource.error.message}</Alert>}
     {message && <Alert severity={message.severity}>{message.text}</Alert>}
-    <Autocomplete multiple limitTags={3} disableCloseOnSelect options={children} value={selected} getOptionLabel={(child) => child.label}
+    <SearchableSelect multiple limitTags={3} disableCloseOnSelect options={children} value={selected} getOptionLabel={(child) => child.label}
       isOptionEqualToValue={(a,b) => a.label === b.label} disabled={busy}
       onChange={(_,next) => setSelection(next.map((c)=>c.label))}
       renderOption={(props,child,{selected}) => {const {key,...rest}=props; return <li key={key} {...rest}><Checkbox checked={selected} />{child.label}{child.run_id == null ? " · planned" : ` · #${child.run_id}`}</li>;}}

@@ -3,10 +3,11 @@ use super::{
     PgStore,
     campaign::{campaign_task, lock_controller, save_task},
 };
+use crate::evaluation::evaluator::validation_cache::ValidationResources;
 use crate::{
     api::{
         ApiError,
-        runs::{self, task_definition, validate_queue_definition},
+        runs::{self, task_definition},
     },
     core::{
         IntegrationCampaignChildSpec, RunReadStore, RunTask, RunTaskInput, RunTaskSpec,
@@ -54,6 +55,15 @@ fn revision(tasks: &[RunTask]) -> Value {
             .collect::<Vec<_>>()
     )
 }
+fn queue_revision(run: &RunProgress, tasks: &[RunTask]) -> Value {
+    json!({"tasks":revision(tasks),"archived":run.archived,"parent_run_id":run.parent_run_id,
+        "parent_task_id":run.parent_task_id,"spawn_kind":run.spawn_kind,"spawn_label":run.spawn_label,
+        "integration_params":run.integration_params,"domain":run.domain})
+}
+
+fn stale_preview() -> ApiError {
+    bad("children or task definitions changed; review a fresh preview before applying")
+}
 fn publishing(tasks: &[RunTaskInput]) -> bool {
     tasks.iter().any(|t| {
         matches!(
@@ -99,7 +109,6 @@ fn changed_queue(
     if !publishing(&next) {
         return Err(bad("a child must retain a publishing sample task"));
     }
-    validate_queue_definition(run, &next)?;
     Ok(next)
 }
 
@@ -149,27 +158,35 @@ impl PgStore {
             rows.push(json!({"run_id":child.run_id,"label":child.spawn_label,"name":child.run_name,"status":child.lifecycle_state,"failed":tasks.iter().any(|t|t.state==RunTaskState::Failed)}));
             queues.push((child, tasks));
         }
-        let mut task_names = Vec::new();
-        for name in names {
-            let edit = ChildEdit {
-                action: "remove_task".into(),
-                task_name: name.clone(),
-                toml: String::new(),
-                children: vec![],
-                run_id: None,
-                label: String::new(),
-                coefficient: 1.,
-                expected: None,
-                request_id: None,
-            };
-            let count = queues
-                .iter()
-                .filter(|(run, tasks)| changed_queue(run, tasks, &edit).is_ok())
-                .count();
-            if count > 0 {
-                task_names.push(json!({"name":name,"count":count}));
+        let task_names = runs::blocking_validation(move || {
+            let mut task_names = Vec::new();
+            for name in names {
+                let edit = ChildEdit {
+                    action: "remove_task".into(),
+                    task_name: name.clone(),
+                    toml: String::new(),
+                    children: vec![],
+                    run_id: None,
+                    label: String::new(),
+                    coefficient: 1.,
+                    expected: None,
+                    request_id: None,
+                };
+                let count = queues
+                    .iter()
+                    .filter(|(run, tasks)| {
+                        changed_queue(run, tasks, &edit)
+                            .and_then(|next| runs::validate_queue_using_accepted(run, &next, tasks))
+                            .is_ok()
+                    })
+                    .count();
+                if count > 0 {
+                    task_names.push(json!({"name":name,"count":count}));
+                }
             }
-        }
+            Ok(task_names)
+        })
+        .await?;
         let operations:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('id',id::text,'run_id',run_id,'operation',operation,'state',state,'error',error) FROM campaign_child_edits WHERE campaign_task_id=$1 ORDER BY id DESC LIMIT 20").bind(task).fetch_all(self.pool()).await.map_err(crate::core::StoreError::from)?;
         Ok(json!({"children":rows,"task_names":task_names,"operations":operations}))
     }
@@ -179,6 +196,18 @@ impl PgStore {
         run: i32,
         task: i64,
         edit: &ChildEdit,
+    ) -> Result<Value, ApiError> {
+        self.campaign_edit_preview(run, task, edit, None).await
+    }
+
+    /// A checked preview is server-owned. Under the controller lock only recheck
+    /// current definitions/eligibility and resource identities, never discover evaluators.
+    async fn campaign_edit_preview(
+        &self,
+        run: i32,
+        task: i64,
+        edit: &ChildEdit,
+        checked: Option<&Value>,
     ) -> Result<Value, ApiError> {
         if self
             .get_run_progress(run)
@@ -206,6 +235,10 @@ impl PgStore {
         else {
             return Err(bad("not an integration campaign"));
         };
+        if checked.is_some_and(|checked| checked["campaign"] != json!(parent.task)) {
+            return Err(stale_preview());
+        }
+        let mut resources = ValidationResources::default();
         let mut result = json!({"campaign":parent.task,"children":[],"action":edit.action,"toml":edit.toml,"task_name":edit.task_name});
         if ["add_task", "remove_task"].contains(&edit.action.as_str()) {
             let mut rows = Vec::new();
@@ -214,10 +247,49 @@ impl PgStore {
                 .await?
             {
                 let tasks = self.list_run_tasks(child.run_id).await?;
-                let error = changed_queue(&child, &tasks, edit)
-                    .err()
-                    .map(|e| e.to_string());
-                rows.push(json!({"run_id":child.run_id,"label":child.spawn_label,"status":child.lifecycle_state,"applicable":error.is_none(),"reason":error,"revision":revision(&tasks)}));
+                let revision = queue_revision(&child, &tasks);
+                if let Some(checked) = checked {
+                    let old = checked["children"]
+                        .as_array()
+                        .and_then(|rows| rows.iter().find(|row| row["run_id"] == child.run_id))
+                        .ok_or_else(stale_preview)?;
+                    if old["revision"] != revision {
+                        return Err(stale_preview());
+                    }
+                    rows.push(old.clone());
+                    continue;
+                }
+                let (validation_child, validation_edit) = (child.clone(), edit.clone());
+                let validation = runs::blocking_validation(move || {
+                    let next = changed_queue(&validation_child, &tasks, &validation_edit)?;
+                    let params = serde_json::from_value(
+                        validation_child
+                            .integration_params
+                            .clone()
+                            .ok_or_else(|| bad("missing integration parameters"))?,
+                    )
+                    .map_err(|e| bad(e.to_string()))?;
+                    let resources = runs::validation_resources(&params, &next)?;
+                    runs::validate_queue_definition(&validation_child, &next)?;
+                    resources.verify()?;
+                    Ok(resources)
+                })
+                .await;
+                let error = match validation {
+                    Ok(saved) => {
+                        resources.extend(saved)?;
+                        None
+                    }
+                    Err(error) => Some(error.to_string()),
+                };
+                rows.push(json!({"run_id":child.run_id,"label":child.spawn_label,"status":child.lifecycle_state,"applicable":error.is_none(),"reason":error,"revision":revision}));
+            }
+            if checked.is_some_and(|checked| {
+                checked["children"]
+                    .as_array()
+                    .is_none_or(|old| old.len() != rows.len())
+            }) {
+                return Err(stale_preview());
             }
             result["children"] = json!(rows);
         } else if edit.action == "create" || edit.action == "adopt" {
@@ -274,38 +346,56 @@ impl PgStore {
                         "run shares checkpoint ancestry with a campaign child; independent contributions cannot be established",
                     ));
                 }
-                result["source"] = json!({"run_id":id,"name":source.run_name,"revision":revision(&tasks),"produced_samples":spent,"cpu_seconds":source.cpu_seconds,"workers":source.desired_assignment_count.max(source.active_worker_count)});
+                result["source"] = json!({"run_id":id,"name":source.run_name,"revision":queue_revision(&source, &tasks),"produced_samples":spent,"cpu_seconds":source.cpu_seconds,"workers":source.desired_assignment_count.max(source.active_worker_count)});
                 runs::export_run_definition(self, id).await?
             } else {
                 edit.toml.clone()
             };
-            let config = runs::parse_run_add_config_toml(&text)?;
-            runs::validate_run(config.clone(), false)?;
-            let schema = runs::campaign_component_schema(config.clone())?;
-            if let Some(reference) = children.first() {
-                let reference = crate::api::run_definition::instantiate_child(
-                    reference.run.clone(),
-                    reference.replacements.clone(),
-                    None,
-                )?;
-                let expected = runs::campaign_component_schema(reference)?;
-                if schema != expected {
-                    return Err(bad(format!(
-                        "components {:?} do not match campaign components {:?}",
-                        schema, expected
-                    )));
-                }
-            }
-            let prepared = crate::preprocess::prepare_run(config)?;
-            if prepared.kind != "integration" || !publishing(&prepared.task_queue) {
-                return Err(bad(
-                    "child must be an integration run with a publishing sample task",
-                ));
+            if checked.is_none() {
+                let (text, reference) = (text.clone(), children.first().cloned());
+                resources = runs::blocking_validation(move || {
+                    let config = runs::parse_run_add_config_toml(&text)?;
+                    let definition = config
+                        .integration()
+                        .ok_or_else(|| bad("child must be an integration run"))?;
+                    let mut resources =
+                        runs::validation_resources(&definition.params, &definition.task_queue)?;
+                    let prepared = crate::preprocess::prepare_run(config)?;
+                    let schema = runs::prepared_campaign_schema(&prepared)?;
+                    if let Some(reference) = reference {
+                        let config = crate::api::run_definition::instantiate_child(
+                            reference.run,
+                            reference.replacements,
+                            None,
+                        )?;
+                        let definition = config
+                            .integration()
+                            .ok_or_else(|| bad("campaign reference must be an integration run"))?;
+                        resources.extend(runs::validation_resources(
+                            &definition.params,
+                            &definition.task_queue,
+                        )?)?;
+                        let prepared = crate::preprocess::prepare_run(config)?;
+                        let expected = runs::prepared_campaign_schema(&prepared)?;
+                        if schema != expected {
+                            return Err(bad(format!(
+                                "components {:?} do not match campaign components {:?}",
+                                schema, expected
+                            )));
+                        }
+                    }
+                    resources.verify()?;
+                    Ok(resources)
+                })
+                .await?;
             }
             // Resolve each publishing stage's configured projection before adoption.
-            // validate_run checks stage sources/domains; actual component projections
+            // Prepared validation checks stage sources/domains; actual component projections
             // are checked below when published data exists.
-            if let Some(id) = edit.run_id.filter(|_| edit.action == "adopt") {
+            if let Some(id) = edit
+                .run_id
+                .filter(|_| edit.action == "adopt" && checked.is_none())
+            {
                 let (saved, _, _) =
                     crate::runners::controller_child::load_published_child_result(self, id).await?;
                 if let Some(accumulator) = saved.accumulator {
@@ -342,6 +432,16 @@ impl PgStore {
         } else {
             return Err(bad("unknown edit action"));
         }
+        if let Some(checked) = checked {
+            resources = serde_json::from_value(checked["resources"].clone())
+                .map_err(|e| bad(e.to_string()))?;
+            resources = runs::blocking_validation(move || {
+                resources.verify()?;
+                Ok(resources)
+            })
+            .await?;
+        }
+        result["resources"] = json!(resources);
         result["revision"] = json!(preview_revision(&result)?);
         Ok(result)
     }
@@ -352,18 +452,29 @@ impl PgStore {
         task: i64,
         edit: ChildEdit,
     ) -> Result<Value, ApiError> {
-        let mut tx = self
-            .pool()
-            .begin()
-            .await
-            .map_err(crate::core::StoreError::from)?;
-        lock_controller(&mut tx).await?;
         let request_id = edit
             .request_id
             .as_deref()
             .filter(|id| !id.is_empty() && id.len() <= 128)
             .ok_or_else(|| bad("request_id is required"))?;
         let request = json!(edit);
+        let receipt:Option<(Value,Value)>=sqlx::query_as("SELECT request,response FROM campaign_edit_receipts WHERE campaign_task_id=$1 AND request_id=$2").bind(task).bind(request_id).fetch_optional(self.pool()).await.map_err(crate::core::StoreError::from)?;
+        if let Some((previous, response)) = receipt {
+            if previous != request {
+                return Err(bad("request_id already used"));
+            }
+            return Ok(response);
+        }
+        // Discovery and queue validation must never hold the controller transaction.
+        // Keep errors until after the receipt recheck: another identical request may
+        // have committed while this one was preparing its preview.
+        let prepared = self.preview_campaign_edit(run, task, &edit).await;
+        let mut tx = self
+            .pool()
+            .begin()
+            .await
+            .map_err(crate::core::StoreError::from)?;
+        lock_controller(&mut tx).await?;
         let receipt:Option<(Value,Value)>=sqlx::query_as("SELECT request,response FROM campaign_edit_receipts WHERE campaign_task_id=$1 AND request_id=$2").bind(task).bind(request_id).fetch_optional(&mut *tx).await.map_err(crate::core::StoreError::from)?;
         if let Some((previous, response)) = receipt {
             if previous != request {
@@ -371,7 +482,7 @@ impl PgStore {
             }
             return Ok(response);
         }
-        let preview = self.preview_campaign_edit(run, task, &edit).await?;
+        let preview = prepared?;
         if edit
             .expected
             .as_ref()
@@ -383,6 +494,19 @@ impl PgStore {
             ));
         }
         let (name, mut spec) = campaign_task(&mut tx, run, task).await?;
+        let mut affected = edit.children.clone();
+        affected.extend(edit.run_id);
+        sqlx::query("SELECT id FROM runs WHERE id=ANY($1) ORDER BY id FOR UPDATE")
+            .bind(&affected)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(crate::core::StoreError::from)?;
+        let rechecked = self
+            .campaign_edit_preview(run, task, &edit, Some(&preview))
+            .await?;
+        if rechecked["revision"] != preview["revision"] {
+            return Err(stale_preview());
+        }
         let response = if ["add_task", "remove_task"].contains(&edit.action.as_str()) {
             let selected = edit.children.iter().copied().collect::<BTreeSet<_>>();
             if selected.is_empty() {
@@ -403,6 +527,7 @@ impl PgStore {
                     .as_array()
                     .and_then(|rows| rows.iter().find(|r| r["run_id"] == id))
                     .and_then(|r| r.get("revision"))
+                    .and_then(|r| r.get("tasks"))
                     != Some(&revision(&tasks))
                 {
                     return Err(bad("child task state changed; review a fresh preview"));

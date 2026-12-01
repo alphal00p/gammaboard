@@ -1,8 +1,8 @@
 import { diagnosticHistograms } from "./pdfDiagnostics";
-import { formatScientific } from "../../utils/formatters";
 import {
-  densityColor,
-  mismatchColor,
+  colorbarColorAt,
+  colorbarTicks,
+  formatColorbarValue,
   comparisonModels,
   curveOption,
   distributionOption,
@@ -40,7 +40,7 @@ export const diagnosticExportData = (state, settings, scope, plot, zoom) => {
           ? [models.mismatch.values]
           : [c.target, c.pdf],
         40,
-        plot === "densityHistogram" && settings.histogramLog,
+        plot === "densityHistogram" && settings.histogramLog !== false,
         settings.histogramWeighted !== false ? c.joint : null,
       ).map((bins, i) => ({
         name:
@@ -141,7 +141,7 @@ const csv = (payload) => {
     ),
   });
 };
-const optionFor = (state, settings, scope, plot, zoom) => {
+export const diagnosticPlotOption = (state, settings, scope, plot, zoom) => {
   const models = comparisonModels(state, scope, settings),
     view = zoom ? { zoom: zoom.x, yZoom: zoom.y } : {};
   if (plot === "densityHistogram" || plot === "mismatchHistogram")
@@ -156,60 +156,23 @@ const optionFor = (state, settings, scope, plot, zoom) => {
   const model = models[plot],
     option = planeOption(model, view);
   if (model.kind !== "sign") {
-    const { min, max } = model.limits;
-    const labels = [min, max].map((v) =>
-      formatScientific(model.log ? 10 ** v : v, 3),
-    );
     option.graphic = [
       {
         type: "group",
         left: "center",
         bottom: 14,
         children: [
-          ...Array.from({ length: 64 }, (_, i) => ({
+          ...Array.from({ length: 65 }, (_, i) => ({
             type: "rect",
-            shape: { x: i * 6, y: 0, width: 6.1, height: 14 },
+            shape: { x: i * 384 / 65, y: 0, width: 384 / 65 + 0.1, height: 14 },
             style: {
-              fill:
-                model.kind === "mismatch"
-                  ? mismatchColor(min + ((max - min) * i) / 63, model.limits)
-                  : densityColor(
-                      model.log
-                        ? 10 ** (min + ((max - min) * i) / 63)
-                        : min + ((max - min) * i) / 63,
-                      model.limits,
-                      model.log,
-                      model.palette,
-                    ),
+              fill: colorbarColorAt(model, i / 64),
             },
           })),
-          {
-            type: "text",
-            style: { text: labels[0], x: 0, y: 18, fontSize: 12 },
-          },
-          {
-            type: "text",
-            style: {
-              text: labels[1],
-              x: 384,
-              y: 18,
-              align: "right",
-              fontSize: 12,
-            },
-          },
-          ...(model.kind === "mismatch" && min < 0 && max > 0
-            ? [
-                {
-                  type: "text",
-                  style: {
-                    text: "0",
-                    x: (384 * -min) / (max - min),
-                    y: 18,
-                    fontSize: 12,
-                  },
-                },
-              ]
-            : []),
+          ...colorbarTicks(model).flatMap(({ value, position }) => [
+            { type: "line", shape: { x1: 384 * position, x2: 384 * position, y1: 14, y2: 18 }, style: { stroke: "#555" } },
+            { type: "text", style: { text: formatColorbarValue(model, value), x: 384 * position, y: 21, align: position === 0 ? "left" : position === 1 ? "right" : "center", fontSize: 12 } },
+          ]),
         ],
       },
     ];
@@ -291,7 +254,7 @@ export const exportPdfDiagnostics = async ({
         const ref = state.data.reference;
         const description = `${settings.normalization === "slice" ? "Slice: mean-one fields" : `Source integral: ${ref?.value ?? state.data.global_abs_integrand_norm}; SE: ${ref?.error ?? "unavailable"}`} · ${state.data.target_label || "Absolute training projection"}`;
         const svg = await svgFor(
-          optionFor(state, settings, scope, plot, zoom),
+          diagnosticPlotOption(state, settings, scope, plot, zoom),
           title,
           description,
         );

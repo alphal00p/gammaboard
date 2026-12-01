@@ -489,11 +489,10 @@ export const normalizeHistogramSelectionState = (bundle, histogramName, { histog
   }
   const compatibleNames = Object.keys(bundle?.histograms || {}).filter((name) =>
     isDiscrete == null || histogramSupportsComparison(bundle.histograms[name], isDiscrete));
-  const titleMatches = compatibleNames.filter((name) => histogramTitle && bundle.histograms[name]?.title === histogramTitle);
+  const titleMatches = compatibleNames.filter((name) => histogramTitle && (bundle.histograms[name]?.title || name) === histogramTitle);
   // Use identity/title matches only; an unrelated first histogram is not a
   // meaningful default reference. An explicitly empty selection stays empty.
-  const candidate = compatibleNames.includes(histogramTitle) ? histogramTitle
-    : compatibleNames.includes(histogramName) ? histogramName
+  const candidate = compatibleNames.includes(histogramName) ? histogramName
     : titleMatches.length === 1 ? titleMatches[0] : null;
   const fallbackSelection = candidate == null ? [] : [candidate];
   return {

@@ -5110,6 +5110,117 @@ fn browser_preview_numbers(value: serde_json::Value) -> serde_json::Value {
 
 #[tokio::test]
 #[ignore = "requires an isolated postgres database with project migrations applied"]
+async fn campaign_confirmation_rechecks_definitions_after_waiting_for_controller() {
+    use gammaboard::api::runs::{create_run, parse_run_add_config_toml};
+    use serde_json::json;
+    let (_guard, store) = locked_test_store().await;
+    let card = "name='child'\n[evaluator]\nkind='unit'\ncontinuous_dims=1\n[[task_queue]]\nname='infer'\nkind='sample'\nstop_condition={max_samples=100}\naccumulator={config='scalar'}\nsampler={config={kind='naive_monte_carlo'}}\n";
+    let parent_card = format!(
+        "kind='integration_campaign'\nname='concurrent-edit'\nstop_condition={{max_total_samples=1000}}\n[[children]]\nname='original'\nrun='''{card}'''\n"
+    );
+    let parent = create_run(&store, parse_run_add_config_toml(&parent_card).unwrap())
+        .await
+        .unwrap()
+        .run_id;
+    let task = store.list_run_tasks(parent).await.unwrap().remove(0);
+    let mut edit =
+        serde_json::from_value(json!({"action":"create","label":"copy","toml":card})).unwrap();
+    let preview = store
+        .preview_campaign_edit(parent, task.id, &edit)
+        .await
+        .unwrap();
+    edit.expected = Some(preview);
+    edit.request_id = Some("waiting-create".into());
+    let mut blocker = store.pool().begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(1196245588, 1)")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let applying_store = store.clone();
+    let applying = tokio::spawn(async move {
+        applying_store
+            .apply_campaign_edit(parent, task.id, edit)
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype='advisory' AND classid=1196245588 AND objid=1 AND NOT granted AND database=(SELECT oid FROM pg_database WHERE datname=current_database()))")
+                .fetch_one(&mut *blocker).await.unwrap();
+            if waiting { break; }
+            sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("confirmation must reach the controller lock");
+    sqlx::query("UPDATE run_tasks SET task=jsonb_set(task,'{allocation,max_active_runs}','3'::jsonb) WHERE id=$1")
+        .bind(task.id).execute(&mut *blocker).await.unwrap();
+    blocker.commit().await.unwrap();
+    let error = applying.await.unwrap().unwrap_err();
+    assert!(
+        error.to_string().contains("review a fresh preview"),
+        "{error}"
+    );
+    let spec = store.load_run_task(task.id).await.unwrap().unwrap().task;
+    let RunTaskSpec::IntegrationCampaign { children, .. } = spec else {
+        panic!("campaign")
+    };
+    assert_eq!(children.len(), 1);
+    store.remove_run(parent).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated postgres database with project migrations applied"]
+async fn regular_queue_edits_preserve_domain_and_source_checks() {
+    use gammaboard::api::runs::{
+        self, create_run, parse_run_add_config_toml, parse_task_queue_toml,
+    };
+    let (_guard, store) = locked_test_store().await;
+    let card = "name='regular-validation'\n[evaluator]\nkind='unit'\ncontinuous_dims=1\n[[task_queue]]\nname='first'\nkind='sample'\nstop_condition={max_samples=100}\naccumulator={config='scalar'}\nsampler={config={kind='naive_monte_carlo'}}\n";
+    let run = create_run(&store, parse_run_add_config_toml(card).unwrap())
+        .await
+        .unwrap()
+        .run_id;
+    let next = "[task]\nname='second'\nkind='sample'\nstop_condition={max_samples=10}\nevaluator={from_name='first'}\n";
+    runs::append_tasks(&store, run, parse_task_queue_toml(next).unwrap())
+        .await
+        .unwrap();
+    let invalid = "[task]\nname='different-domain'\nkind='sample'\nstop_condition={max_samples=10}\nevaluator={config={kind='unit',continuous_dims=2}}\n";
+    assert!(
+        runs::append_tasks(&store, run, parse_task_queue_toml(invalid).unwrap())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("does not match run domain")
+    );
+    let missing_command = "[task]\nname='missing-sampler'\nkind='sample'\nstop_condition={max_samples=10}\nsampler={config={kind='process_sampler',command=['/does-not-exist/gammaboard-validation-sampler']}}\n";
+    assert!(
+        runs::append_tasks(&store, run, parse_task_queue_toml(missing_command).unwrap())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("command[0]")
+    );
+    let tasks = store.list_run_tasks(run).await.unwrap();
+    assert_eq!(tasks.len(), 2);
+    assert!(
+        runs::remove_pending_task(&store, run, tasks[0].id)
+            .await
+            .is_err(),
+        "a referenced source cannot be removed"
+    );
+    let raw = runs::export_task_definition(&store, run, tasks[1].id, false)
+        .await
+        .unwrap();
+    runs::edit_pending_task(&store, run, tasks[1].id, &raw, &raw)
+        .await
+        .unwrap();
+    runs::remove_pending_task(&store, run, tasks[1].id)
+        .await
+        .unwrap();
+    assert_eq!(store.list_run_tasks(run).await.unwrap().len(), 1);
+    store.remove_run(run).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated postgres database with project migrations applied"]
 async fn campaign_child_template_confirmation_survives_browser_json_roundtrip() {
     use gammaboard::api::runs::{create_run, export_run_definition, parse_run_add_config_toml};
     use gammaboard::runners::integration_campaign::IntegrationCampaignRunner;

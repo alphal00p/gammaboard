@@ -1,5 +1,6 @@
+import SearchableSelect from "../common/SearchableSelect";
 import { useMemo, useState } from "react";
-import { Autocomplete, MenuItem, TextField, Typography } from "@mui/material";
+import { MenuItem, TextField, Typography } from "@mui/material";
 import HistogramPanel from "./HistogramPanel";
 import { readHistogramBundleView, writeHistogramBundlePanelValue } from "./histogramUtils";
 import { OBSERVABLE_DISPLAYS, observableHistogramView, stratumKey } from "./observableHistograms";
@@ -47,7 +48,7 @@ function StratifiedHistogram({ state, value, onValueChange, ...props }) {
     ? `Stratum ${prefixLabel(stratum.prefix)} · ${stratum.sample_count.toLocaleString()} draws · p = ${stratum.probability.toPrecision(4)}`
     : `Combined · ${state.sample_count.toLocaleString()} draws across ${state.strata.length} strata`;
   const controls = <>
-    <Autocomplete
+    <SearchableSelect
       size="small" disableClearable
       options={options}
       value={options.find((s) => s.stratum === selection.stratum && s.estimator === selection.estimator)}
