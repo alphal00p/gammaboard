@@ -28,6 +28,13 @@ values = {
     "RUST_IMAGE": pins["rust"]["image"],
     "DEBIAN_IMAGE": pins["debian"]["image"],
 }
+form = json.loads((recipe / "jobs/form.lock.json").read_text())
+if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", form["version"]) or not re.fullmatch(r"[a-f0-9]{64}", form["sha256"]):
+    raise ValueError("invalid FORM version/checksum pin")
+expected_url = f"https://github.com/form-dev/form/releases/download/v{form['version']}/form-{form['version']}-x86_64-linux.tar.gz"
+if form["url"] != expected_url:
+    raise ValueError("FORM must use its versioned upstream x86_64 Linux release")
+values.update(FORM_VERSION=form["version"], FORM_URL=form["url"], FORM_SHA256=form["sha256"])
 
 
 def expand(text, replacements):
@@ -58,11 +65,23 @@ values.update({
     "CPUS": str(int(cpus)),
     "FAMILY": family,
     "CACHE_KEY": cache_key,
-    "CARGO_BUILD": "cargo build --release --locked --workspace --bins"
+    "CARGO_BUILD": "cargo build --release --locked --workspace --bins --example prepare_gammaloop --example prepare_gammaloop_custom"
     if family == "gammaboard"
-    else "cargo build --release --locked -p gammaloop-api --bin gammaloop --features ufo_support",
+    else "cargo build --release --locked -p gammaloop-api --bin gammaloop --features ufo-import",
 })
 (build / "service.def").write_text(expand(template, values))
 (build / "prepared-images.json").write_text(json.dumps(prepared, indent=2) + "\n")
 shutil.copy2(recipe / "jobs/images.lock.json", build / "images.lock.json")
+shutil.copy2(recipe / "jobs/form.lock.json", build / "form.lock.json")
 shutil.copy2(recipe / "jobs/smoke.sh", build / "smoke.sh")
+if family == "gammaboard":
+    source = scratch / "src"
+    (build / "provider-smoke.def").write_text(expand(
+        (recipe / "jobs/provider-smoke.def").read_text(),
+        {
+            "RUNTIME_IMAGE": prepared["runtime"]["path"],
+            "PROVIDER_SDK": json.dumps(str(source / "process_api/python/src")),
+            "PROVIDER_DEMO": json.dumps(str(source / "process_api/examples/python_sampler/src/demo_sampler.py")),
+            "PROVIDER_RUNNER": json.dumps(str(recipe / "jobs/provider-smoke.py")),
+        },
+    ))

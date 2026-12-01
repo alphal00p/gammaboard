@@ -138,6 +138,7 @@ def publish(build, record):
         "build_info": info,
         "base_images": json.loads((build / "images.lock.json").read_text()),
         "prepared_images": json.loads((build / "prepared-images.json").read_text()),
+        "form": json.loads((build / "form.lock.json").read_text()),
         "build_directory": str(build),
         "validated": True,
     }

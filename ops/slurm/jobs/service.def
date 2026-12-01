@@ -40,6 +40,10 @@ Stage: builder
     if [ '@FAMILY@' = gammaboard ]; then
         install -m755 "${CARGO_TARGET_DIR}/release/gb" /out/gb
         strip --strip-unneeded /out/gb
+        for helper in prepare_gammaloop prepare_gammaloop_custom; do
+            install -m755 "${CARGO_TARGET_DIR}/release/examples/$helper" "/out/$helper"
+            strip --strip-unneeded "/out/$helper"
+        done
         cd dashboard
         frontend_started="$(date +%s)"
         npm ci --cache /cache/npm
@@ -64,6 +68,8 @@ Stage: runtime
     mv /opt/service-build/@FAMILY@ /usr/local/bin/@FAMILY@
     if [ '@FAMILY@' = gammaboard ]; then
         mv /opt/service-build/gb /usr/local/bin/gb
+        mv /opt/service-build/prepare_gammaloop /usr/local/bin/prepare-gammaloop
+        mv /opt/service-build/prepare_gammaloop_custom /usr/local/bin/prepare-gammaloop-custom
         mkdir -p /usr/local/share/gammaboard
         mv /opt/service-build/dashboard /usr/local/share/gammaboard/dashboard
     fi
@@ -79,3 +85,8 @@ Stage: runtime
 
 %test
     /usr/local/bin/@FAMILY@ --help >/dev/null
+    form -v
+    if [ '@FAMILY@' = gammaboard ]; then
+        prepare-gammaloop --help >/dev/null
+        prepare-gammaloop-custom --help >/dev/null
+    fi

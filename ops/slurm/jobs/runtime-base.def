@@ -10,6 +10,16 @@ From: @DEBIAN_IMAGE@
     apt-get update
     # Symbolica compiles expressions on sampler and evaluator workers.
     apt-get install -y --no-install-recommends ca-certificates curl python3 g++ libpython3.11 libgfortran5 libgmp10 libmpfr6 libmpc3 libstdc++6 tzdata postgresql postgresql-contrib
+    # Both supported native image families include GammaLoop. Match the Nix FORM
+    # version using the upstream static release, verified before installation.
+    curl --fail --location --retry 3 @FORM_URL@ -o /tmp/form.tar.gz
+    printf '%s  %s\n' '@FORM_SHA256@' /tmp/form.tar.gz | sha256sum --check --status
+    tar -xzf /tmp/form.tar.gz -C /tmp
+    for executable in form tform; do
+        install -m755 /tmp/form-@FORM_VERSION@-x86_64-linux/$executable /usr/local/bin/$executable
+        strip /usr/local/bin/$executable
+    done
+    rm -rf /tmp/form.tar.gz /tmp/form-@FORM_VERSION@-x86_64-linux
     curl -fsSL https://github.com/apptainer/apptainer/releases/download/v1.5.0/apptainer_1.5.0_amd64.deb -o /tmp/apptainer.deb
     apt-get install -y --no-install-recommends /tmp/apptainer.deb
     rm /tmp/apptainer.deb
@@ -27,3 +37,4 @@ From: @DEBIAN_IMAGE@
     g++ --version
     pg_ctl --version
     apptainer --version
+    form -v

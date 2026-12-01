@@ -24,6 +24,17 @@ from pathlib import Path
 from urllib.parse import urlsplit
 root=Path.cwd()
 mode=os.environ.get('SMOKE_TEST_MODE','success')
+name=Path(sys.argv[0]).name
+if name=='form':
+    if mode=='missing_form':sys.exit(127)
+    print('F = 1 + 2*x + x^2;');sys.exit(0)
+if name.startswith('prepare-gammaloop'):
+    if '--help' in sys.argv:sys.exit(0)
+    if mode=='generation_failure':sys.exit(19)
+    output=root/sys.argv[sys.argv.index('--output')+1]
+    output.mkdir(parents=True)
+    (output/'state_manifest.toml').write_text('version=1')
+    sys.exit(0)
 if Path(sys.argv[0]).name=='curl':
     path=urlsplit(sys.argv[-1]).path or '/'
     if path=='/api/health':
@@ -46,8 +57,9 @@ if args[0]=='start':
     while not stopped:time.sleep(.02)
     (root/'supervisor-stopped').write_text('yes')
 elif args[:3]==['local','run','validate']:
-    card=tomllib.loads((root/'run.toml').read_text())
-    assert card['evaluator']['kind']=='symbolica' and '--probe' in args
+    card=tomllib.loads((root/args[3]).read_text())
+    assert card['evaluator']['kind'] in ('symbolica','gammaloop') and '--probe' in args
+    if card['evaluator']['kind']=='gammaloop' and mode=='load_failure':sys.exit(20)
     if mode=='missing_compiler':
         print('Symbolica expression compilation with g++ failed',file=sys.stderr);sys.exit(1)
     print('{"runtime_probes":1}')
@@ -74,6 +86,8 @@ else:raise AssertionError(args)
     stub.chmod(0o755)
     (binaries / "curl").symlink_to(stub)
     (binaries / "gb").symlink_to(stub)
+    for name in ("form", "prepare-gammaloop", "prepare-gammaloop-custom"):
+        (binaries / name).symlink_to(stub)
     work = tmp_path / "smoke"
     work.mkdir()
     env = dict(os.environ, PATH=f"{binaries}:{os.environ['PATH']}")
@@ -127,3 +141,18 @@ def test_smoke_waits_for_registration_reports_failures_and_stops_supervisor(smok
         assert f"Smoke test failed during {expected}" in result.stderr
         if mode == "startup_failure":
             assert "injected startup failure" in result.stderr
+
+
+@pytest.mark.parametrize("mode", ["success", "missing_form", "generation_failure", "load_failure"])
+def test_native_preparation_is_required_before_publication(smoke, mode):
+    work, env = smoke
+    result = subprocess.run(
+        ["bash", str(ROOT / "jobs/smoke.sh"), str(work), "/test/frontend"],
+        env=dict(env, GAMMABOARD_SMOKE_PHYSICS="1", SMOKE_TEST_MODE=mode),
+        capture_output=True, text=True, timeout=15,
+    )
+    assert (result.returncode == 0) == (mode == "success"), result.stderr
+    assert (work / "smoke.result").exists() == (mode == "success")
+    if mode != "success":
+        assert not (work / "supervisor.pid").exists()
+        assert "Smoke test failed during" in result.stderr

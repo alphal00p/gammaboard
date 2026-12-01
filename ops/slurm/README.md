@@ -99,6 +99,90 @@ requests application shutdown, but `down` additionally confirms allocation exit.
 Allocation expiry triggers graceful shutdown; it does not automatically resubmit.
 Use `up --restore-workers` to restore saved workers in a later allocation.
 
+## Prepare native GammaLoop states
+
+The GammaBoard image includes `prepare-gammaloop`, `prepare-gammaloop-custom`, and
+FORM 5.0.0. The preparation helpers use the same locked GammaLoop dependency as
+the service. State generation is a separate job and needs no running database.
+
+Copy your card tree into the workspace's `resources/`, then submit from the checkout:
+
+```bash
+export GB_WORK=$(realpath "../$(basename "$PWD")-workspace")
+sbatch --chdir="$GB_WORK" "$PWD/ops/slurm/jobs/prepare-state.sbatch" \
+  states/project/card.toml 'run generate'
+```
+
+The job uses `<workspace>/resources` as its working directory and retains the
+card's output path; that output directory must not already exist. Adjust the
+script's CPU/memory/time defaults with `sbatch` flags, and keep the card's own
+thread counts within the allocation. Use the host Python environment configured
+for the Slurm helper. `GB_IMAGE` optionally selects another compatible image.
+
+Each attempt stores its top-level card, command, card/image hashes, build identity
+and exit status under `artifacts/preparations/`. Referenced input files remain in
+the workspace and must stay unchanged during the job. Keep the generated state
+at its permanent path and bind that path into evaluator containers: compiled
+library paths are embedded in the state. Generate and evaluate with a compatible
+image and CPU target; a Nix-generated library is not necessarily loadable here.
+
+The optional `build gammaloop` target instead builds a standalone CLI from the
+configured `gammaloop_source` checkout, using its `ufo-import` feature. Match that
+checkout's revision to GammaBoard when producing states for it. The preparation
+helpers above do not require this separate checkout or image.
+
+## External sampler and evaluator entry points
+
+Providers supply their own compatible executable or container entry point,
+including Python, the process SDK, numerical libraries and any ML dependencies.
+Those packages are not installed into the GammaBoard image. A provider image can
+be built with the existing helper:
+
+```bash
+python3 ops/slurm/slurm.py build apptainer resources/runtimes/provider.sif /path/to/provider.def
+```
+
+Configure its wrapper or explicit `apptainer exec` command in the run card's
+process configuration. Both wrapper and image must be visible inside the worker
+container through the helper's `binds`. The provider then binds its own inputs and
+writable checkpoint directory into the inner container. GPU allocations enable
+`--nv` on the GammaBoard worker container; a GPU provider must also expose those
+devices/libraries to its inner container. `--cleanenv` means host module/Python
+settings are not an implicit dependency of the provider.
+
+Entrypoints must preserve the framed stdin/stdout protocol and allow GammaBoard
+to terminate their process group. See [the process contract](../../process_api/README.md).
+The image build smoke test exercises a separate SDK/NumPy sampler image, writable
+artifact binds, completed sampling and process shutdown; no PyTorch is involved.
+
+## Hybrid deployment with a local control service
+
+Current main already supports manually launched cluster workers connecting to a
+local PostgreSQL database. The image/preparation changes add no migrations or
+protocol changes. Keep PostgreSQL reachable from the compute nodes, configure
+each worker's resource roots, and use capability requirements to keep sampling
+local and evaluation on the cluster. The local control service and sampler also
+need the matching state for validation and evaluator metadata.
+
+This does not make `up` attach to a local service: it still owns a cluster control
+allocation and managed database. Submit hybrid worker jobs separately using
+`gammaboard --runtime-config FILE --allow-local-processes node run ...`.
+Unbound local deployments can use these workers; deployments with explicit
+deployment/build identity fencing require matching identities and builds. Do not
+bypass those checks to mix revisions. Run backups on the database host with its
+matching PostgreSQL tools rather than assuming the image's PostgreSQL major matches.
+
+Inside an allocation, the compatibility smoke script starts an isolated main
+control service and sampler, then connects a candidate-image evaluator:
+
+```bash
+bash ops/slurm/jobs/hybrid-smoke.sh /path/to/main.sif /path/to/candidate.sif /shared/project/fresh-test
+```
+
+It uses fresh ports/database files, completes 1024 samples, records both build
+identities and shuts down its processes. This checks mixed-build operation in an
+unbound instance; it does not test the network route between separate sites.
+
 ## Update and maintain
 
 Stop the deployment before updating its helper or replacing its image:
@@ -162,3 +246,7 @@ config selection. Only the control snapshot's browser policy is reloadable.
 
 Run `python3 -m pytest ops/slurm/tests`. Tests exercise scheduler failures, frozen
 jobs, image publication and cleanup; they do not submit actual UBELIX jobs.
+Image publication additionally requires native state generation/loading, FORM
+execution, and an external sampler-container integration to pass. The separate
+provider fixture image is retained with build diagnostics, not shipped as a
+production sampler. GPU passthrough still needs a check on a GPU allocation when used.
