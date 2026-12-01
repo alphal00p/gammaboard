@@ -58,13 +58,13 @@ quantity = "PT"
 name = "generate"
 commands = [
   "import model sm-default.json",
+  "set model MT=173.0 WT=0.0 ymt=173.0",
   """generate amp g g > h h h / u d c s b QED==3 [{1}]
-    --only-diagrams --numerator-grouping only_detect_zeroes --select-graphs GL15
+    --only-diagrams --numerator-grouping no_grouping --select-graphs GL15
     --loop-momentum-bases GL15=8
     --global-prefactor-projector 'gammalooprs::ϵ(0,spenso::mink(4,gammalooprs::hedge(0))) * gammalooprs::ϵ(1,spenso::mink(4,gammalooprs::hedge(1))) * (1/8)*spenso::g(spenso::coad(8,gammalooprs::hedge(0)),spenso::coad(8,gammalooprs::hedge(1)))'
     -p gg_hhh -i 1L""",
   "generate",
-  "set model MT=173.0 WT=0.0 ymt=173.0",
   "save state -o",
 ]
 

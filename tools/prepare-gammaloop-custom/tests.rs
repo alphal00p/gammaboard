@@ -16,6 +16,19 @@ fn initialize() {
 }
 
 #[test]
+fn bundled_showcase_commands_match_the_pinned_gammaloop() {
+    initialize();
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        temp.path().join("showcase.toml"),
+        include_str!("../prepare-gammaloop/generation.toml"),
+    )
+    .unwrap();
+    prepare(&args(temp.path(), "showcase.toml", Some("run generate"))).unwrap();
+    assert!(!temp.path().join("gammaloop_state").exists());
+}
+
+#[test]
 fn resource_tree_paths_and_output_override_do_not_rewrite_card() {
     initialize();
     let temp = tempfile::tempdir().unwrap();
