@@ -30,6 +30,9 @@ case "$card" in /*) ;; *) card="$GB_WORK/resources/$card" ;; esac
 mkdir -p "$GB_WORK/artifacts/preparations"
 record="$(mktemp -d "$GB_WORK/artifacts/preparations/${SLURM_JOB_ID:-manual}-XXXXXX")"
 cp "$card" "$record/card.toml"
+# Image publication replaces a fixed path atomically. Hold its current inode for
+# this attempt; copy only when a custom image lives on another filesystem.
+ln "$GB_IMAGE" "$record/runtime.sif" 2>/dev/null || cp "$GB_IMAGE" "$record/runtime.sif"
 python3 - "$record" "$GB_IMAGE" "$card" "$GB_WORK/resources" "$command" <<'PY'
 import datetime, hashlib, json, os, sys
 from pathlib import Path
@@ -40,7 +43,7 @@ def digest(path):
 Path(record, 'record.json').write_text(json.dumps({
     'started_at': datetime.datetime.now(datetime.timezone.utc).isoformat(),
     'job_id': os.environ.get('SLURM_JOB_ID'), 'image': image,
-    'image_sha256': digest(image), 'source_card': card,
+    'image_sha256': digest(Path(record, 'runtime.sif')), 'source_card': card,
     'card_sha256': digest(Path(record, 'card.toml')), 'cwd': cwd,
     'command': command, 'state': 'running',
 }, indent=2) + '\n')
@@ -58,6 +61,7 @@ data.update(state='completed' if sys.argv[2] == '0' else 'failed',
             finished_at=datetime.datetime.now(datetime.timezone.utc).isoformat())
 path.write_text(json.dumps(data, indent=2) + '\n')
 PY
+    rm -f "$record/runtime.sif"
     exit "$status"
 }
 trap finish EXIT
@@ -70,7 +74,7 @@ printf 'Preparation record: %s\n' "$record/record.json"
 srun apptainer exec --cleanenv \
   --bind "$GB_WORK:$GB_WORK" \
   --pwd "$GB_WORK/resources" \
-  "$GB_IMAGE" \
+  "$record/runtime.sif" \
   sh -eu -c '
     for program in prepare-gammaloop-custom form g++; do
       command -v "$program" >/dev/null || {

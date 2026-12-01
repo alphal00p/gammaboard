@@ -120,7 +120,9 @@ thread counts within the allocation. Use the host Python environment configured
 for the Slurm helper. `GB_IMAGE` optionally selects another compatible image.
 
 Each attempt stores its top-level card, command, card/image hashes, build identity
-and exit status under `artifacts/preparations/`. Referenced input files remain in
+and exit status under `artifacts/preparations/`. It holds the selected image while
+running, so replacing the published image does not change that attempt.
+Referenced input files remain in
 the workspace and must stay unchanged during the job. Keep the generated state
 at its permanent path and bind that path into evaluator containers: compiled
 library paths are embedded in the state. Generate and evaluate with a compatible

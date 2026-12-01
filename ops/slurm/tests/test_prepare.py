@@ -30,7 +30,15 @@ def test_preparation_preserves_card_layout_and_records_outcome(tmp_path, failure
         "srun": '#!/bin/sh\nexec "$@"\n',
         "apptainer": '''#!/usr/bin/env python3
 import os,sys
+from pathlib import Path
 args=sys.argv[1:]
+if os.environ.get('REPLACE_IMAGE'):
+    original=Path(os.environ['GB_IMAGE'])
+    replacement=original.with_suffix('.new')
+    replacement.write_bytes(b'replacement image')
+    replacement.replace(original)
+    selected=next(Path(arg) for arg in args if arg.endswith('.sif'))
+    assert selected.read_bytes()==b'immutable image fixture'
 index=args.index('sh')
 os.execvp(args[index],args[index:])
 ''',
@@ -65,6 +73,7 @@ output.mkdir(parents=True)
         ["bash", str(ROOT / "jobs/prepare-state.sbatch"), "cards/group/input.toml"],
         env=dict(os.environ, PATH=f"{binaries}:{os.environ['PATH']}",
                  GB_WORK=str(workspace), GB_IMAGE=str(image), SLURM_JOB_ID="123",
+                 REPLACE_IMAGE="1" if failure is None else "",
                  PREPARE_FAIL=failure or ""),
         capture_output=True, text=True,
     )
@@ -73,10 +82,11 @@ output.mkdir(parents=True)
     data = json.loads(records[0].read_text())
     assert data["exit_code"] == result.returncode == {None: 0, "generation": 19, "missing_helper": 127, "termination": 143}[failure]
     assert data["state"] == ("completed" if failure is None else "failed")
-    assert data["image_sha256"] == hashlib.sha256(image.read_bytes()).hexdigest()
+    assert data["image_sha256"] == hashlib.sha256(b"immutable image fixture").hexdigest()
     assert data["card_sha256"] == hashlib.sha256(original.encode()).hexdigest()
     assert data["cwd"] == str(resources)
     assert data["job_id"] == "123"
     assert card.read_text() == original
     assert (records[0].parent / "card.toml").read_text() == original
+    assert not (records[0].parent / "runtime.sif").exists()
     assert (resources / "states/group/output/state_manifest.toml").exists() == (failure is None)
