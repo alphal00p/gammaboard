@@ -1,8 +1,11 @@
 # Dashboard catalog
 
-`runs/` is the single source for bundled dashboard run templates. The server lists
-top-level TOML files there; `runs/support/` contains referenced child cards and
-runtime assets and is not shown in the menu. See the
+`runs/` is the single source for bundled dashboard run templates. The dashboard
+offers a searchable folder picker for TOML files in `runs/`, `tasks/`, and `nodes/`.
+Templates are identified by their relative paths; saving `folder/name.toml` creates
+missing folders. Hidden entries and each template root's `support/` helper tree
+are omitted from the picker. Child-run references retain their existing resolution.
+`runs/support/` contains referenced child cards and runtime assets. See the
 [catalog and prerequisites](../../docs/quickstart.md#default-examples).
 
 `tasks/` contains generic snippets to append to an existing run. `nodes/` contains

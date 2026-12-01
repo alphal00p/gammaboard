@@ -1,5 +1,5 @@
 import { afterEach, expect, test, vi } from "vitest";
-import { deleteRun, fetchSession, fetchRunPerformance, fetchRunPerformanceGraphs, fetchCampaign, updateOfflineNode, editRunTask, createRun, saveTemplateFile, previewCampaignEdit, applyCampaignEdit } from "./api";
+import { deleteRun, fetchSession, fetchRunPerformance, fetchRunPerformanceGraphs, fetchCampaign, updateOfflineNode, editRunTask, createRun, saveTemplateFile, fetchTemplateFile, previewCampaignEdit, applyCampaignEdit } from "./api";
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -137,4 +137,12 @@ test("campaign child edits use management actions and preserve preview and retry
     expect(fetch.mock.lastCall[0]).toBe("/api/v1/manage");
     expect(JSON.parse(fetch.mock.lastCall[1].body)).toEqual({operation: "task", run: "1", action: {action, id: "9007199254740993", edit}});
   }
+});
+
+
+test("template requests retain folder structure and encode individual path segments", async () => {
+  const fetch = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ name: "physics/nlo set/card.toml", toml: "name='nested'" }) });
+  vi.stubGlobal("fetch", fetch);
+  await fetchTemplateFile("runs", "physics/nlo set/card.toml");
+  expect(fetch.mock.lastCall[0]).toBe("/api/templates/runs/physics/nlo%20set/card.toml");
 });

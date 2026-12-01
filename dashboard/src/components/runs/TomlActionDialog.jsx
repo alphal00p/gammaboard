@@ -7,7 +7,6 @@ import {
   DialogActions,
   DialogContent,
   DialogTitle,
-  MenuItem,
   Stack,
   TextField,
   Typography,
@@ -15,6 +14,7 @@ import {
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { useTemplates } from "../../hooks/useTemplates";
 import { copyToClipboard } from "../../utils/clipboard";
+import TemplateSelect from "../common/TemplateSelect";
 
 const TomlEditor = lazy(() => import("../common/TomlEditor"));
 
@@ -54,7 +54,7 @@ const TomlActionDialog = ({
   const restoreGenerationRef = useRef(0);
   const { templates, isLoading: templatesLoading, load: loadTemplate, save: saveTemplate, remove: deleteTemplate } = useTemplates({
     kind: templateKind,
-    enabled: templatesEnabled && Boolean(templateKind),
+    enabled: open && active && templatesEnabled && Boolean(templateKind),
     onError: (err) => setTemplateError(err?.message || "Failed to load templates."),
   });
 
@@ -135,9 +135,8 @@ const TomlActionDialog = ({
     setTimeout(() => URL.revokeObjectURL(url), 0);
   };
 
-  const handleTemplateChange = async (event) => {
+  const handleTemplateChange = async (nextTemplate) => {
     const generation = ++restoreGenerationRef.current;
-    const nextTemplate = event.target.value;
     setSelectedTemplate(nextTemplate);
     writeStoredSelection(nextTemplate);
     setTemplateError(null);
@@ -227,21 +226,12 @@ const TomlActionDialog = ({
               {warningText ? <Alert severity="warning">{warningText}</Alert> : null}
               {templateKind ? (
                 <Stack direction={{ xs: "column", md: "row" }} spacing={1} alignItems={{ md: "center" }}>
-                  {templatesEnabled && <TextField
-                    select
-                    fullWidth
-                    label="Template"
+                  {templatesEnabled && <TemplateSelect
+                    templates={templates}
                     value={selectedTemplate}
                     onChange={handleTemplateChange}
-                    disabled={busy || templateBusy || templateActionBusy}
-                  >
-                    <MenuItem value="">Custom</MenuItem>
-                    {templates.map((template) => (
-                      <MenuItem key={template} value={template}>
-                        {template}
-                      </MenuItem>
-                    ))}
-                  </TextField>}
+                    disabled={busy || templatesLoading || templateBusy || templateActionBusy}
+                  />}
                   {templateKind ? (
                     <Button variant="outlined" onClick={handleSaveTemplate} disabled={busy || templateActionBusy || templateBusy}>
                       Save as template
@@ -305,7 +295,7 @@ const TomlActionDialog = ({
                 value={saveTemplateName}
                 onChange={(event) => setSaveTemplateName(event.target.value)}
                 disabled={busy || templateActionBusy}
-                helperText="Use a concise .toml file name."
+                helperText="Use a relative path such as folder/name.toml. Missing folders are created."
               />
             </Stack>
           </DialogContent>

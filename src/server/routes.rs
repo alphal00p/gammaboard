@@ -51,7 +51,7 @@ pub(super) fn build_app(state: AppState) -> Router {
             post(renew_external_launch_lease),
         )
         .route("/templates/:kind", get(list_templates))
-        .route("/templates/:kind/:name", get(get_template))
+        .route(template_api::TEMPLATE_FILE_ROUTE, get(get_template))
         .route("/logs", get(get_logs))
         .route(
             "/histogram-bundle/export",

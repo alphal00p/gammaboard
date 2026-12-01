@@ -1782,8 +1782,30 @@ config = "scalar"
     #[test]
     fn bundled_run_and_task_templates_parse_after_replacement_expansion() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        // User templates share these directories. In a checkout, only tracked
+        // cards are bundled fixtures; source archives already contain the catalog.
+        let tracked = root.join(".git").exists().then(|| {
+            let output = std::process::Command::new("git")
+                .current_dir(root)
+                .args(["ls-files", "-z", "--", "resources/templates"])
+                .output()
+                .expect("list bundled templates");
+            assert!(output.status.success());
+            output
+                .stdout
+                .split(|byte| *byte == 0)
+                .filter(|name| !name.is_empty())
+                .map(|name| std::path::PathBuf::from(std::str::from_utf8(name).unwrap()))
+                .collect::<BTreeSet<_>>()
+        });
         for directory in ["resources/templates/runs", "resources/templates/tasks"] {
             for name in crate::api::templates::list_templates(&root.join(directory)).unwrap() {
+                if tracked
+                    .as_ref()
+                    .is_some_and(|paths| !paths.contains(&Path::new(directory).join(&name)))
+                {
+                    continue;
+                }
                 if !cfg!(feature = "gammaloop")
                     && directory == "resources/templates/runs"
                     && name.starts_with("gammaloop")
@@ -1795,8 +1817,13 @@ config = "scalar"
                     parse_task_queue_toml(&fs::read_to_string(&path).unwrap())
                         .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
                 } else {
-                    load_run_add_config_file(&path)
-                        .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+                    // The dashboard submits template text relative to the catalog
+                    // root, including when the selected template is in a folder.
+                    parse_run_add_config_toml_from_base(
+                        &fs::read_to_string(&path).unwrap(),
+                        &root.join(directory),
+                    )
+                    .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
                 }
             }
         }

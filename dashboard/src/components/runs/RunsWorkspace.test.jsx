@@ -183,9 +183,25 @@ describe("definition editors", () => {
     const value = action === "New run" ? 'name="new"' : taskToml;
     fireEvent.change(screen.getByLabelText(action === "New run" ? "Run TOML" : "Task TOML"), { target: { value } });
     fireEvent.click(screen.getByRole("button", { name: "Save as template" }));
-    fireEvent.change(await screen.findByLabelText("Template file name"), { target: { value: "my-template.toml" } });
+    fireEvent.change(await screen.findByLabelText("Template file name"), { target: { value: "saved/folder/my-template.toml" } });
     fireEvent.click(screen.getByRole("button", { name: "Save", exact: true }));
-    await waitFor(() => expect(fixtures.saveTemplate).toHaveBeenCalledWith("my-template.toml", value));
+    await waitFor(() => expect(fixtures.saveTemplate).toHaveBeenCalledWith("saved/folder/my-template.toml", value));
+  });
+
+  test("new-run templates restore nested selections and search loads the exact path", async () => {
+    fixtures.templates = ["physics/lo/sample.toml", "physics/nlo/sample.toml"];
+    window.localStorage.setItem("dialogs.create_run.selected_template", "physics/lo/sample.toml");
+    fixtures.loadTemplate.mockResolvedValueOnce("name='lo'").mockResolvedValueOnce("name='nlo'");
+    renderRun(3);
+    fireEvent.click(await screen.findByRole("button", { name: "New run" }));
+    await waitFor(() => expect(screen.getByLabelText("Run TOML")).toHaveValue("name='lo'"));
+    const picker = screen.getByRole("combobox", { name: "Template" });
+    expect(picker).toHaveValue("physics/lo/sample.toml");
+    fireEvent.change(picker, { target: { value: "physics/nlo" } });
+    fireEvent.click(await screen.findByRole("option", { name: "physics/nlo/sample.toml" }));
+    await waitFor(() => expect(screen.getByLabelText("Run TOML")).toHaveValue("name='nlo'"));
+    expect(fixtures.loadTemplate).toHaveBeenLastCalledWith("physics/nlo/sample.toml");
+    expect(window.localStorage.getItem("dialogs.create_run.selected_template")).toBe("physics/nlo/sample.toml");
   });
 
   test("navigation cancels a pending definition read", async () => {

@@ -258,7 +258,7 @@ export const fetchTemplateList = async (kind, signal) => {
 };
 
 export const fetchTemplateFile = async (kind, name, signal) =>
-  apiGet(`/templates/${kind}/${encodeURIComponent(name)}`, `Failed to fetch template ${name}`, signal);
+  apiGet(`/templates/${kind}/${name.split("/").map(encodeURIComponent).join("/")}`, `Failed to fetch template ${name}`, signal);
 
 export const saveTemplateFile = async (kind, { name, toml }, signal) =>
   manage({ operation: "template", kind: ({ runs: "run", tasks: "task", nodes: "worker" })[kind] || kind, action: { action: "save", name, toml, overwrite: true } }, `Failed to save template ${name}`, signal);

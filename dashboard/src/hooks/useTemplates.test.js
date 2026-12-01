@@ -48,4 +48,19 @@ describe("useTemplates", () => {
     expect(deleteTemplateFile).toHaveBeenCalledWith("tasks", "first.toml", undefined);
     expect(fetchTemplateList).toHaveBeenCalledTimes(1);
   });
+
+  test("nested paths stay distinct through loading, saving, and deletion", async () => {
+    fetchTemplateList.mockResolvedValue(["lo/sample.toml", "nlo/sample.toml"]);
+    fetchTemplateFile.mockResolvedValue({ name: "nlo/sample.toml", toml: "name='nlo'" });
+    saveTemplateFile.mockResolvedValue({ name: "new/folder/sample.toml" });
+    const { result } = renderHook(() => useTemplates({ kind: "runs" }));
+    await waitFor(() => expect(result.current.templates).toHaveLength(2));
+    await expect(result.current.load("nlo/sample.toml")).resolves.toBe("name='nlo'");
+    expect(fetchTemplateFile).toHaveBeenCalledWith("runs", "nlo/sample.toml", undefined);
+    await act(async () => result.current.save("new/folder/sample", "name='new'"));
+    expect(result.current.templates).toContain("new/folder/sample.toml");
+    await act(async () => result.current.remove("nlo/sample.toml"));
+    expect(deleteTemplateFile).toHaveBeenCalledWith("runs", "nlo/sample.toml", undefined);
+    expect(result.current.templates).toEqual(["lo/sample.toml", "new/folder/sample.toml"]);
+  });
 });
