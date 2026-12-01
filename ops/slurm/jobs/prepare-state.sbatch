@@ -61,6 +61,8 @@ PY
     exit "$status"
 }
 trap finish EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 printf 'Preparation record: %s\n' "$record/record.json"
 
 # Keep generated library paths valid for evaluator jobs using this same bind.

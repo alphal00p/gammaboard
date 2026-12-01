@@ -12,7 +12,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 
 
-@pytest.mark.parametrize("failure", [None, "generation", "missing_helper"])
+@pytest.mark.parametrize("failure", [None, "generation", "missing_helper", "termination"])
 def test_preparation_preserves_card_layout_and_records_outcome(tmp_path, failure):
     workspace = tmp_path / "workspace with spaces"
     resources = workspace / "resources"
@@ -38,7 +38,7 @@ os.execvp(args[index],args[index:])
         "g++": "#!/bin/sh\nexit 0\n",
         "gammaboard": '#!/bin/sh\necho "{}"\n',
         "prepare-gammaloop-custom": '''#!/usr/bin/env python3
-import json,os,sys,tomllib
+import json,os,signal,sys,tomllib
 from pathlib import Path
 args=sys.argv[1:]
 cwd=Path(args[args.index('--cwd')+1])
@@ -46,7 +46,10 @@ card=Path(args[args.index('--card')+1])
 assert card.is_file() and card.parent.name.startswith('123-')
 assert '--output' not in args
 assert args[args.index('--command')+1]=='run generate'
-if os.environ.get('PREPARE_FAIL'):sys.exit(19)
+if os.environ.get('PREPARE_FAIL')=='termination':
+    os.kill(os.getppid(),signal.SIGTERM)
+    sys.exit(0)
+if os.environ.get('PREPARE_FAIL')=='generation':sys.exit(19)
 output=cwd/tomllib.loads(card.read_text())['cli_settings']['state']['folder']
 output.mkdir(parents=True)
 (output/'state_manifest.toml').write_text('version=1')
@@ -62,13 +65,13 @@ output.mkdir(parents=True)
         ["bash", str(ROOT / "jobs/prepare-state.sbatch"), "cards/group/input.toml"],
         env=dict(os.environ, PATH=f"{binaries}:{os.environ['PATH']}",
                  GB_WORK=str(workspace), GB_IMAGE=str(image), SLURM_JOB_ID="123",
-                 PREPARE_FAIL="1" if failure == "generation" else ""),
+                 PREPARE_FAIL=failure or ""),
         capture_output=True, text=True,
     )
     records = list((workspace / "artifacts/preparations").glob("*/record.json"))
     assert len(records) == 1, result.stderr
     data = json.loads(records[0].read_text())
-    assert data["exit_code"] == result.returncode == {None: 0, "generation": 19, "missing_helper": 127}[failure]
+    assert data["exit_code"] == result.returncode == {None: 0, "generation": 19, "missing_helper": 127, "termination": 143}[failure]
     assert data["state"] == ("completed" if failure is None else "failed")
     assert data["image_sha256"] == hashlib.sha256(image.read_bytes()).hexdigest()
     assert data["card_sha256"] == hashlib.sha256(original.encode()).hexdigest()
