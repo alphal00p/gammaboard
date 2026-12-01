@@ -63,6 +63,20 @@ previous image. `up` prints a client connection file, SSH tunnel command and das
 URL. Run the tunnel command **on your laptop**, then open that URL. Forwarded
 loopback ports can change without reconfiguring the default browser-origin policy.
 
+`up` submits the control job: PostgreSQL, the API and the dashboard run on its
+allocated compute node, not on the login node. For example, if it reports node
+`bnode123` and API port `4000`, keep this running on your laptop:
+
+```bash
+ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8080:bnode123:4000 USER@submit03.unibe.ch
+# Open http://127.0.0.1:8080 in your browser.
+```
+
+Use the actual node and port printed by `up`; they can change after a restart.
+The dashboard and API share that port. A custom instance must set
+`server.dashboard_dir = "/usr/local/share/gammaboard/dashboard"` to serve the
+image's dashboard. The generated configuration already does this.
+
 ## Run and inspect
 
 Use the prepared client inside the image—no compilation or service startup on the
@@ -173,6 +187,59 @@ Unbound local deployments can use these workers; deployments with explicit
 deployment/build identity fencing require matching identities and builds. Do not
 bypass those checks to mix revisions. Run backups on the database host with its
 matching PostgreSQL tools rather than assuming the image's PostgreSQL major matches.
+
+For a loopback-only local database, two SSH forwards avoid exposing PostgreSQL on
+either machine's network interfaces. First, run this on the database host (keep
+it open; replace `5400` with the local database port):
+
+```bash
+ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 \
+  -R 127.0.0.1:55431:127.0.0.1:5400 USER@submit03.unibe.ch
+```
+
+Submit the evaluator job, allowing time before worker startup to establish its
+tunnel. Once it is running, get its node from `squeue`. On that **same login
+host**, keep a second reverse forward running to the allocated node:
+
+```bash
+ssh -N -o BatchMode=yes -o StrictHostKeyChecking=yes -o ExitOnForwardFailure=yes \
+  -o ServerAliveInterval=30 -i "$HOME/.ssh/id_ed25519_ubelix_internal" \
+  -R 127.0.0.1:55432:127.0.0.1:55431 COMPUTE_NODE
+```
+
+The worker itself runs inside the Slurm job:
+
+```bash
+# Wait for the tunnel to be established before starting this process.
+
+apptainer exec --cleanenv --bind "$GB_WORK:$GB_WORK" "$GB_IMAGE" \
+  gammaboard --instance "$GB_WORK/evaluator.toml" --allow-local-processes \
+  node run --name "ubelix-$SLURM_JOB_ID" --capability cluster_evaluator=1
+```
+
+The internal key can restrict authentication to login-node source addresses;
+starting this second connection on the compute node may therefore fail. Do not
+change the key restrictions. The worker file uses `database.mode="external"` and a
+PostgreSQL URL at `127.0.0.1:55432`, with the local database name and credentials.
+Require password authentication for TCP connections and protect this file: a
+loopback port on a shared login node is still reachable by other local users.
+Each additional evaluator node needs its own second forward. Keep both forwards
+alive while the job runs, and close them after the evaluator jobs finish.
+
+Start the local sampler with `--capability local_sampler=1`, and set these run
+requirements:
+
+```toml
+sampler_requirements = { local_sampler = 1 }
+evaluator_requirements = { cluster_evaluator = 1 }
+```
+
+Use the same relative `state_folder` under each host's resource roots, with a
+state built for that host's runtime. Bind the cluster state at its generated
+absolute path too, since compiled libraries can refer to that path. Process
+sampler commands execute on the sampler host: use an absolute executable path
+or a provider-image wrapper, rather than counting `..` from `$resources` (which
+is the instance's writable resource directory).
 
 Inside an allocation, the compatibility smoke script starts an isolated main
 control service and sampler, then connects a candidate-image evaluator:
