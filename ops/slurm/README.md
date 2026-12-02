@@ -173,6 +173,9 @@ artifact binds, completed sampling and process shutdown; no PyTorch is involved.
 
 ## Hybrid deployment with a local control service
 
+For step-by-step setup with either separate state builds or a shared state and
+local cache, see [Hybrid deployments with Slurm evaluators](../../docs/hybrid-slurm.md).
+
 Current main already supports manually launched cluster workers connecting to a
 local PostgreSQL database. The image/preparation changes add no migrations or
 protocol changes. Keep PostgreSQL reachable from the compute nodes, configure

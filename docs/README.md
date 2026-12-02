@@ -5,6 +5,7 @@
 | Install and run examples | [Setup and examples](quickstart.md) |
 | Find commands and understand local/remote scope | [CLI reference](local-cli.md) |
 | Configure instances, access and hosting | [Deployment](deployment.md) |
+| Keep control and sampling local with Slurm evaluators | [Hybrid deployments](hybrid-slurm.md) |
 | Define runs, tasks, tuning and campaigns | [Configuration reference](config.md) |
 | Use the dashboard, inspect results and recover work | [Operations](operations.md) |
 | Understand strata, weights and uncertainties | [Stratification](stratification.md) |
