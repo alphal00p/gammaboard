@@ -1,0 +1,9 @@
+cff-version: 1.2.0
+message: "Cite the committed GammaBoard revision containing this reference integration and the pinned FastSecDec revision. Add the archive DOI when a paper release is published."
+title: "GammaBoard FastSecDec Process API reference integration"
+type: software
+authors:
+  - name: "GammaBoard contributors"
+repository-code: "https://github.com/alphal00p/gammaboard"
+url: "https://github.com/alphal00p/gammaboard/tree/main/process_api/examples/fastsecdec"
+license: MIT
