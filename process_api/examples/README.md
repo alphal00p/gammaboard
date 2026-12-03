@@ -11,6 +11,7 @@ process protocol and SDK as real integrations.
 | [Python observables](python_observables/README.md) | Per-sample histogram bundles from a synthetic polynomial | Python + SDK; GammaBoard's `gammaloop` feature |
 | [Rust evaluator](rust_evaluator/README.md) | Direct JSON-RPC and ragged batches without the Python SDK | Rust; optionally Apptainer |
 | [Rust GammaLoop wrapper](rust_gammaloop/README.md) | Native/process comparison, complex values and observable bundles | GammaLoop-enabled wrapper; values-only host needs no GammaLoop |
+| [FastSecDec](fastsecdec/README.md) | Native sector kernels, padded/explicit dimensions, analytic checks and portable result archives | Pinned Rust + Python + PostgreSQL |
 
 From the repository root, install the Python SDK in the environment used by the
 workers:

@@ -1,0 +1,17 @@
+name = $name
+target = { kind = "vector", components = $reference }
+[evaluator]
+kind = "process_evaluator"
+command = [$worker]
+cwd = $cwd
+args = { artifact = $artifact, coordinate_mode = $mode }
+[sampler_aggregator_runner_params.queue]
+fixed_batch_size = 2048
+max_batch_size = 2048
+max_generation_size = 65536
+[[task_queue]]
+name = "integrate"
+kind = "sample"
+stop_condition = { max_samples = $samples }
+accumulator = { config = { kind = "vector", components = ["eps_m2", "eps_m1", "eps_0"], training_projection = { kind = "norm" } } }
+sampler = { config = { kind = "naive_monte_carlo", seed = $seed } }

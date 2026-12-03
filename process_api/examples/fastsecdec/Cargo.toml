@@ -1,0 +1,47 @@
+[package]
+name = "gammaboard-fastsecdec"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+publish = false
+license = "MIT"
+description = "Reproducible FastSecDec external evaluator for GammaBoard"
+
+# Independent workspace: FastSecDec's algebra stack never enters the service.
+[workspace]
+
+[[bin]]
+name = "fastsecdec-worker"
+path = "src/main.rs"
+
+[dependencies]
+fastsecdec = { git = "https://github.com/alphal00p/fastSecDec", rev = "c95a79d04b1121a0072fb1c2184c3595b456d656", default-features = false, features = ["native"] }
+symbolica = { version = "3.0.1", default-features = false, features = ["serde", "bincode"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[patch.crates-io]
+symbolica = { git = "https://github.com/ValentinHirschi/symbolica", rev = "ae0c82b7bda670fdb9f6229226bd47b13bb49a20" }
+numerica = { git = "https://github.com/ValentinHirschi/symbolica", rev = "ae0c82b7bda670fdb9f6229226bd47b13bb49a20" }
+symjit = { git = "https://github.com/ValentinHirschi/symjit_changes_for_pyamplicol", rev = "d74993ffd76a6fc322a7bcf3963fa786783a38a8" }
+
+[profile.dev.package.symbolica]
+opt-level = 2
+
+[profile.dev.package.numerica]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+
+# Keep all incoming HEPKit types on the tested native owner, including transitive Git edges.
+[patch."https://github.com/alphal00p/gammaloop"]
+feynkit-graph = { git = "https://github.com/ValentinHirschi/gammaloop", rev = "9f8b1e50016a58d04e712c34569ea936c44e179a" }
+feynkit-kinematics = { git = "https://github.com/ValentinHirschi/gammaloop", rev = "9f8b1e50016a58d04e712c34569ea936c44e179a" }
+feynkit-model = { git = "https://github.com/ValentinHirschi/gammaloop", rev = "9f8b1e50016a58d04e712c34569ea936c44e179a" }
+idenso = { git = "https://github.com/ValentinHirschi/gammaloop", rev = "9f8b1e50016a58d04e712c34569ea936c44e179a" }
+linnet = { git = "https://github.com/ValentinHirschi/gammaloop", rev = "9f8b1e50016a58d04e712c34569ea936c44e179a" }
+spenso = { git = "https://github.com/ValentinHirschi/gammaloop", rev = "9f8b1e50016a58d04e712c34569ea936c44e179a" }
