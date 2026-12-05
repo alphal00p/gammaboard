@@ -1864,6 +1864,8 @@ impl ControllerTaskOutput {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunTask {
+    #[serde(default)]
+    pub performance_generation: i64,
     #[serde(serialize_with = "crate::utils::serde_bigint::serialize_i64_as_string")]
     pub id: i64,
     pub run_id: i32,

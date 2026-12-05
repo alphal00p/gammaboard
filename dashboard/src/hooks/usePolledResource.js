@@ -1,17 +1,20 @@
+import { useResourceRevision } from "./useResourceRevision";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { readResourceCache, writeResourceCache, deleteResourceCache } from "../services/resourceCache";
+import { readResourceCache, writeResourceCache, deleteResourceCache, isResourceCurrent } from "../services/resourceCache";
 import { usePolling } from "./usePolling";
 
 const formatTime = () => new Date().toLocaleTimeString(undefined, { hourCycle: "h23", hour: "2-digit", minute: "2-digit", second: "2-digit" });
 
-export const usePolledResource = ({ enabled = true, pollMs, initialData, fetchResource, onError = null, paused = false, cacheKey = null } = {}) => {
-  const cached = useMemo(() => cacheKey ? readResourceCache(cacheKey) : null, [cacheKey]);
+export const usePolledResource = ({ enabled = true, pollMs, initialData, fetchResource, onError = null, paused = false, cacheKey = null, retainOnCacheChange = false, initialDelayMs = 0 } = {}) => {
+  const revision = useResourceRevision();
+  const cached = useMemo(() => cacheKey ? readResourceCache(cacheKey) : null, [cacheKey, revision]);
   const [data, setData] = useState(initialData);
   const [isConnected, setIsConnected] = useState(false);
   const [lastUpdate, setLastUpdate] = useState(null);
   const [error, setError] = useState(null);
   const [isFetching, setIsFetching] = useState(false);
   const [source, setSource] = useState(null);
+  const resetSource = useRef(null);
   const initialDataRef = useRef(initialData);
   const onErrorRef = useRef(onError);
 
@@ -32,46 +35,53 @@ export const usePolledResource = ({ enabled = true, pollMs, initialData, fetchRe
         return;
       }
 
-      setSource(() => fetchResource);
+      setSource({ fetch: fetchResource, key: cacheKey, discarded: revision.discarded });
       setIsFetching(true);
       try {
         const nextData = await fetchResource(signal);
-        if (signal.aborted) return;
+        if (signal.aborted || !isResourceCurrent(revision)) return;
         setData(nextData);
         setError(null);
         setIsConnected(true);
         const updated = formatTime();
         setLastUpdate(updated);
-        if (cacheKey) writeResourceCache(cacheKey, { data: nextData, lastUpdate: updated });
+        if (cacheKey) writeResourceCache(cacheKey, { data: nextData, lastUpdate: updated }, revision);
       } catch (err) {
-        if (signal.aborted || err?.name === "AbortError") return;
+        if (signal.aborted || !isResourceCurrent(revision) || err?.name === "AbortError") return;
         if ([401,403,404].includes(err?.status)) { deleteResourceCache(cacheKey); setData(initialDataRef.current); }
         setError(err);
         setIsConnected(false);
         onErrorRef.current?.(err);
       } finally {
-        if (!signal.aborted) setIsFetching(false);
+        if (!signal.aborted && isResourceCurrent(revision)) setIsFetching(false);
       }
     },
-    [enabled, fetchResource, cacheKey],
+    [enabled, fetchResource, cacheKey, revision],
   );
 
   const reset = useCallback(() => {
     const saved = cacheKey ? readResourceCache(cacheKey) : null;
-    setData(saved?.data ?? initialDataRef.current); setError(null); setLastUpdate(saved?.lastUpdate ?? null); setIsConnected(false); setIsFetching(false);
-  }, [cacheKey]);
-  const refresh = usePolling({ enabled, intervalMs: pollMs, poll, reset, paused });
+    const previous = resetSource.current;
+    const retain = previous?.fetch === fetchResource && previous.discarded === revision.discarded
+      && (retainOnCacheChange || previous.key === cacheKey);
+    resetSource.current = { fetch: fetchResource, key: cacheKey, discarded: revision.discarded };
+    setData((previous) => saved?.data ?? (retain ? previous : initialDataRef.current)); setError(null); setLastUpdate((previous) => saved?.lastUpdate ?? (retain ? previous : null)); setIsConnected(false); setIsFetching(false);
+  }, [cacheKey, retainOnCacheChange, fetchResource, revision]);
+  const trigger = usePolling({ enabled, intervalMs: pollMs, poll, reset, paused, initialDelayMs });
 
+  const refresh = useCallback(() => trigger({ join: true }), [trigger]);
+  const matches = source?.fetch === fetchResource && source.discarded === revision.discarded
+    && (source.key === cacheKey || retainOnCacheChange);
   return useMemo(
     () => ({
-      data: source === fetchResource ? data : cached?.data ?? initialDataRef.current,
-      isConnected: source === fetchResource && isConnected,
-      lastUpdate: source === fetchResource ? lastUpdate : cached?.lastUpdate ?? null,
-      error: source === fetchResource ? error : null,
-      isLoading: enabled && (source !== fetchResource ? !cached : !lastUpdate && !error),
-      isFetching: enabled && (source !== fetchResource || isFetching),
+      data: matches ? data : cached?.data ?? initialDataRef.current,
+      isConnected: matches && isConnected,
+      lastUpdate: matches ? lastUpdate : cached?.lastUpdate ?? null,
+      error: matches ? error : null,
+      isLoading: enabled && (!matches ? !cached : !lastUpdate && !error),
+      isFetching: enabled && (!matches || isFetching),
       refresh,
     }),
-    [data, error, isConnected, lastUpdate, source, fetchResource, enabled, isFetching, refresh, cached],
+    [data, error, isConnected, lastUpdate, source, fetchResource, enabled, isFetching, refresh, cached, matches],
   );
 };

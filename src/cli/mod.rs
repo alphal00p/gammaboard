@@ -9,6 +9,7 @@ use service as local;
 pub mod management;
 pub mod node;
 pub mod shared;
+mod shutdown_signal;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use gammaboard::runtime_context::{RuntimeContext, RuntimeOverrides};

@@ -8,6 +8,7 @@ use sqlx::{PgConnection, PgPool};
 
 #[derive(sqlx::FromRow)]
 struct RunTaskRow {
+    performance_generation: i64,
     id: i64,
     run_id: i32,
     name: String,
@@ -29,6 +30,7 @@ struct RunTaskRow {
 }
 
 const RUN_TASK_COLUMNS: &str = r#"
+    performance_generation,
     id,
     run_id,
     name,
@@ -69,6 +71,7 @@ fn decode_task_row(row: RunTaskRow) -> Result<RunTask, sqlx::Error> {
         }
     };
     Ok(RunTask {
+        performance_generation: row.performance_generation,
         id: row.id,
         run_id: row.run_id,
         name: row.name,

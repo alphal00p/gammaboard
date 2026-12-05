@@ -1,4 +1,5 @@
 use super::ApiError;
+use crate::services::results::{HWU_IDENTITY_PREFIX, histogram_display_title, hwu_metadata};
 use serde_json::Value;
 use std::fmt::Write;
 
@@ -242,7 +243,16 @@ pub(super) fn write_hwu(bundle: &Value) -> Result<String, ApiError> {
             contents.push_str(&write_accumulator_hwu(name, histogram)?);
             continue;
         }
-        let title = hwu_metadata(histogram["title"].as_str().unwrap_or(name));
+        // Preserve the raw identity separately from the human-readable heading.
+        if !name.trim().is_empty() {
+            writeln!(
+                contents,
+                "{HWU_IDENTITY_PREFIX}{}",
+                serde_json::json!({"name":name,"title":histogram["title"].as_str().unwrap_or(name)})
+            )
+            .unwrap();
+        }
+        let title = histogram_display_title(name, histogram);
         let description = hwu_metadata(histogram["type_description"].as_str().unwrap_or(""));
         let axis = |key: &str| {
             if histogram[key].as_bool() == Some(true) {
@@ -300,39 +310,26 @@ pub(super) fn write_hwu(bundle: &Value) -> Result<String, ApiError> {
                 child["coefficient"]
             )
             .unwrap();
-            let mut child_bundle = child["bundle"].clone();
-            let histograms = child_bundle["histograms"]
-                .as_object_mut()
+            let histograms = child["bundle"]["histograms"]
+                .as_object()
                 .ok_or_else(|| ApiError::BadRequest("invalid child histogram bundle".into()))?;
-            for (name, histogram) in histograms {
-                let title = histogram["title"].as_str().unwrap_or(name);
-                histogram["title"] = serde_json::json!(format!(
-                    "Child {} ({label}) / {}: {}",
-                    index + 1,
-                    hwu_metadata(name),
-                    hwu_metadata(title)
-                ));
-            }
+            let scoped: serde_json::Map<String, Value> = histograms
+                .iter()
+                .map(|(name, histogram)| {
+                    (
+                        format!("Child {} ({label}) / {name}", index + 1),
+                        histogram.clone(),
+                    )
+                })
+                .collect();
             // Only the child's histogram map is exported; nested exports are not followed.
-            contents.push_str(&write_hwu(
-                &serde_json::json!({"histograms": child_bundle["histograms"]}),
-            )?);
+            contents.push_str(&write_hwu(&serde_json::json!({"histograms": scoped}))?);
         }
     }
     Ok(contents)
 }
 
-fn hwu_metadata(value: &str) -> String {
-    value.replace(['\n', '\r', '|', '"'], " ")
-}
-
 fn write_accumulator_hwu(name: &str, histogram: &Value) -> Result<String, ApiError> {
-    let mut histogram = histogram.clone();
-    histogram["title"] =
-        serde_json::json!(hwu_metadata(histogram["title"].as_str().unwrap_or(name)));
-    histogram["type_description"] = serde_json::json!(hwu_metadata(
-        histogram["type_description"].as_str().unwrap_or("")
-    ));
     crate::services::results::histogram_hwu(&serde_json::json!({"histograms": {name: histogram}}))
         .map_err(ApiError::BadRequest)
 }
@@ -341,6 +338,31 @@ fn write_accumulator_hwu(name: &str, histogram: &Value) -> Result<String, ApiErr
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn hwu_labels_include_names_and_reimport_preserves_duplicate_titles() {
+        let histogram =
+            json!({"title":"H E", "bins":[{"start":0.0,"stop":1.0,"value":2.0,"error":0.1}]});
+        let bundle =
+            json!({"histograms": {"higgs_energy_002":histogram,"higgs_energy_010":histogram}});
+        let exported = write_hwu(&bundle).unwrap();
+        assert!(exported.contains("H E (higgs_energy_002) |X_AXIS"));
+        assert!(exported.contains("H E (higgs_energy_010) |X_AXIS"));
+        let imported = super::super::histogram_import::parse_hwu(&exported).unwrap();
+        for name in ["higgs_energy_002", "higgs_energy_010"] {
+            assert_eq!(imported["histograms"][name]["title"], "H E");
+            assert_eq!(imported["histograms"][name]["bins"][0]["value"], 2.0);
+        }
+        assert_eq!(
+            histogram_display_title("energy", &json!({"title":"energy"})),
+            "energy"
+        );
+        assert_eq!(histogram_display_title("energy", &json!({})), "energy");
+        assert_eq!(
+            histogram_display_title("", &json!({"title":"Energy"})),
+            "Energy"
+        );
+    }
 
     #[tokio::test]
     async fn campaign_bundle_exports_all_estimates_without_renormalizing() {
@@ -376,11 +398,11 @@ mod tests {
                     .0;
                 assert_eq!(exported["histograms"].as_object().unwrap().len(), 2);
                 assert_eq!(
-                    exported["histograms"]["Energy"]["bins"],
+                    exported["histograms"]["a"]["bins"],
                     bundle["histograms"]["a"]["bins"]
                 );
-                assert_eq!(exported["histograms"]["Channel"]["bins"][0]["value"], 7.0);
-                assert_eq!(exported["histograms"]["Energy"]["log_x_axis"], true);
+                assert_eq!(exported["histograms"]["b"]["bins"][0]["value"], 7.0);
+                assert_eq!(exported["histograms"]["a"]["log_x_axis"], true);
             }
         }
     }
@@ -400,8 +422,8 @@ mod tests {
             .await
             .unwrap()
             .0;
-        assert_eq!(imported["histograms"]["Energy"]["bins"][0]["value"], 3.0);
-        assert_eq!(imported["histograms"]["Energy"]["bins"][0]["error"], 0.5);
+        assert_eq!(imported["histograms"]["energy"]["bins"][0]["value"], 3.0);
+        assert_eq!(imported["histograms"]["energy"]["bins"][0]["error"], 0.5);
         bundle["histograms"]["energy"]["bins"][0]["estimate"]["error"] = Value::Null;
         assert!(write_hwu(&bundle).is_err());
         bundle["histograms"]["energy"]["bins"][0]
@@ -524,18 +546,18 @@ mod tests {
                 .await
                 .unwrap()
                 .0;
-            assert_eq!(imported["histograms"]["Energy"]["bins"][0]["value"], 2.0);
+            assert_eq!(imported["histograms"]["energy"]["bins"][0]["value"], 2.0);
             assert_eq!(
                 imported["histograms"].as_object().unwrap().len(),
                 if include { 7 } else { 2 }
             );
             if include {
                 assert_eq!(
-                    imported["histograms"]["Child 1 (left) / energy: Energy"]["bins"][0]["value"],
+                    imported["histograms"]["Child 1 (left) / energy"]["bins"][0]["value"],
                     2.0
                 );
                 assert_eq!(
-                    imported["histograms"]["Child 2 (right) / energy: Energy"]["bins"][0]["value"],
+                    imported["histograms"]["Child 2 (right) / energy"]["bins"][0]["value"],
                     4.0
                 );
             }

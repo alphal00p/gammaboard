@@ -146,3 +146,26 @@ test("template requests retain folder structure and encode individual path segme
   await fetchTemplateFile("runs", "physics/nlo set/card.toml");
   expect(fetch.mock.lastCall[0]).toBe("/api/templates/runs/physics/nlo%20set/card.toml");
 });
+
+test("previews do not invalidate resources; successful edits do", async () => {
+  const { getResourceRevision } = await import("./resourceCache");
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, json: async () => ({}) }));
+  const before = getResourceRevision();
+  await previewCampaignEdit(1, 2, {});
+  expect(getResourceRevision()).toBe(before);
+  await applyCampaignEdit(1, 2, {});
+  expect(getResourceRevision().generation).toBe(before.generation + 1);
+  expect(getResourceRevision().discarded).toBe(before.discarded);
+});
+
+test("a session change discards reads completed while credentials were changing", async () => {
+  const { login } = await import("./api");
+  const { readResourceCache, writeResourceCache } = await import("./resourceCache");
+  let finish;
+  vi.stubGlobal("fetch", vi.fn(() => new Promise((resolve) => { finish = resolve; })));
+  const pending = login("password");
+  writeResourceCache("during-login", { data: "old credentials" });
+  finish({ ok: true, json: async () => ({ authenticated: true }) });
+  await pending;
+  expect(readResourceCache("during-login")).toBeNull();
+});

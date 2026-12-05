@@ -1,6 +1,6 @@
 import { rasterAxes } from './pdfDiagnostics';
-import { useState } from "react";
-import { Alert, Button, Stack } from "@mui/material";
+import { Button, Stack } from "@mui/material";
+import ExportMenu from "../common/ExportMenu";
 
 export const downloadBlob = (filename, blob) => {
   const url = URL.createObjectURL(blob);
@@ -77,11 +77,11 @@ export const figureCsv = (payload) => {
     rows = state.points.map(point=>["grid",point.x,point.y,point.target,point.pdf,point.actual_stratum,state.normalization,point.relative_mismatch,point.log_ratio,point.coverage]);
     for (const [x,pdf] of state.pdf_steps||[]) rows.push(["pdf_step",x,null,null,pdf,null,state.normalization,null,null,null]);
   } else if (Array.isArray(state?.bins)) {
-    columns = ["start","stop","bin_id","label","stratum","display","estimator","value","error","stratified_mean","stratified_error","pooled_mean","pooled_error","error_reduction","samples"];
+    columns = ["start","stop","bin_id","label","stratum","display","estimator","value","error","stratified_mean","stratified_error","pooled_mean","pooled_error","error_reduction","samples","observable_name","observable_title"];
     rows = state.bins.map((bin) => [bin.start, bin.stop, bin.bin_id, bin.label,
       state.stratum_prefix ?? "combined", state.selection?.display ?? "estimate", state.estimator, bin.value, bin.error,
       bin.comparison?.stratified_mean, bin.comparison?.stratified_error, bin.comparison?.pooled_mean,
-      bin.comparison?.pooled_error, bin.comparison?.error_reduction, state.sample_count]);
+      bin.comparison?.pooled_error, bin.comparison?.error_reduction, state.sample_count, state.name, state.title]);
   } else if (Array.isArray(state?.rows) && Array.isArray(state?.columns)) {
     columns = [...state.columns];
     rows = state.rows.map((row) => [...row]);
@@ -112,6 +112,17 @@ export const figureCsv = (payload) => {
   return [columns, ...rows].map((row) => row.map(csvCell).join(",")).join("\r\n") + "\r\n";
 };
 
+// Offer supported formats without serializing every bin on each live refresh.
+const hasCsvData = (payload) => {
+  const state = payload?.state || payload;
+  if (state?.kind === "strata") return Boolean(state.components?.length && state.frames?.length);
+  if (state?.kind === "pdf_comparison") return Boolean(state.data?.integrand_values?.length || state.data?.pdf_steps?.densities?.some((values) => values?.length));
+  if (Array.isArray(state?.bins)) return state.bins.length > 0;
+  if (Array.isArray(state?.rows) && Array.isArray(state?.columns)) return state.rows.length > 0;
+  if (Array.isArray(state?.entries)) return state.entries.some((entry) => entry.value?.kind === "estimate");
+  return Boolean(state?.points?.length || state?.series?.some((series) => series.points?.length));
+};
+
 const downloadSvgFromElement = (baseName, element) => {
   const svg = element?.querySelector?.("svg");
   if (!svg) return false;
@@ -124,14 +135,20 @@ const downloadSvgFromElement = (baseName, element) => {
 };
 
 // Render a separate SVG instance so canvas plots export actual vector paths.
-const exportCharts = async (baseName, echartsRef, element) => {
+const exportCharts = async (baseName, echartsRef, element, title) => {
   const { echarts } = await import("../../lib/echarts");
   const direct = echartsRef?.current?.getEchartsInstance?.();
   const instances = direct ? [direct] : Array.from(element?.querySelectorAll?.("[_echarts_instance_]") || [])
     .map((node) => echarts.getInstanceByDom(node)).filter(Boolean);
   if (!instances.length) return false;
-  let height = 0;
-  let width = 1;
+  let width = Math.max(1, ...instances.map((instance) => instance.getWidth()));
+  const titleLines = [];
+  const letters = Array.from(String(title || ""));
+  const charactersPerLine = Math.max(1, Math.floor((width - 24) / 9));
+  for (let offset = 0; offset < letters.length; offset += charactersPerLine) {
+    titleLines.push(letters.slice(offset, offset + charactersPerLine).join(""));
+  }
+  let height = titleLines.length ? 16 + titleLines.length * 20 : 0;
   const figures = instances.map((instance) => {
     const w = instance.getWidth();
     const h = instance.getHeight();
@@ -145,7 +162,7 @@ const exportCharts = async (baseName, echartsRef, element) => {
     } finally { renderer.dispose(); }
   });
   downloadTextFile(`${sanitizeFigureFilename(baseName)}.svg`,
-    `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}">${figures.join("")}</svg>`, "image/svg+xml;charset=utf-8");
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}">${title ? `<title>${escapeXml(title)}</title>` : ""}${titleLines.map((line, i) => `<text x="12" y="${24 + i * 20}" font-family="sans-serif" font-size="16">${escapeXml(line)}</text>`).join("")}${figures.join("")}</svg>`, "image/svg+xml;charset=utf-8");
   return true;
 };
 
@@ -169,31 +186,25 @@ const FigureExportActions = ({
   svgBuilder = null,
   imageFormat = "svg",
   onResetView = null,
+  displayTitle = null,
+  showExport = true,
 }) => {
-  const [error, setError] = useState(null);
-  const [exporting, setExporting] = useState(false);
-  const csv = figureCsv(payload);
+  const hasCsv = hasCsvData(payload);
   const handleDownloadImage = async () => {
-    if (exporting) return;
-    setExporting(true);
-    setError(null);
-    try {
-      if (imageFormat === "png") {
-        if (downloadPng(baseName, elementRef?.current)) return;
-      } else {
-        if (typeof svgBuilder === "function") {
-          const markup = svgBuilder();
-          if (typeof markup === "string" && markup.trim()) {
-            downloadTextFile(`${sanitizeFigureFilename(baseName)}.svg`, markup, "image/svg+xml;charset=utf-8");
-            return;
-          }
+    if (imageFormat === "png") {
+      if (downloadPng(baseName, elementRef?.current)) return;
+    } else {
+      if (typeof svgBuilder === "function") {
+        const markup = svgBuilder();
+        if (typeof markup === "string" && markup.trim()) {
+          downloadTextFile(`${sanitizeFigureFilename(baseName)}.svg`, markup, "image/svg+xml;charset=utf-8");
+          return;
         }
-        if (await exportCharts(baseName, echartsRef, elementRef?.current)) return;
-        if (downloadSvgFromElement(baseName, elementRef?.current)) return;
       }
-      setError("The figure is not ready to export yet.");
-    } catch (err) { setError(`Export failed: ${err.message}`); }
-    finally { setExporting(false); }
+      if (await exportCharts(baseName, echartsRef, elementRef?.current, displayTitle)) return;
+      if (downloadSvgFromElement(baseName, elementRef?.current)) return;
+    }
+    throw new Error("The figure is not ready to export yet.");
   };
 
   return (
@@ -203,14 +214,13 @@ const FigureExportActions = ({
           Reset view
         </Button>
       ) : null}
-      <Button size="small" variant="outlined" onClick={() => downloadJsonFile(baseName, payload)}>
-        JSON
-      </Button>
-      {csv != null && <Button size="small" variant="outlined" onClick={() => downloadTextFile(`${sanitizeFigureFilename(baseName)}.csv`, csv, "text/csv;charset=utf-8")}>CSV</Button>}
-      {imageFormat && <Button size="small" variant="outlined" disabled={exporting} onClick={handleDownloadImage}>
-        {exporting ? "Preparing export…" : imageFormat.toUpperCase()}
-      </Button>}
-      {error && <Alert severity="error">{error}</Alert>}
+      {showExport && <ExportMenu title={displayTitle ? `Export ${displayTitle}` : "Export figure"}
+        formats={["json", ...(hasCsv ? ["csv"] : []), ...(imageFormat ? [imageFormat] : [])]}
+        defaultFormat={imageFormat || "json"} onExport={(format) => {
+          if (format === "json") return downloadJsonFile(baseName, payload);
+          if (format === "csv") return downloadTextFile(`${sanitizeFigureFilename(baseName)}.csv`, figureCsv(payload), "text/csv;charset=utf-8");
+          return handleDownloadImage();
+        }} />}
     </Stack>
   );
 };

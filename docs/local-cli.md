@@ -67,6 +67,9 @@ gb stop --wait
   served. JSON output includes `dashboard_url` (`null` when unavailable) and `api_url`.
 - `start db` starts only PostgreSQL. `start server` uses the configured running
   database. `--foreground` keeps the service attached for a process manager.
+  Ctrl+C, SIGTERM and SIGHUP request the same graceful shutdown as **Stop instance**
+  in the dashboard. The service reserves signal ownership before loading embedded
+  evaluators, so GammaLoop initialization cannot replace its shutdown handler.
 - `--workers N` submits a request for **N additional workers** using the instance's
   launch policy. `--wait` waits for their registration. Startup alone launches none.
 - `--restore-workers` requests restoration of workers saved by graceful shutdown.
@@ -260,6 +263,10 @@ gb build-info
 gb build-info --server
 gb completion bash
 ```
+
+`run performance --duration` measures current run activity. Historical report export
+with `--since` includes the retained five-minute tails of its tasks, not unlimited
+raw history. The dashboard offers task lifetime totals and compact full-task graphs.
 
 `--json` emits one document for finite commands. Streaming logs use `--jsonl`.
 `build-info` inspects the client offline; `--server` queries the service.

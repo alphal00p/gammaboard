@@ -1384,8 +1384,10 @@ impl AggregationStore for PgStore {
                 nr_completed_samples,
                 sampler_runner_uptime_ms,
                 active_task_id,
+                active_task_generation,
             )| {
                 RunSampleProgress {
+                    active_task_generation,
                     active_task_id,
                     nr_produced_samples,
                     nr_completed_samples,
@@ -1403,13 +1405,38 @@ impl AggregationStore for PgStore {
         persisted_observable: Option<&JsonValue>,
         delta_batches_completed: i32,
     ) -> Result<(), StoreError> {
+        let uptime: f64 =
+            sqlx::query_scalar("SELECT sampler_runner_uptime_ms FROM runs WHERE id=$1")
+                .bind(run_id)
+                .fetch_one(&self.pool)
+                .await?;
+        self.save_aggregation_with_uptime(
+            run_id,
+            task_id,
+            current_accumulator,
+            persisted_observable,
+            delta_batches_completed,
+            uptime,
+        )
+        .await
+    }
+
+    async fn save_aggregation_with_uptime(
+        &self,
+        run_id: i32,
+        task_id: i64,
+        current_accumulator: &JsonValue,
+        persisted_observable: Option<&JsonValue>,
+        delta_batches_completed: i32,
+        sampler_uptime_ms: f64,
+    ) -> Result<(), StoreError> {
         if delta_batches_completed < 0 {
             return Ok(());
         }
 
         let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
         if let Some(persisted_observable) = persisted_observable {
-            let _ = queries::insert_task_output_snapshot(
+            let id = queries::insert_task_output_snapshot(
                 &mut *tx,
                 run_id,
                 task_id,
@@ -1417,6 +1444,13 @@ impl AggregationStore for PgStore {
             )
             .await
             .map_err(map_sqlx)?;
+            sqlx::query(
+                "UPDATE persisted_observable_snapshots SET sampler_uptime_ms=$2 WHERE id=$1",
+            )
+            .bind(id)
+            .bind(sampler_uptime_ms)
+            .execute(&mut *tx)
+            .await?;
         }
         queries::update_run_current_accumulator(
             &mut *tx,
@@ -1437,9 +1471,14 @@ impl AggregationStore for PgStore {
         checkpoint: &SamplerAggregatorCheckpoint,
         stage: Option<&RunStageSnapshot>,
     ) -> Result<(), StoreError> {
-        queries::upsert_run_sampler_checkpoint(&self.pool, run_id, checkpoint, stage)
-            .await
-            .map_err(map_sqlx)
+        match queries::upsert_run_sampler_checkpoint(&self.pool, run_id, checkpoint, stage).await {
+            Err(sqlx::Error::Protocol(message))
+                if message == "checkpoint belongs to an abandoned task generation" =>
+            {
+                Err(StoreError::retry_activation(message))
+            }
+            other => other.map_err(map_sqlx),
+        }
     }
 
     async fn save_run_sample_progress(

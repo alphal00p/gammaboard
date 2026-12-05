@@ -25,7 +25,6 @@ import {
 import ChevronLeftIcon from "@mui/icons-material/ChevronLeft";
 import ChevronRightIcon from "@mui/icons-material/ChevronRight";
 import { useEffect, useRef, useState } from "react";
-import LoadingStatus from "../common/LoadingStatus";
 import { apiUrl } from "../../services/api";
 import { asArray } from "../../utils/collections";
 import { estimatorLabel, formatCentralValueWithError, formatComparisonDecimal, formatScientific } from "../../utils/formatters";
@@ -38,6 +37,8 @@ import StatusChip from "../common/StatusChip";
 import { PanelHeader } from "../common/PanelChrome";
 import PanelInfo from "../common/PanelInfo";
 import FigureExportActions, { downloadBlob, downloadTextFile } from "./FigureExportActions";
+import ExportMenu from "../common/ExportMenu";
+import { observableLabel } from "./observableLabels";
 import { readHistogramBundleSelectedValue, writeHistogramBundlePanelValue } from "./histogramUtils";
 
 const requestHistogramBundleExport = async (payload, format, includeChildren) => {
@@ -157,7 +158,6 @@ const TablePanel = ({
   const [sort, setSort] = useState(null);
   const [absolute, setAbsolute] = useState(false);
   const [exporting, setExporting] = useState(null);
-  const [exportError, setExportError] = useState(null);
   const [includeComparisons, setIncludeComparisons] = useState(false);
   const [includeChildren, setIncludeChildren] = useState(false);
   const [pdfProgress, setPdfProgress] = useState(null);
@@ -190,8 +190,7 @@ const TablePanel = ({
       : -1;
   const hasRows = columns.length > 0 && rows.length > 0;
   if (!hasRows && !isHistogramBundle) return null;
-  const bundleNotes = [weightBasis, payload?.estimator_note, payload?.description, payload?.help?.text,
-    payload?.export_source && "Include child observables adds the original unscaled child observables to JSON/HwU downloads. Their data is fetched when you export."];
+  const bundleNotes = [weightBasis, payload?.estimator_note, payload?.description, payload?.help?.text];
 
   const columnKeys = columns.map((column) =>
     String(column || "")
@@ -203,6 +202,13 @@ const TablePanel = ({
       .map((value) => Number(value))
       .filter((index) => Number.isInteger(index) && index >= 0 && index < columns.length);
     if (provided.length === 0) return columns.map((_, index) => index);
+    if (isHistogramBundle) {
+      for (const key of ["name", "title"]) {
+        const index = columnKeys.indexOf(key);
+        if (index >= 0 && !provided.includes(index)) provided.push(index);
+      }
+      provided.sort((a, b) => a - b);
+    }
     const deduplicated = provided.filter((index, position) => provided.indexOf(index) === position);
     return deduplicated.length > 0 ? deduplicated : columns.map((_, index) => index);
   })().filter((index) => !maxWeightPoints || !["top-level jacobian", "jacobian"].includes(columnKeys[index]));
@@ -213,7 +219,7 @@ const TablePanel = ({
   const rowsSelectRuns = typeof onSelectRun === "function" && rowActionColumnIndex >= 0;
 
   const observableOptions = Object.entries(isHistogramBundle ? payload.histograms : {}).map(([name, histogram]) => ({
-    name, label: histogram.title || name,
+    name, title: histogram.title || name, label: observableLabel(name, histogram.title),
   }));
   const requestedObservable = readHistogramBundleSelectedValue(state?.selected_value) ?? payload?.primary_histogram_name;
   const selectedObservable = observableOptions.find((option) => option.name === requestedObservable) ?? observableOptions[0] ?? null;
@@ -224,7 +230,6 @@ const TablePanel = ({
   const handleDownload = async (format) => {
     if (!isHistogramBundle || exporting) return;
     setExporting(format);
-    setExportError(null);
     try {
       const exported = await requestHistogramBundleExport(payload, format, includeChildren);
       const filename =
@@ -246,7 +251,7 @@ const TablePanel = ({
       downloadTextFile(filename, contents, mimeType);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      setExportError(`Failed to export histogram bundle (${format.toUpperCase()}): ${message}`);
+      throw new Error(`Failed to export histogram bundle (${format.toUpperCase()}): ${message}`);
     } finally {
       setExporting(null);
     }
@@ -257,20 +262,21 @@ const TablePanel = ({
     const request = new AbortController();
     pdfRequest.current = request;
     setExporting("pdf");
-    setExportError(null);
     setPdfProgress(null);
     try {
       const { renderHistogramBundlePdf } = await import("./histogramPdf");
-      if (request.signal.aborted) return;
+      if (request.signal.aborted) return false;
       const blob = await renderHistogramBundlePdf({ payload, panelId: state.panel_id, value: state.selected_value,
         uploadedBundles, includeComparisons, signal: request.signal,
         onProgress: (page, total) => setPdfProgress(`Rendering observable ${page} of ${total}…`),
       });
-      if (!request.signal.aborted) downloadBlob(`${state.panel_id || "observables"}.pdf`, blob);
+      if (request.signal.aborted) return false;
+      downloadBlob(`${state.panel_id || "observables"}.pdf`, blob);
     } catch (error) {
-      if (!request.signal.aborted) setExportError(`Failed to export observable plots: ${error.message}`);
+      if (request.signal.aborted) return false;
+      throw new Error(`Failed to export observable plots: ${error.message}`);
     } finally {
-      if (!request.signal.aborted) { setExporting(null); setPdfProgress(null); }
+      setExporting(null); setPdfProgress(null);
       pdfRequest.current = null;
     }
   };
@@ -406,23 +412,23 @@ const TablePanel = ({
         </TableContainer>;
 
   const bundleExports = supportsBundleExport && hasRows ? (
-    <>
-      {actions.export_json !== false && <Button size="small" variant="outlined" disabled={Boolean(exporting)} onClick={() => handleDownload("json")}>
-        JSON
-      </Button>}
-      {actions.export_hwu !== false && <Button size="small" variant="outlined" disabled={Boolean(exporting)} onClick={() => handleDownload("hwu")}>
-        HwU
-      </Button>}
-      <Button size="small" variant="outlined" disabled={Boolean(exporting)} onClick={handleDownloadPdf}>
-        Download plots PDF
-      </Button>
-      {payload?.export_source && <FormControlLabel label="Include child observables" sx={{ m: 0 }}
-        control={<Checkbox size="small" checked={includeChildren} disabled={Boolean(exporting)}
-          onChange={(event) => setIncludeChildren(event.target.checked)} />} />}
-      {uploadedBundles.length > 0 && <FormControlLabel label="Include comparisons in PDF" sx={{ m: 0 }}
-        control={<Checkbox size="small" checked={includeComparisons} disabled={Boolean(exporting)}
-          onChange={(event) => setIncludeComparisons(event.target.checked)} />} />}
-    </>
+    <ExportMenu title="Export observables" defaultFormat="pdf"
+      formats={[...(actions.export_json !== false ? ["json"] : []), ...(actions.export_hwu !== false ? ["hwu"] : []), "pdf"]}
+      progress={pdfProgress} onCancel={exporting === "pdf" ? () => pdfRequest.current?.abort() : undefined}
+      onExport={(format) => format === "pdf" ? handleDownloadPdf() : handleDownload(format)}>
+      {(format, busy) => <>
+        <Typography variant="body2" color="text.secondary">Exports all observables. {format === "pdf" ? "Plots use the current display settings." : "Data retains the original binning."}</Typography>
+        {payload?.export_source && format !== "pdf" && <>
+          <FormControlLabel label="Include child observables" sx={{ m: 0 }}
+            control={<Checkbox size="small" checked={includeChildren} disabled={busy}
+              onChange={(event) => setIncludeChildren(event.target.checked)} />} />
+          <Typography variant="caption" color="text.secondary">Adds the original unscaled child observables. Their data is fetched when you export.</Typography>
+        </>}
+        {uploadedBundles.length > 0 && format === "pdf" && <FormControlLabel label="Include comparisons in PDF" sx={{ m: 0 }}
+          control={<Checkbox size="small" checked={includeComparisons} disabled={busy}
+            onChange={(event) => setIncludeComparisons(event.target.checked)} />} />}
+      </>}
+    </ExportMenu>
   ) : null;
 
   return (
@@ -458,8 +464,6 @@ const TablePanel = ({
         {!isHistogramBundle && payload?.help && <DisclosureField section label={payload.help.title} sx={{ mb: 2 }}>
           <Typography variant="body2" color="text.secondary" sx={{ whiteSpace: "pre-line" }}>{payload.help.text}</Typography>
         </DisclosureField>}
-        <LoadingStatus loading={Boolean(exporting)} label={pdfProgress || "Preparing export…"} />
-        {exportError && <Alert severity="error">{exportError}</Alert>}
         {omittedHistogramCount > 0 ? (
           <Alert severity="warning" sx={{ mb: 2 }}>
             {omittedHistogramCount} incompatible {omittedHistogramCount === 1 ? "observable was" : "observables were"}
@@ -490,8 +494,8 @@ const TablePanel = ({
               renderInput={(params) => <TextField {...params} label="Observable" />}
               renderOption={(props, option) => {
                 const { key, ...rest } = props;
-                return <li key={key} {...rest}><Box><Typography variant="body2">{option.label}</Typography>
-                  {option.name !== option.label && <Typography variant="caption" color="text.secondary">{option.name}</Typography>}
+                return <li key={key} {...rest}><Box><Typography variant="body2">{option.title}</Typography>
+                  {option.name !== option.title && <Typography variant="caption" color="text.secondary">{option.name}</Typography>}
                 </Box></li>;
               }} sx={{ flex: 1, minWidth: 0 }} />
             <Typography variant="caption" color="text.secondary" sx={{ whiteSpace: "nowrap" }}>{observableIndex + 1} / {observableOptions.length}</Typography>

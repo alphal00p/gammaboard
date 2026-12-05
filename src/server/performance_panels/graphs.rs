@@ -1,9 +1,10 @@
 //! Four activity traces, averaged over reporting worker-time in bounded display bins.
 use super::*;
 use crate::server::panels::{PlotPoint, PlotSeries, PlotXAxis};
+use crate::server::resources::Combine;
 use std::collections::{BTreeMap, BTreeSet};
 
-fn identity(row: &Value) -> Option<(&str, &str, &str, &str)> {
+pub(in crate::server) fn identity(row: &Value) -> Option<(&str, &str, &str, &str)> {
     let metrics = data(row);
     Some((
         row["worker_id"].as_str()?,
@@ -23,12 +24,12 @@ fn series(id: &str, label: &str, color: &str) -> PlotSeries {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 struct Bin {
     weighted: f64,
     seconds: f64,
     invalid: bool,
-    identities: BTreeSet<usize>,
+    identities: BTreeSet<String>,
     ranges: Vec<[f64; 2]>,
     from: Option<f64>,
     to: f64,
@@ -42,7 +43,7 @@ fn add_interval(
     to: f64,
     percent: Option<f64>,
     measured_seconds: f64,
-    group: usize,
+    group: &str,
 ) {
     let width = (bounds[1] - bounds[0]) / bins.len() as f64;
     let first = (((from - bounds[0]) / width).floor().max(0.0) as usize).min(bins.len());
@@ -53,7 +54,7 @@ fn add_interval(
         if end <= start {
             continue;
         }
-        bin.identities.insert(group);
+        bin.identities.insert(group.to_owned());
         // Maintain the union, not one allocation per worker snapshot. Out-of-order
         // interval starts are possible when workers publish at different cadences.
         let mut range = [start, end];
@@ -107,32 +108,36 @@ fn finish(series: &mut PlotSeries, bins: Vec<Bin>) {
     }
 }
 
-pub(super) const DISPLAY_BINS: usize = 600;
+pub(in crate::server) const DISPLAY_BINS: usize = 600;
 
-pub(super) struct Graphs {
+pub(in crate::server) struct Graphs {
     bounds: [f64; 2],
     bins: [Vec<Bin>; 5],
     previous: BTreeMap<(bool, String), Value>,
-    groups: BTreeMap<(bool, String), usize>,
-    next_group: usize,
-    pub(super) cadence: [Cadence; 2],
-    pub(super) measurements: measurements::Measurements,
+    pub(in crate::server) cadence: [Cadence; 2],
+    pub(in crate::server) measurements: measurements::Measurements,
 }
 
-#[derive(Default, serde::Serialize)]
-pub(super) struct Cadence {
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
+pub(in crate::server) struct Cadence {
     intervals: usize,
     total_seconds: f64,
 }
 
 impl Graphs {
-    pub(super) fn new(bounds: [f64; 2]) -> Self {
+    pub(in crate::server) fn new(bounds: [f64; 2]) -> Self {
+        Self::with_bins(bounds, DISPLAY_BINS)
+    }
+
+    pub(in crate::server) fn measurements_only(bounds: [f64; 2]) -> Self {
+        Self::with_bins(bounds, 0)
+    }
+
+    fn with_bins(bounds: [f64; 2], count: usize) -> Self {
         Self {
             bounds,
-            bins: std::array::from_fn(|_| (0..DISPLAY_BINS).map(|_| Bin::default()).collect()),
+            bins: std::array::from_fn(|_| (0..count).map(|_| Bin::default()).collect()),
             previous: BTreeMap::new(),
-            groups: BTreeMap::new(),
-            next_group: 0,
             cadence: Default::default(),
             measurements: Default::default(),
         }
@@ -140,7 +145,7 @@ impl Graphs {
 
     // Feed each role in timestamp order, including one snapshot on either side
     // of the viewport. Memory is bounded by display bins and worker count.
-    pub(super) fn observe(&mut self, row: Value, evaluator: bool) {
+    pub(in crate::server) fn observe(&mut self, row: Value, evaluator: bool) {
         let Some(worker) = row["worker_id"].as_str() else {
             return;
         };
@@ -149,13 +154,8 @@ impl Graphs {
             return;
         };
         if identity(&previous).is_none() || identity(&previous) != identity(&row) {
-            self.groups.remove(&key);
             return;
         }
-        let group = *self.groups.entry(key).or_insert_with(|| {
-            self.next_group += 1;
-            self.next_group
-        });
         let (Some(from), Some(to)) = (timestamp(&previous), timestamp(&row)) else {
             return;
         };
@@ -177,6 +177,15 @@ impl Graphs {
             overlap / (end - start),
             start >= self.bounds[0] && end <= self.bounds[1],
         );
+        if self.bins[0].is_empty() {
+            return;
+        }
+        let group = row["_group"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                serde_json::to_string(&(row.get("run_id"), identity(&row))).unwrap()
+            });
         let count = interval.delta(if evaluator {
             "/samples_evaluated"
         } else {
@@ -193,7 +202,7 @@ impl Graphs {
                 end,
                 count.and_then(|_| interval.busy_percent(lane)),
                 interval.busy_seconds().unwrap_or(seconds),
-                group,
+                &group,
             );
         }
         if !evaluator {
@@ -204,12 +213,48 @@ impl Graphs {
                 end,
                 count.map(|v| v / seconds),
                 seconds,
-                group,
+                &group,
             );
         }
     }
 
-    pub(super) fn panels(self) -> (Vec<PanelSpec>, Vec<PanelState>) {
+    pub(in crate::server) fn merge_graphs(&mut self, other: Self) {
+        for (a, b) in self.bins.iter_mut().zip(other.bins) {
+            for (a, b) in a.iter_mut().zip(b) {
+                a.combine(&b);
+            }
+        }
+        for (a, b) in self.cadence.iter_mut().zip(other.cadence) {
+            a.intervals += b.intervals;
+            a.total_seconds += b.total_seconds;
+        }
+    }
+    pub(in crate::server) fn observe_compact(
+        &mut self,
+        bucket: &crate::performance::Bucket,
+        group: &str,
+    ) {
+        // A compact bin cannot reconstruct a gap within its span. Keep it a
+        // gap rather than drawing a continuous interval through unknown time.
+        if bucket.covered_ms + 1. < (bucket.to - bucket.from) as f64 {
+            return;
+        }
+        for (bins, lane) in self.bins.iter_mut().zip(&bucket.lanes) {
+            if lane.weight > 0. || lane.missing {
+                add_interval(
+                    bins,
+                    self.bounds,
+                    bucket.from as f64,
+                    bucket.to as f64,
+                    lane.value(),
+                    lane.weight,
+                    group,
+                );
+            }
+        }
+    }
+
+    pub(in crate::server) fn panels(self) -> (Vec<PanelSpec>, Vec<PanelState>) {
         let mut panels = Vec::new();
         let mut states = Vec::new();
         let bounds = self.bounds;
@@ -265,6 +310,30 @@ impl Graphs {
     }
 }
 
+impl Combine for Bin {
+    fn combine(&mut self, other: &Self) {
+        self.weighted += other.weighted;
+        self.seconds += other.seconds;
+        self.invalid |= other.invalid;
+        self.identities.extend(other.identities.iter().cloned());
+        self.ranges.extend(other.ranges.iter().copied());
+        self.ranges.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        let mut merged: Vec<[f64; 2]> = Vec::new();
+        for range in self.ranges.drain(..) {
+            if let Some(last) = merged.last_mut().filter(|last| last[1] + 1.0 >= range[0]) {
+                last[1] = last[1].max(range[1]);
+            } else {
+                merged.push(range);
+            }
+        }
+        self.ranges = merged;
+        if let Some(from) = other.from {
+            self.from = Some(self.from.map_or(from, |v| v.min(from)));
+        }
+        self.to = self.to.max(other.to);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -272,8 +341,8 @@ mod tests {
     #[test]
     fn graph_binning_preserves_a_gap_inside_one_display_bin() {
         let mut bins = vec![Bin::default(), Bin::default()];
-        add_interval(&mut bins, [0.0, 2000.0], 0.0, 300.0, Some(50.0), 0.3, 0);
-        add_interval(&mut bins, [0.0, 2000.0], 700.0, 2000.0, Some(0.0), 1.3, 1);
+        add_interval(&mut bins, [0.0, 2000.0], 0.0, 300.0, Some(50.0), 0.3, "0");
+        add_interval(&mut bins, [0.0, 2000.0], 700.0, 2000.0, Some(0.0), 1.3, "1");
         let mut line = series("test", "test", "#000000");
         finish(&mut line, bins);
         assert_eq!(line.points.len(), 2);
@@ -284,9 +353,9 @@ mod tests {
     #[test]
     fn overlapping_worker_intervals_fill_gaps_without_inventing_zeros() {
         let mut bins = vec![Bin::default()];
-        add_interval(&mut bins, [0., 1000.], 0., 300., Some(50.), 0.3, 0);
-        add_interval(&mut bins, [0., 1000.], 700., 1000., Some(50.), 0.3, 0);
-        add_interval(&mut bins, [0., 1000.], 0., 1000., Some(100.), 1., 1);
+        add_interval(&mut bins, [0., 1000.], 0., 300., Some(50.), 0.3, "0");
+        add_interval(&mut bins, [0., 1000.], 700., 1000., Some(50.), 0.3, "0");
+        add_interval(&mut bins, [0., 1000.], 0., 1000., Some(100.), 1., "1");
         let mut line = series("test", "test", "#000");
         finish(&mut line, bins);
         assert_eq!(line.points.len(), 2);

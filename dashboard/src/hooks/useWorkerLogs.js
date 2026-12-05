@@ -1,3 +1,4 @@
+import { useResourceRevision } from "./useResourceRevision";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { fetchRuntimeLogPage } from "../services/api";
 import { useWorkspaceActive } from "../components/common/WorkspaceTabs";
@@ -14,6 +15,7 @@ const defaultFilters = Object.freeze({
 
 export const useWorkerLogs = ({ runId = null, workers = [], limit = 100 } = {}) => {
   const active = useWorkspaceActive();
+  const revision = useResourceRevision();
   const [items, setItems] = useState([]);
   const [filters, setFilters] = useState(() => ({
     ...defaultFilters,
@@ -56,6 +58,14 @@ export const useWorkerLogs = ({ runId = null, workers = [], limit = 100 } = {}) 
       runId: runId == null ? "" : String(runId),
     });
   }, [runId]);
+
+  useEffect(() => {
+    completed.current = null;
+    setItems([]);
+    setCursor(null);
+    setHasMoreOlder(false);
+    setLoadedFilters(null);
+  }, [revision.discarded]);
 
   const loadPage = useCallback(
     async ({ beforeId = null, append = false } = {}) => {
@@ -103,7 +113,7 @@ export const useWorkerLogs = ({ runId = null, workers = [], limit = 100 } = {}) 
         }
       }
     },
-    [limit, filters],
+    [limit, filters, revision],
   );
 
   useEffect(() => {

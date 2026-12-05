@@ -2,13 +2,21 @@ import { act, waitFor } from "@testing-library/react";
 import { beforeEach, expect, test, vi } from "vitest";
 import { renderHistogramBundlePdf } from "./histogramPdf";
 
-const { options, convert } = vi.hoisted(() => ({ options: [], convert: vi.fn(async () => {}) }));
+const { options, convert, text } = vi.hoisted(() => ({ options: [], text: [], convert: vi.fn(async () => {}) }));
+vi.mock("jspdf", async (original) => {
+  const actual = await original();
+  return { ...actual, jsPDF: function (...args) {
+    const pdf = new actual.jsPDF(...args), write = pdf.text;
+    pdf.text = function (value, ...rest) { text.push(value); return write.call(this, value, ...rest); };
+    return pdf;
+  } };
+});
 vi.mock("svg2pdf.js", () => ({ svg2pdf: convert }));
 vi.mock("./pdfFont", () => ({ registerPdfFont: async () => {} }));
 vi.mock("../../lib/echarts", () => ({ echarts: { init: () => ({
   setOption: (option) => options.push(option), renderToSVGString: () => '<svg xmlns="http://www.w3.org/2000/svg"/>', dispose: vi.fn(),
 }) } }));
-beforeEach(() => { options.length = 0; convert.mockClear(); });
+beforeEach(() => { options.length = 0; text.length = 0; convert.mockClear(); });
 
 const histogram = { title: "Energy", bins: [
   { start: 0, stop: 1, value: -1, error: 0.3 }, { start: 1, stop: 2, value: 4, error: 0.4 },
@@ -33,7 +41,9 @@ test.each([false, true])("exports every observable on one page with display rebi
   expect(options[0].series.find((series) => series.name === "value").data).toEqual([[0, 3], [2, 3]]);
   const names = options.filter((option) => option.series.some((series) => series.name === "value")).map((option) => option.series.map((series) => series.name));
   expect(names[0].includes("reference.json: Energy")).toBe(includeComparisons);
-  expect(names[1].includes("reference.json: fallback")).toBe(includeComparisons);
+  expect(names[1].includes("reference.json: Other (fallback)")).toBe(includeComparisons);
+  expect(text.flat()).toContain("Energy (hidden_key)");
+  expect(text.flat()).toContain("Angle (angle)");
   const pdf = await new Promise((resolve) => {
     const reader = new FileReader(); reader.onload = () => resolve(reader.result); reader.readAsText(result);
   });

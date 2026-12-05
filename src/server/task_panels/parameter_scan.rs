@@ -460,6 +460,7 @@ mod tests {
             max_concurrent_runs: 1,
         };
         RunTask {
+            performance_generation: 0,
             id: 1,
             run_id: 1,
             name: "scan".to_string(),

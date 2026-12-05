@@ -9,32 +9,13 @@ use crate::server::panels::{
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 
-mod graphs;
+pub(super) mod graphs;
 pub(super) mod history;
-mod measurements;
+pub(super) mod measurements;
 
 const MAX_AGE_SECONDS: f64 = 10.0;
 
-fn timestamp(row: &Value) -> Option<DateTime<Utc>> {
-    row["created_at"].as_str()?.parse().ok()
-}
-
-fn age(row: &Value, now: DateTime<Utc>) -> Option<f64> {
-    let age = (now - timestamp(row)?).num_milliseconds() as f64 / 1000.0;
-    (age >= 0.0).then_some(age)
-}
-
-fn finite(value: &Value) -> Option<f64> {
-    value.as_f64().filter(|v| v.is_finite() && *v >= 0.0)
-}
-
-fn data(row: &Value) -> &Value {
-    &row["metrics"]
-}
-
-fn epoch(row: &Value) -> Option<&str> {
-    data(row)["epoch"].as_str()
-}
+pub(crate) use crate::performance::{Interval, age, data, epoch, timestamp};
 
 fn matches_worker(row: &Value, node: &Value, snapshot: &PerformanceSnapshot) -> bool {
     let metrics = data(row);
@@ -44,38 +25,6 @@ fn matches_worker(row: &Value, node: &Value, snapshot: &PerformanceSnapshot) -> 
         && metrics["node_uuid"] == node["uuid"]
         && snapshot.task_id.is_some()
         && metrics["task_id"].as_str() == snapshot.task_id.as_deref()
-}
-
-struct Interval<'a> {
-    first: &'a Value,
-    last: &'a Value,
-    seconds: f64,
-    evaluator: bool,
-}
-
-impl Interval<'_> {
-    fn delta(&self, pointer: &str) -> Option<f64> {
-        let first = data(self.first).pointer(pointer)?;
-        let last = data(self.last).pointer(pointer)?;
-        if let (Some(a), Some(b)) = (first.as_i64(), last.as_i64()) {
-            return b.checked_sub(a).filter(|v| *v >= 0).map(|v| v as f64);
-        }
-        let a = finite(first)?;
-        let b = finite(last)?;
-        (b >= a).then_some(b - a)
-    }
-
-    fn busy_seconds(&self) -> Option<f64> {
-        self.delta("/busy/elapsed_seconds")
-            .filter(|seconds| *seconds > 0.0)
-    }
-
-    fn busy_percent(&self, lane: &str) -> Option<f64> {
-        let seconds = self.busy_seconds()?;
-        let busy = self.delta(&format!("/busy/{lane}_seconds"))?;
-        // Both counters use the same monotonic clock; tolerate only floating-point error.
-        (busy <= seconds + 1e-9).then_some(100.0 * (busy / seconds).min(1.0))
-    }
 }
 
 fn add_panel(
@@ -199,14 +148,14 @@ fn build_performance_response(
         &mut panels,
         &mut states,
         "performance_overview",
-        "Progress and current resources",
+        "Task totals and latest recorded resources",
         PanelKind::KeyValue,
         key_value_panel(
             "performance_overview",
             vec![
                 key_value(
                     "accepted_samples",
-                    "Accepted Samples (run total)",
+                    "Accepted samples (task total)",
                     snapshot.completed_samples,
                 ),
                 key_value(
@@ -216,32 +165,32 @@ fn build_performance_response(
                 ),
                 key_value(
                     "live_workers",
-                    "Live Workers Now (evaluators / samplers)",
+                    "Reporting workers at last update (evaluators / samplers)",
                     format!("{evaluator_count} / {sampler_count}"),
                 ),
                 key_value(
                     "coverage",
-                    "Fresh Reports / Live Workers",
+                    "Recent reports / recorded workers",
                     format!("{fresh_count} / {}", nodes.len()),
                 ),
                 key_value(
                     "allocated_core_hours",
-                    "Allocated Core-hours (run total)",
+                    "Allocated core-hours (task total)",
                     snapshot.allocated_core_seconds / 3600.0,
                 ),
                 key_value(
                     "process_rss",
-                    "Current GammaBoard RSS (excludes Python/GPU)",
+                    "Last recorded GammaBoard RSS (excludes Python/GPU)",
                     (memory_count > 0).then(|| format_bytes_human(rss)),
                 ),
                 key_value(
                     "memory_coverage",
-                    "Memory Reports / Live Workers",
+                    "Memory reports / recorded workers",
                     format!("{memory_count} / {}", nodes.len()),
                 ),
                 key_value(
                     "age",
-                    "Oldest Matching Report Age (s)",
+                    "Report age at last task update (s)",
                     ages.into_iter().reduce(f64::max),
                 ),
             ],
@@ -288,7 +237,7 @@ fn build_performance_response(
                 key_value(
                     "scope",
                     "Scope",
-                    "Activity and rates cover recorded reporting intervals; missing time is not zero. Boundary intervals are apportioned uniformly, as in the graphs. Compute and I/O can overlap; I/O stops at completion. These are operation wall times. Worker status, memory and queue state are current; accepted progress and core-hours are run totals. RSS excludes subprocesses, GPUs and services.",
+                    "Activity and rates cover recorded reporting intervals; missing time is not zero. Boundary intervals are apportioned uniformly, as in the graphs. Compute and I/O can overlap; I/O stops at completion. These are operation wall times. Worker resources and queue state are recorded at the latest task report; accepted progress and allocated core-hours are task totals. RSS excludes subprocesses, GPUs and services.",
                 ),
             ],
         ),
@@ -297,7 +246,7 @@ fn build_performance_response(
         &mut panels,
         &mut states,
         "worker_coverage",
-        "Current worker reporting coverage",
+        "Task worker reporting coverage",
         PanelKind::Table,
         table_panel_with_payload(
             "worker_coverage",
@@ -346,7 +295,10 @@ fn build_performance_response(
     }
     add_sampler_timings(&mut panels, &mut states, &measurement.timings);
     PanelResponse::new(
-        format!("run:{}:performance", snapshot.run_id),
+        format!(
+            "task:{}:performance",
+            snapshot.task_id.as_deref().unwrap_or("none")
+        ),
         None,
         panels,
         states.into_iter().map(replace_panel).collect(),
@@ -370,7 +322,7 @@ fn sampler_queue_panels(
         panels,
         states,
         "queue_diagnostics",
-        "Current queue and batch state",
+        "Last recorded queue and batch state",
         PanelKind::KeyValue,
         key_value_panel(
             "queue_diagnostics",
@@ -505,7 +457,7 @@ const SAMPLER_TIMINGS: &[(&str, &str, &str)] = &[
 fn add_sampler_timings(
     panels: &mut Vec<PanelSpec>,
     states: &mut Vec<PanelState>,
-    timings: &std::collections::BTreeMap<&str, (u64, f64)>,
+    timings: &std::collections::BTreeMap<String, (u64, f64)>,
 ) {
     let mut timing_rows = Vec::new();
     for &(path, label, unit) in SAMPLER_TIMINGS {

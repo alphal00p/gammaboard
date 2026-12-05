@@ -400,7 +400,7 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
             target.run_id,
         );
 
-        let Some(task) = self
+        let Some(mut task) = self
             .load_active_sampler_task(&role_store, worker.run_id)
             .await?
         else {
@@ -523,6 +523,10 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
             role_store
                 .restore_sampler_checkpoint(worker.run_id, checkpoint)
                 .await?;
+            task = role_store
+                .load_run_task(task.id)
+                .await?
+                .ok_or_else(|| StoreError::store("task disappeared during recovery"))?;
         }
         let run_progress = role_store
             .load_run_sample_progress(worker.run_id)

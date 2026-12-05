@@ -1196,6 +1196,7 @@ mod tests {
     fn run_task_with_state(task: RunTaskSpec, state: RunTaskState) -> RunTask {
         let name = "plot_line-1".to_string();
         RunTask {
+            performance_generation: 0,
             id: 1,
             run_id: 1,
             name: name.clone(),

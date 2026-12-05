@@ -76,3 +76,18 @@ test("only indicates initial loading for each filter selection, including empty 
   await act(async () => finish({ items: [], has_more_older: false }));
   expect(result.current.isInitialLoading).toBe(false);
 });
+
+test("discarding session resources removes retained log pages and rejects late reads", async () => {
+  const { clearResourceCache } = await import("../services/resourceCache");
+  const requests = [];
+  fetchRuntimeLogPage.mockImplementation(() => new Promise((resolve) => requests.push(resolve)));
+  const { result } = renderHook(() => useWorkerLogs());
+  await act(async () => requests[0]({ items: [{ id: "old" }], next_before_id: "old", has_more_older: true }));
+  act(() => result.current.loadOlder());
+  act(() => clearResourceCache());
+  expect(result.current.items).toEqual([]);
+  await act(async () => requests[1]({ items: [{ id: "late" }] }));
+  expect(result.current.items).toEqual([]);
+  await act(async () => requests[2]({ items: [{ id: "new" }] }));
+  expect(result.current.items).toEqual([{ id: "new" }]);
+});

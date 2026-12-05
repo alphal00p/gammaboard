@@ -14,3 +14,5 @@ pub use read_models::{
 mod plot_history;
 mod recovery;
 mod worker_resume;
+
+pub(crate) mod performance;

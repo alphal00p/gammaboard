@@ -1,4 +1,4 @@
-import { clearResourceCache } from "./resourceCache";
+import { clearResourceCache, invalidateResourceCache, requestResource } from "./resourceCache";
 const APP_BASE_URL = import.meta.env.BASE_URL || "/";
 const normalizedAppBase = APP_BASE_URL.endsWith("/") ? APP_BASE_URL : `${APP_BASE_URL}/`;
 const API_BASE_URL = `${normalizedAppBase}api`;
@@ -75,7 +75,7 @@ const apiRequest = async (path, message, signal, options = {}) => {
   return parseJsonOrThrow(response, message);
 };
 
-const apiGet = async (path, message, signal) => apiRequest(path, message, signal);
+const apiGet = async (path, message, signal) => requestResource(`GET:${path}`, (sharedSignal) => apiRequest(path, message, sharedSignal), signal);
 
 const apiPost = async (path, payload, message, signal) =>
   apiRequest(path, message, signal, {
@@ -86,7 +86,13 @@ const apiPost = async (path, payload, message, signal) =>
     body: JSON.stringify(payload ?? {}),
   });
 
-const manage = (payload, message, signal) => apiPost("/v1/manage", payload, message, signal);
+const manage = async (payload, message, signal) => {
+  const result = await apiPost("/v1/manage", payload, message, signal);
+  const readOnly = ["worker_requests", "run_removal_status"].includes(payload.operation)
+    || (payload.operation === "task" && payload.action.action === "campaign_children_preview");
+  if (!readOnly) invalidateResourceCache();
+  return result;
+};
 const taskAction = (runId, action, message, signal) =>
   manage({ operation: "task", run: String(runId), action }, message, signal);
 
@@ -122,9 +128,13 @@ export const fetchSession = async (signal) => apiPost("/auth/session", {}, "Fail
 
 export const fetchSettingsOverview = async (signal) => apiGet("/settings", "Failed to fetch settings", signal);
 
-export const login = async (password, signal) => { clearResourceCache(); return apiPost("/auth/login", { password }, "Failed to log in", signal); };
-
-export const logout = async (signal) => { clearResourceCache(); return apiPost("/auth/logout", {}, "Failed to log out", signal); };
+const changeSession = async (path, payload, message, signal) => {
+  clearResourceCache();
+  try { return await apiPost(path, payload, message, signal); }
+  finally { clearResourceCache(); }
+};
+export const login = (password, signal) => changeSession("/auth/login", { password }, "Failed to log in", signal);
+export const logout = (signal) => changeSession("/auth/logout", {}, "Failed to log out", signal);
 
 export const pauseRun = (runId, signal) =>
   manage({ operation: "run_pause", runs: [String(runId)], all: false }, "Failed to pause run", signal);
@@ -301,20 +311,20 @@ const performanceRangeQuery = (selection) => selection?.seconds != null || selec
   ? [["window_seconds", selection.seconds ?? (selection.end - selection.start) / 1000]]
   : [["start_ms", selection?.start], ["end_ms", selection?.end]];
 
-export const fetchRunPerformanceGraphs = (runId, selection = null, signal) =>
+export const fetchRunPerformanceGraphs = (runId, selection = null, signal, options = {}) =>
   apiGet(
-    `/runs/${runId}/performance/graphs${buildQueryString([
-      ...performanceRangeQuery(selection),
+    `/runs/${runId}${options.taskId != null ? `/tasks/${options.taskId}` : ""}/performance/graphs${buildQueryString([
+      ...performanceRangeQuery(selection), ["context", options.context || null], ["if_revision", options.revision],
     ])}`,
     "Failed to fetch performance history",
     signal,
   );
 
-export const fetchRunPerformance = (runId, selection = null, evaluatorNodeName = null, signal) =>
+export const fetchRunPerformance = (runId, selection = null, evaluatorNodeName = null, signal, view = null, taskId = null) =>
   apiGet(
-    `/runs/${runId}/performance${buildQueryString([
+    `/runs/${runId}${taskId != null ? `/tasks/${taskId}` : ""}/performance${buildQueryString([
       ...performanceRangeQuery(selection),
-      ["node_name", evaluatorNodeName],
+      ["node_name", evaluatorNodeName], ["view", view],
     ])}`,
     "Failed to fetch run performance",
     signal,

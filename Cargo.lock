@@ -2004,6 +2004,7 @@ dependencies = [
  "chrono",
  "clap",
  "clap_complete",
+ "ctrlc",
  "egobox-ego",
  "flate2",
  "futures-util",

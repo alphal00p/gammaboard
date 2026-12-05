@@ -215,6 +215,10 @@ inconclusive required check, `130` interrupted.
 
 ## Working examples
 
+- [FastSecDec reference integration](examples/fastsecdec/README.md): a standalone,
+  Git-pinned Rust adapter with both sector coordinate modes, analytic numerical
+  checks, and a reproduction script that owns and cleans up its instance.
+
 - [NumPy evaluator](examples/python_evaluator/README.md): ordinary scalar/vector values.
 - [NumPy sampler](examples/python_sampler/README.md): uniform draws, feedback,
   exact PDFs/masses, snapshots and inference, without Symbolica.

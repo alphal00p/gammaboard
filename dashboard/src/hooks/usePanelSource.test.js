@@ -192,3 +192,24 @@ test('unchanged PDF grids survive full refreshes with changing progress, but cha
   await waitFor(()=>expect(result.current.panelStates[0].data.pdf_values[1]).toBe(4));
   expect(result.current.panelStates[0]).not.toBe(first);
 });
+
+test("an explicit null cursor resets incremental history and discarded responses cannot restore panels", async () => {
+  const { clearResourceCache, readResourceCache } = await import("../services/resourceCache");
+  const requests = [];
+  const fetchPanels = vi.fn((request) => new Promise((resolve) => requests.push({ request, resolve })));
+  const { result, rerender } = renderHook(({ refreshKey }) => usePanelSource({ fetchPanels, refreshKey, cacheKey: "cursor-reset" }),
+    { initialProps: { refreshKey: 0 } });
+  await act(async () => requests[0].resolve({ ...selectPanelResponse, cursor: "old" }));
+  rerender({ refreshKey: 1 });
+  expect(requests[1].request.cursor).toBe("old");
+  await act(async () => requests[1].resolve({ ...selectPanelResponse, reset_required: true, cursor: null }));
+  rerender({ refreshKey: 2 });
+  expect(requests[2].request.cursor).toBeNull();
+  act(() => clearResourceCache());
+  expect(result.current.panelSpecs).toEqual([]);
+  await act(async () => requests[2].resolve(selectPanelResponse));
+  expect(readResourceCache("cursor-reset")).toBeNull();
+  expect(result.current.panelSpecs).toEqual([]);
+  await act(async () => requests[3].resolve({ ...selectPanelResponse, source_id: "fresh" }));
+  expect(result.current.sourceId).toBe("fresh");
+});

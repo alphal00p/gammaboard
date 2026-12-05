@@ -44,7 +44,7 @@ impl PgStore {
         run: i32,
         task: i64,
     ) -> Result<Option<TaskOutputSnapshot>, sqlx::Error> {
-        sqlx::query_as::<_,PlotSnapshot>("SELECT id,run_id,task_id,COALESCE(plot_observable,gammaboard_plot_observable(persisted_observable),persisted_observable) AS persisted_output,created_at,NULL::double precision AS sampler_uptime_ms FROM persisted_observable_snapshots WHERE run_id=$1 AND task_id=$2 ORDER BY id DESC LIMIT 1")
+        sqlx::query_as::<_,PlotSnapshot>("SELECT id,run_id,task_id,COALESCE(plot_observable,gammaboard_plot_observable(persisted_observable),persisted_observable) AS persisted_output,created_at,sampler_uptime_ms FROM persisted_observable_snapshots WHERE run_id=$1 AND task_id=$2 ORDER BY id DESC LIMIT 1")
             .bind(run).bind(task).fetch_optional(self.pool()).await.map(|r| r.map(Into::into))
     }
 
@@ -73,9 +73,7 @@ impl PgStore {
                 SELECT id FROM ranked WHERE rn=1 OR rn=total OR mod(rn-1,GREATEST(1,ceil((total-1)::numeric/($5-1))::bigint))=0
             )
             SELECT s.id,s.run_id,s.task_id,COALESCE(s.plot_observable,gammaboard_plot_observable(s.persisted_observable),s.persisted_observable) AS persisted_output,s.created_at,
-                (SELECT (p.metrics->>'sampler_uptime_ms')::double precision FROM sampler_aggregator_performance_history p
-                 WHERE p.run_id=s.run_id AND p.created_at<=s.created_at AND p.metrics->>'task_id'=s.task_id::text
-                 ORDER BY p.created_at DESC,p.id DESC LIMIT 1) AS sampler_uptime_ms
+                s.sampler_uptime_ms AS sampler_uptime_ms
             FROM chosen JOIN persisted_observable_snapshots s USING(id) ORDER BY s.id DESC
         "#).bind(run).bind(task).bind(after).bind(head).bind(limit).fetch_all(self.pool()).await?;
         Ok(PlotHistoryPage {

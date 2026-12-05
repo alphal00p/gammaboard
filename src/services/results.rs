@@ -431,6 +431,25 @@ pub(crate) fn observable_payload(_accumulator: &AccumulatorState) -> Option<Json
     None
 }
 
+/// Preserve machine identities independently of human-readable HwU headings.
+pub(crate) const HWU_IDENTITY_PREFIX: &str = "# GammaBoard observable: ";
+
+pub(crate) fn hwu_metadata(value: &str) -> String {
+    value.replace(['\n', '\r', '|', '"'], " ")
+}
+
+pub(crate) fn histogram_display_title(name: &str, histogram: &JsonValue) -> String {
+    let name = name.trim();
+    let title = histogram["title"].as_str().unwrap_or("").trim();
+    hwu_metadata(&if name.is_empty() {
+        title.to_owned()
+    } else if title.is_empty() || title == name {
+        name.to_owned()
+    } else {
+        format!("{title} ({name})")
+    })
+}
+
 /// HwU contains final values and errors, never fictitious raw moments. Unknown
 /// errors cannot be represented in this format; JSON retains partial estimates.
 pub(crate) fn histogram_hwu(payload: &JsonValue) -> Result<String, String> {
@@ -439,12 +458,19 @@ pub(crate) fn histogram_hwu(payload: &JsonValue) -> Result<String, String> {
     if let Some(coverage) = payload.get("coverage") {
         writeln!(&mut output, "# Campaign coverage: {}", coverage).map_err(|e| e.to_string())?;
     }
-    for histogram in payload
+    for (name, histogram) in payload
         .get("histograms")
         .and_then(JsonValue::as_object)
         .ok_or("missing histograms")?
-        .values()
     {
+        if !name.trim().is_empty() {
+            writeln!(
+                output,
+                "{HWU_IDENTITY_PREFIX}{}",
+                json!({"name":name,"title":histogram["title"].as_str().unwrap_or(name)})
+            )
+            .unwrap();
+        }
         let bins = histogram
             .get("bins")
             .and_then(JsonValue::as_array)
@@ -469,10 +495,10 @@ pub(crate) fn histogram_hwu(payload: &JsonValue) -> Result<String, String> {
             output,
             "<histogram> {} \"{} |X_AXIS@{} |Y_AXIS@{} |TYPE@{}\"",
             bins.len(),
-            histogram["title"].as_str().unwrap_or(""),
+            histogram_display_title(name, histogram),
             axis("log_x_axis"),
             axis("log_y_axis"),
-            histogram["type_description"].as_str().unwrap_or("HwU")
+            hwu_metadata(histogram["type_description"].as_str().unwrap_or(""))
         )
         .unwrap();
         for (i, bin) in bins.iter().enumerate() {

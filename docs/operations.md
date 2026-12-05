@@ -134,14 +134,20 @@ leave gaps. See the [statistical definitions](stratification.md#observable-stati
 Selections persist with the histogram's view preferences and are included in
 figure JSON/CSV exports.
 
+Observable headings, selections, comparison legends and plot exports show
+**Title (name)** when the two differ; a single available label is shown once.
+The observable's identity remains separate from its title for comparison matching.
+
 **Upload Bundle** in both **Observables** and **Combined Observables** accepts
 JSON and HwU files up to 16 MiB. JSON imports stay in the browser; HwU files are
 converted by the authenticated server to the same comparison format. Imports
 remain local to the current panel session and never change a run's accumulator.
 HwU imports preserve bin edges, central values, errors, titles, axis flags and
-TYPE descriptions. Extra named weight columns are omitted with a notice. Duplicate
-titles receive numeric suffixes. **Add Histogram** selects the dropdown entry whose
-displayed name exactly matches the selected observable's title in the table. If
+TYPE descriptions. GammaBoard HwU exports also retain the original name and title
+in a metadata comment, so duplicate titles re-import with their original names.
+Other HwU files use titles as names, adding numeric suffixes for duplicates.
+Extra named weight columns are omitted with a notice. **Add Histogram** selects the entry whose
+name exactly matches the selected observable's title in the table. If
 there is no available match, it selects the first compatible histogram in the
 bundle that has not already been added. HwU cannot recover original
 sample counts, raw moments or category labels. Integer unit-width bins can be
@@ -169,8 +175,12 @@ Factors persist as panel view preferences across refreshes. **Reset** restores t
 original binning and zoom; the input value convention stays selected. Bundle
 exports retain original data, while figure exports use the displayed bins.
 
-Both **Observables** and **Combined Observables** offer **JSON** and **HwU**
-downloads of the entire observable bundle. JSON retains metadata and underflow/
+Use **Export** to select a format and its options, then **Download**. The same
+view is used for figures and PDF-adaptation plots; a sole format without options
+downloads directly. Export progress and errors stay inside the export view.
+
+Both **Observables** and **Combined Observables** offer **JSON**, **HwU** and
+**PDF** for the entire observable bundle. JSON retains metadata and underflow/
 overflow results; HwU contains the central value and uncertainty of each regular
 bin. Campaign JSON uses GammaLoop-compatible histogram fields, with
 `statistics_kind = "derived_moments"` and `estimator = "independent_sum"`: its moments
@@ -183,7 +193,8 @@ cannot preserve an uncertainty, it reports an error and HwU remains available.
 Campaign HwU writes values and errors directly. View settings and
 uploaded comparisons do not change these data downloads.
 
-Campaign downloads default to the aggregate only. Check **Include child observables**
+Campaign downloads default to the aggregate only. In the JSON/HwU export view,
+check **Include child observables**
 to append the original unscaled child data: JSON adds a `children` array with
 names, coefficients, source references, and bundles; HwU adds child-labelled
 histogram blocks with coefficient comments. Children are fetched only when an
@@ -193,11 +204,11 @@ refresh. The same compatibility rule as the dashboard applies: only observables
 present with matching layouts in every child enter the aggregate; omissions are
 listed in JSON. Original child bundles can still contain those omitted observables.
 
-**Download plots PDF** renders one observable per page, using the current scales,
+Select **PDF** in the export view to render one observable per page, using the current scales,
 bin merging, zoom, and enabled relative-error/ratio plots. When comparison bundles
 are uploaded, check **Include comparisons in PDF** to include their overlays.
 Configured selections are retained per observable; for observables not yet
-configured, the export matches the table title to the comparison dropdown name,
+configured, the export matches the table title to the comparison name,
 falling back to the first compatible entry. Uncheck the option to export only the
 run's observables. PDF generation shows progress and leaves the dashboard view
 unchanged.
@@ -275,9 +286,12 @@ because these probes cannot reconstruct their coordinate mapping.
 
 ## Read performance
 
-Overview, Diagnostics, and Graphs share **30 s · 5 min · All** or a dragged custom
-interval. Activity is first in Overview. Accepted samples and allocated core-hours
-are run totals; worker status, memory, report age, and queues are current.
+Overview, Diagnostics, and Graphs share a task selector and **30 s · 5 min · All**
+or a dragged custom interval. Activity is first in Overview. Samples and allocated
+core-hours belong to the selected task; worker resources describe its last recorded
+reports. Current assignments and queues remain available in node management and
+Queue tuning. Campaign recent windows use one common recorded end across children;
+all-child lifetime totals remain separate.
 
 The four busy fractions are **sampler compute**, **sampler I/O**, **evaluator
 compute**, and **evaluator I/O**. They measure elapsed active time, including I/O
@@ -311,9 +325,13 @@ are assigned wall time × declared CPU allowance (one if omitted). Memory is
 scoped to reporting processes, not whole-host use. Queue/batch/I/O detail belongs
 in Diagnostics; operation latencies overlap and cannot be summed into utilization.
 
-Reporting defaults to two seconds; graph refresh is five seconds. Zoom shows
-available detail but cannot recover sub-report spikes. Higher reporting frequency
-increases database history: two-second cadence is 43,200 rows per worker/day.
+Reporting defaults to two seconds; graph refresh is five seconds. Each task retains
+lifetime numerical totals, the final 300 seconds of reports per worker (plus a
+boundary report), and at most 600 compact graph bins per worker. Older graphs show
+their reduced resolution; zoom cannot recover discarded detail. Recent windows end
+at the last recorded report, including for inactive tasks. Checkpoint recovery restores
+these measurements with the sampler; allocated core-hours do not roll back. See
+[dashboard resources](dashboard-resources.md) for retention and upgrade details.
 
 **GammaLoop time per sample** in task Diagnostics measures elapsed time inside
 GammaLoop, averaged over the task's evaluated samples. It excludes GammaBoard's

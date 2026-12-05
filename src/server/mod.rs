@@ -25,6 +25,7 @@ pub mod manage;
 pub mod origins;
 mod panels;
 mod performance_panels;
+mod resources;
 mod routes;
 mod run_panels;
 mod run_removals;
@@ -304,6 +305,7 @@ pub async fn spawn(
     store
         .bind_deployment(std::env::var("GAMMABOARD_DEPLOYMENT_ID").ok().as_deref())
         .await?;
+    crate::stores::performance::migrate(store.pool()).await?;
     let bind = config.bind_addr();
     let state = AppState {
         instance,
@@ -324,7 +326,6 @@ pub async fn spawn(
         node_templates_dir: PathBuf::from(&config.node_templates_dir),
         runtime: runtime.clone(),
         run_removals: run_removals::RunRemovals::default(),
-        campaign_cache: campaign::CampaignCache::default(),
     };
 
     let mut app = routes::build_app(state);
@@ -372,7 +373,6 @@ pub(crate) struct AppState {
     node_templates_dir: PathBuf,
     runtime: RuntimeContext,
     run_removals: run_removals::RunRemovals,
-    campaign_cache: campaign::CampaignCache,
 }
 
 #[derive(Deserialize)]
@@ -1331,34 +1331,97 @@ async fn update_node_launch_request_progress(
     json_response(serde_json::json!({"ok":true}))
 }
 
+async fn get_task_performance(
+    State(state): State<AppState>,
+    AxumPath((run, task)): AxumPath<(i32, i64)>,
+    Query(mut params): Query<performance_panels::history::RangeQuery>,
+) -> Result<Json<JsonValue>, ApiError> {
+    params.task_id = Some(task);
+    get_run_performance(State(state), AxumPath(run), Query(params)).await
+}
+async fn get_task_performance_graphs(
+    State(state): State<AppState>,
+    AxumPath((run, task)): AxumPath<(i32, i64)>,
+    Query(mut params): Query<performance_panels::history::RangeQuery>,
+) -> Result<Json<JsonValue>, ApiError> {
+    params.task_id = Some(task);
+    get_run_performance_graphs(State(state), AxumPath(run), Query(params)).await
+}
+
 async fn get_run_performance_graphs(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<i32>,
     Query(params): Query<performance_panels::history::RangeQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    if state.store.get_run_progress(id).await?.is_none() {
+    if !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM runs WHERE id=$1)")
+        .bind(id)
+        .fetch_one(state.store.pool())
+        .await
+        .map_err(crate::core::StoreError::from)?
+    {
         return Err(ApiError::NotFound(format!("run {id}")));
     }
-    json_response(
-        performance_panels::history::load(&state.store, id, &params, false)
-            .await?
-            .response()?,
-    )
+    json_response(resources::performance::graph_view(&state.store, id, &params).await?)
 }
 
 async fn get_run_performance(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<i32>,
-    Query(params): Query<performance_panels::history::RangeQuery>,
+    Query(mut params): Query<performance_panels::history::RangeQuery>,
 ) -> std::result::Result<Json<serde_json::Value>, ApiError> {
-    if state.store.get_run_progress(id).await?.is_none() {
+    if !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM runs WHERE id=$1)")
+        .bind(id)
+        .fetch_one(state.store.pool())
+        .await
+        .map_err(crate::core::StoreError::from)?
+    {
         return Err(ApiError::NotFound(format!("run {id}")));
     }
-    let snapshot = crate::api::performance::snapshot(&state.store, id)
+    let task = resources::performance::resolve_task(&state.store, id, params.task_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("run has no tasks".into()))?;
+    params.task_id = Some(task);
+    let snapshot = crate::api::performance::task_snapshot(&state.store, id, task)
         .await
         .map_err(|err| ApiError::Internal(err.to_string()))?;
     let history = performance_panels::history::load(&state.store, id, &params, true).await?;
-    json_response(history.performance_response(&snapshot, params.node_name.as_deref()))
+    let mut result =
+        serde_json::to_value(history.performance_response(&snapshot, params.node_name.as_deref()))
+            .map_err(|e| ApiError::Internal(e.to_string()))?;
+    result["resource"] = resources::encode(&history.resource)?;
+    if let Some(resolution) = history.resolution_ms
+        && let Some(updates) = result["updates"].as_array_mut()
+    {
+        for update in updates {
+            if update["panel"]["panel_id"] == "measurement_window"
+                && let Some(entries) = update["panel"]["entries"].as_array_mut()
+            {
+                entries.push(resources::encode(&panels::key_value(
+                    "resolution",
+                    "Historical resolution (s)",
+                    resolution as f64 / 1000.,
+                ))?);
+                entries.push(resources::encode(&panels::key_value("detail","Historical detail","Activity in this older interval uses compact bins. Exact operation totals are available for All; detailed intervals are retained for the last five minutes."))?);
+            }
+        }
+    }
+
+    if let Some(view) = params.view.as_deref() {
+        if !["overview", "diagnostics"].contains(&view) {
+            return Err(ApiError::BadRequest("Unknown performance view".into()));
+        }
+        let visible = |id: &str| {
+            id == "measurement_window"
+                || (["performance_overview", "busy_rates"].contains(&id) == (view == "overview"))
+        };
+        if let Some(panels) = result["panels"].as_array_mut() {
+            panels.retain(|p| visible(p["panel_id"].as_str().unwrap_or("")));
+        }
+        if let Some(updates) = result["updates"].as_array_mut() {
+            updates.retain(|p| visible(p["panel"]["panel_id"].as_str().unwrap_or("")));
+        }
+    }
+    json_response(result)
 }
 
 async fn export_histogram_bundle(
@@ -1426,6 +1489,7 @@ mod tests {
     #[test]
     fn task_list_response_omits_duplicate_and_runtime_only_fields() {
         let task = RunTask {
+            performance_generation: 0,
             id: 7,
             run_id: 3,
             name: "accumulator".to_string(),

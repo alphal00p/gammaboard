@@ -947,3 +947,56 @@ async fn campaign_drain_finishes_buffered_draw_without_generating_more() {
     );
     run.queue.flush().await.unwrap();
 }
+
+#[tokio::test]
+async fn task_performance_counters_do_not_replace_run_progress_totals() {
+    let (mut run, _) = notifying_runner();
+    run.nr_produced_samples = 1050;
+    run.nr_completed_samples = 1000;
+    run.task.nr_produced_samples = 50;
+    run.task.nr_completed_samples = 40;
+    run.flush_progress_sync(true).await.unwrap();
+    run.flush_performance_snapshot(true).await.unwrap();
+    let guard = run.store.checkpoints.lock().unwrap();
+    let saved = guard.as_ref().unwrap();
+    assert_eq!(saved.run_progress.last(), Some(&(1050, 1000)));
+    assert_eq!(
+        saved
+            .performance
+            .last()
+            .unwrap()
+            .metrics
+            .completed_samples_total,
+        40
+    );
+}
+
+#[tokio::test]
+async fn failed_performance_publication_retries_the_same_window_before_advancing() {
+    let (mut run, _) = notifying_runner();
+    run.window_state.produce_ms.observe(3.);
+    run.store
+        .checkpoints
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .performance_errors
+        .push_back(StoreError::store("temporary failure"));
+    assert!(run.flush_performance_snapshot(true).await.is_err());
+    run.window_state.produce_ms.observe(7.);
+    run.flush_performance_snapshot(true).await.unwrap();
+    let guard = run.store.checkpoints.lock().unwrap();
+    let saved = guard.as_ref().unwrap();
+    let windows: Vec<_> = saved
+        .performance
+        .iter()
+        .map(|s| {
+            (
+                s.metrics.worker.report_sequence,
+                s.metrics.sampler.produce_ms.total,
+            )
+        })
+        .collect();
+    assert_eq!(windows, vec![(1, Some(3.)), (2, Some(7.))]);
+}

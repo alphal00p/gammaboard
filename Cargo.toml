@@ -56,6 +56,7 @@ gammalooprs = { git = "https://github.com/alphal00p/gammaloop", rev = "00d7f4c9b
 
 gammaloop_api = { git = "https://github.com/alphal00p/gammaloop", rev = "00d7f4c9bb39c17f9cf95a122c3219e55daccb98", package = "gammaloop-api", default-features = false, features = ["cli"], optional = true }
 tokio = { version = "1.46", features = ["full"] }
+ctrlc = { version = "3.5", features = ["termination"] }
 sqlx = { version = "0.8", features = ["postgres", "runtime-tokio-native-tls", "chrono", "macros"] }
 rand = { package = "rand", version = "0.9" }
 rand_xoshiro = { version = "0.7", features = ["serde"] }
@@ -149,3 +150,7 @@ required-features = ["symbolica"]
 [[test]]
 name = "full_stack_cli"
 required-features = ["symbolica"]
+
+[[example]]
+name = "task_performance"
+path = "benchmarks/task_performance.rs"

@@ -56,6 +56,7 @@ jobs:
       - name: Test PostgreSQL dashboard read models
         # These PostgreSQL regressions live in the library, not the integration suites.
         run: |
+          cargo test --locked --lib server::resources::tests::bounded_task_history_preserves_totals_windows_and_checkpoint_recovery -- --ignored --exact
           cargo test --locked --lib stores::plot_history::tests::compact_history_covers_both_ends_and_resets_after_recovery -- --ignored --exact
           cargo test --locked --lib server::campaign::tests::campaign_views_read_existing_live_and_saved_children_without_new_snapshots -- --ignored --exact
       - uses: actions/setup-python@v5
@@ -154,9 +155,11 @@ jobs:
         run: python -m unittest discover -s tools/tests
       - name: Test benchmark measurement and lifecycle contracts
         run: python -m unittest discover -s benchmarks/tests
+      - name: Test FastSecDec reproduction helper and rendered card
+        run: python -m unittest discover -s process_api/examples/fastsecdec -p 'test_*.py'
       - name: Reject retired CLI and protocol spellings
         run: |
-          ! rg -n '(run add|run task add|node auto-run|deploy run|gammaboard-jsonrpc-v1\b)' \
+          ! git grep -n -E '(run add|run task add|node auto-run|deploy run|gammaboard-jsonrpc-v1\b)' -- \
             README.md docs integrations ops resources process_api justfile
       - name: Validate tracked TOML
         run: |

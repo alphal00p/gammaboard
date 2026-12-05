@@ -4,7 +4,6 @@ import { Alert, Box, Button, Card, CardContent, Checkbox, Dialog, DialogActions,
 import { useAuth } from "../../auth/AuthProvider";
 import { useCampaign } from "../../hooks/useCampaign";
 import { applyCampaignEdit, fetchRunDefinition, fetchRuns, previewCampaignEdit } from "../../services/api";
-import { clearResourceCache } from "../../services/resourceCache";
 import { createRequestId } from "../../utils/requestId";
 import LoadingStatus from "../common/LoadingStatus";
 import StatusChip from "../common/StatusChip";
@@ -64,7 +63,7 @@ export default function CampaignChildren({ runId, taskId }) {
     try {
       const result = await applyCampaignEdit(runId, taskId, { ...payload(), expected: preview, request_id: requestId });
       setNotice(result.queued ? "Requested. Waiting for the run to checkpoint and release its workers." : "Changes applied.");
-      clearResourceCache(); setRefreshing(true);
+      setRefreshing(true);
       await resource.refresh();
       setDialog(false); setPreview(null); setTaskName("");
     } catch (error) { setError(error.message); }

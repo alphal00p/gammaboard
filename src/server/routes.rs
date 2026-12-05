@@ -30,6 +30,14 @@ pub(super) fn build_app(state: AppState) -> Router {
         )
         .route("/runs/:id/tasks/:task_id/output", post(get_run_task_output))
         .route("/runs/:id/tasks/:task_id/campaign", get(campaign::get))
+        .route(
+            "/runs/:id/tasks/:task_id/performance",
+            get(get_task_performance),
+        )
+        .route(
+            "/runs/:id/tasks/:task_id/performance/graphs",
+            get(get_task_performance_graphs),
+        )
         .route("/runs/:id/performance", get(get_run_performance))
         .route(
             "/runs/:id/performance/graphs",

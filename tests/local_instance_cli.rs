@@ -176,6 +176,43 @@ impl Drop for Instance {
 }
 
 #[test]
+#[ignore = "owns disposable foreground services and PostgreSQL processes"]
+fn foreground_shell_signals_complete_normal_instance_shutdown() {
+    for signal in [libc::SIGINT, libc::SIGTERM] {
+        let instance = Instance::new();
+        let log = fs::File::create(instance.root.path().join("foreground.log")).unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_gammaboard"))
+            .arg("--instance")
+            .arg(&instance.config)
+            .args(["start", "--foreground"])
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while instance.receipt()["ready"] != true {
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "foreground service exited during startup"
+            );
+            assert!(
+                Instant::now() < deadline,
+                "service was not ready: {}",
+                instance.receipt()
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(instance.receipt()["pid"].as_u64(), Some(child.id() as u64));
+        // This PID belongs only to this temporary instance, never a deployment.
+        assert_eq!(unsafe { libc::kill(child.id() as i32, signal) }, 0);
+        instance.wait_stopped();
+        assert!(child.wait().unwrap().success());
+        assert_eq!(instance.receipt()["stop_result"]["phase"], "ready_to_exit");
+        assert_eq!(instance.receipt()["database_owned"], false);
+    }
+}
+
+#[test]
 #[ignore = "starts a combined service and exercises the separately built lightweight gb binary"]
 fn lightweight_client_remote_workflow() {
     let instance = Instance::new();

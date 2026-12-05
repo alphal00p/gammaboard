@@ -1,0 +1,47 @@
+name: FastSecDec reproduction
+
+# Explicit because this builds an external algebra stack and may need licensing.
+on:
+  workflow_dispatch:
+    inputs:
+      samples:
+        description: Samples per integral and coordinate mode
+        default: '65536'
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  reproduce:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.99.0'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Install native prerequisites
+        run: sudo apt-get update && sudo apt-get install -y build-essential pkg-config libssl-dev m4 postgresql libgmp-dev libmpfr-dev libmpc-dev
+      - name: Build and reproduce both modes
+        env:
+          SYMBOLICA_LICENSE: ${{ secrets.SYMBOLICA_LICENSE }}
+          REPRO_SAMPLES: ${{ inputs.samples }}
+          CARGO_BUILD_JOBS: '2'
+        run: |
+          process_api/examples/fastsecdec/reproduce.sh \
+            --samples "$REPRO_SAMPLES" --output "$RUNNER_TEMP/fastsecdec-results"
+      - name: Preserve reproduction evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fastsecdec-reproduction
+          path: |
+            ${{ runner.temp }}/fastsecdec-results/*.json
+            ${{ runner.temp }}/fastsecdec-results/*.csv
+            ${{ runner.temp }}/fastsecdec-results/*.toml
+            ${{ runner.temp }}/fastsecdec-results/logs/
+          if-no-files-found: warn

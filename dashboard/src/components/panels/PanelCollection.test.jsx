@@ -116,7 +116,7 @@ describe.each([
   { panelId: "gammaloop_histogram_bundle", label: "Observables" },
   { panelId: "campaign_histograms", label: "Combined Observables" },
 ])("$label bundle comparisons", ({ panelId, label }) => {
-  test.each([true, false])("Add Histogram matches the visible table title to dropdown text (match present: %s)", async (hasMatch) => {
+  test.each([true, false])("Add Histogram preserves matching while showing both labels (match present: %s)", async (hasMatch) => {
     const title = "Energy distribution";
     const bins = [{ start: 0, stop: 1, value: 2, error: 0.1 }];
     const histograms = {
@@ -135,7 +135,7 @@ describe.each([
     if (remove) fireEvent.click(remove);
     renderChart.mockClear();
     fireEvent.click(screen.getByRole("button", { name: "Add histogram", exact: true }));
-    const expected = hasMatch ? title : "first";
+    const expected = hasMatch ? `Unrelated metadata (${title})` : "First reference (first)";
     expect(screen.getAllByRole("combobox").some((select) => select.textContent === expected)).toBe(true);
     expect(renderChart.mock.calls.some(([props]) =>
       props.option.series.some((series) => series.name === `reference.json: ${expected}`),
@@ -788,30 +788,30 @@ test("matched references and the comparison plot appear by default; explicit rem
   }
   render(<Harness />);
   expect(screen.queryByRole("table")).not.toBeInTheDocument();
-  expect(screen.getByRole("combobox", { name: "Observable" })).toHaveValue("Energy");
+  expect(screen.getByRole("combobox", { name: "Observable" })).toHaveValue("Energy (energy)");
   fireEvent.change(screen.getByLabelText("Upload histogram bundle"), { target: { files: [{ name: "reference.json", text: async () => JSON.stringify({
     histograms: { different_key: { title: "Energy", bins }, Angle: { bins } },
   }) }] } });
   await screen.findByRole("button", { name: "Remove reference.json" });
   expect(screen.getByRole("button", { name: "Comparison", exact: true })).toHaveAttribute("aria-pressed", "true");
   expect(screen.getByText("Comparison: 1 − result / reference · agreement at 0")).toBeVisible();
-  expect(renderChart.mock.calls.some(([props]) => props.option.series.some((series) => series.name === "reference.json: different_key"))).toBe(true);
+  expect(renderChart.mock.calls.some(([props]) => props.option.series.some((series) => series.name === "reference.json: Energy (different_key)"))).toBe(true);
   fireEvent.click(screen.getByRole("button", { name: "Comparison", exact: true }));
   expect(screen.queryByText("Comparison: 1 − result / reference · agreement at 0")).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "Comparisons", exact: true }));
   fireEvent.click(screen.getByRole("button", { name: "Remove", exact: true }));
   fireEvent.click(screen.getByRole("button", { name: "Next observable" }));
-  expect(screen.getByRole("combobox", { name: "Observable" })).toHaveValue("Angle");
+  expect(screen.getByRole("combobox", { name: "Observable" })).toHaveValue("Angle (angle)");
   expect(screen.getByRole("button", { name: "Comparison", exact: true })).toHaveAttribute("aria-pressed", "false");
   renderChart.mockClear();
   fireEvent.click(screen.getByRole("button", { name: "Previous observable" }));
-  expect(screen.getByRole("combobox", { name: "Observable" })).toHaveValue("Energy");
+  expect(screen.getByRole("combobox", { name: "Observable" })).toHaveValue("Energy (energy)");
   expect(screen.queryByRole("button", { name: "Comparison", exact: true })).not.toBeInTheDocument();
   expect(renderChart.mock.calls.some(([props]) => props.option.series.some((series) => series.name?.startsWith("reference.json:")))).toBe(false);
   fireEvent.click(screen.getByRole("button", { name: "All observables (2)" }));
   expect(screen.getByRole("table")).toBeVisible();
   fireEvent.click(screen.getByRole("cell", { name: "angle", exact: true }));
-  expect(screen.getByRole("combobox", { name: "Observable" })).toHaveValue("Angle");
+  expect(screen.getByRole("combobox", { name: "Observable" })).toHaveValue("Angle (angle)");
 });
 
 test("shared bin merging respects the shortest comparison and density input without changing originals", async () => {
@@ -846,26 +846,26 @@ test("observable search survives polling, blur, result selection and table selec
   }
   render(<Harness />);
   const search = screen.getByRole("combobox", { name: "Observable" });
-  expect(search).toHaveValue("Energy");
+  expect(search).toHaveValue("Energy (energy)");
   act(() => search.focus());
   fireEvent.change(search, { target: { value: "ang" } });
   expect(changes).not.toHaveBeenCalled();
   act(() => poll());
   expect(search).toHaveValue("ang");
   act(() => search.blur());
-  expect(search).toHaveValue("Energy");
+  expect(search).toHaveValue("Energy (energy)");
   act(() => search.focus());
   expect(search).toHaveValue("ang");
   fireEvent.keyDown(search, { key: "ArrowDown" });
   fireEvent.click(screen.getByRole("option", { name: /Angle/ }));
   expect(changes).toHaveBeenLastCalledWith("angle");
-  expect(search).toHaveValue("Angle");
+  expect(search).toHaveValue("Angle (angle)");
   act(() => search.focus());
   expect(search).toHaveValue("ang");
   act(() => search.blur());
   fireEvent.click(screen.getByRole("button", { name: "All observables (2)" }));
   fireEvent.click(screen.getByRole("cell", { name: "Energy", exact: true }));
-  expect(search).toHaveValue("Energy");
+  expect(search).toHaveValue("Energy (energy)");
   act(() => search.focus());
   expect(search).toHaveValue("ang");
   act(() => poll());

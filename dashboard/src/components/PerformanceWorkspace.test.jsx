@@ -151,3 +151,28 @@ test("campaign diagnostics retain their chosen child when scheduling rotates", (
   rerender(<PerformanceWorkspace {...campaignProps} />);
   expect(useRunPerformancePanels).toHaveBeenLastCalledWith(expect.objectContaining({runId:2}));
 });
+
+test("Performance shares the selected task with the task queue", () => {
+  const select=vi.fn();
+  const tasks=[{...activeTask,state:"completed"},{...activeTask,id:"2",name:"inference"}];
+  const {rerender}=render(<PerformanceWorkspace {...props} tasks={tasks} selectedTaskId="1" onSelectTask={select} />);
+  expect(useRunPerformancePanels).toHaveBeenLastCalledWith(expect.objectContaining({runId:1,taskId:"1"}));
+  fireEvent.mouseDown(screen.getByRole("combobox",{name:"Task"}));
+  fireEvent.click(screen.getByRole("option",{name:"inference · active"}));
+  expect(select).toHaveBeenCalledWith("2");
+  rerender(<PerformanceWorkspace {...props} tasks={tasks} selectedTaskId="2" onSelectTask={select} />);
+  expect(useRunPerformancePanels).toHaveBeenLastCalledWith(expect.objectContaining({taskId:"2"}));
+});
+
+test("campaign child task selection survives a scheduler transition", () => {
+  window.sessionStorage.clear();
+  const child={label:"A",run_id:2,tasks:[{id:"20",name:"train",state:"active"},{id:"21",name:"infer",state:"pending"}]};
+  const data={children:[child],controller_output:{selected_child_run_ids:[2]}};
+  useCampaign.mockReturnValue({data,isFetching:false,error:null});
+  const properties={...props,runs:[{run_id:1,kind:"integration_campaign"}],tasks:[{id:"10",task_kind:"integration_campaign"}],view:"diagnostics"};
+  const {rerender}=render(<PerformanceWorkspace {...properties} />);
+  expect(useRunPerformancePanels).toHaveBeenLastCalledWith(expect.objectContaining({runId:2,taskId:"20"}));
+  useCampaign.mockReturnValue({data:{...data,children:[{...child,tasks:[{...child.tasks[0],state:"completed"},{...child.tasks[1],state:"active"}]}]},isFetching:false,error:null});
+  rerender(<PerformanceWorkspace {...properties} />);
+  expect(useRunPerformancePanels).toHaveBeenLastCalledWith(expect.objectContaining({taskId:"20"}));
+});

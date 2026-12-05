@@ -361,20 +361,65 @@ pub async fn history(
         since < until && (1..=10000).contains(&limit),
         "history needs since < until and limit in 1..=10000"
     );
-    let mut rows: Vec<Value> = sqlx::query_scalar(r#"
-        SELECT row FROM (
-            SELECT created_at, id, 'evaluator' AS role, to_jsonb(e) || '{"role":"evaluator"}'::jsonb AS row
-            FROM evaluator_performance_history e WHERE run_id=$1 AND created_at >= $2 AND created_at < $3
-            UNION ALL
-            SELECT created_at, id, 'sampler' AS role, to_jsonb(s) || '{"role":"sampler"}'::jsonb AS row
-            FROM sampler_aggregator_performance_history s WHERE run_id=$1 AND created_at >= $2 AND created_at < $3
-        ) entries ORDER BY created_at, role, id LIMIT $4
-    "#).bind(run_id).bind(since).bind(until).bind(limit+1).fetch_all(store.pool()).await?;
+    let mut rows:Vec<Value>=sqlx::query_scalar("SELECT r.report || jsonb_build_object('id',r.id,'task_id',r.task_id::text,'role',CASE WHEN r.role='sampler_aggregator' THEN 'sampler' ELSE r.role END) FROM task_performance_reports r JOIN task_performance_workers w USING(task_id,role,worker_id) WHERE w.run_id=$1 AND r.created_at>=$2 AND r.created_at<$3 ORDER BY r.created_at,r.role,r.id LIMIT $4")
+        .bind(run_id).bind(since).bind(until).bind(limit+1).fetch_all(store.pool()).await?;
     let truncated = rows.len() > limit as usize;
     rows.truncate(limit as usize);
     Ok(
-        json!({"schema_version":2,"run_id":run_id,"since":since,"until":until,"truncated":truncated,"rows":rows}),
+        json!({"schema_version":2,"run_id":run_id,"since":since,"until":until,"truncated":truncated,"retention_seconds":300,"scope":"task recent windows","rows":rows}),
     )
+}
+
+/// Task-scoped recorded resources. Historical tasks must never inherit the
+/// currently running task's workers, queue, sample counts or core-hours.
+pub(crate) async fn task_snapshot(
+    store: &PgStore,
+    run: i32,
+    task: i64,
+) -> Result<PerformanceSnapshot> {
+    let raw:Option<Value>=sqlx::query_scalar("SELECT jsonb_build_object('run_name',r.name,'task_name',t.name,'samples',t.nr_completed_samples,'cpu',task_cpu_seconds(t.id,t.cpu_seconds),'state',t.state) FROM run_tasks t JOIN runs r ON r.id=t.run_id WHERE t.id=$1 AND r.id=$2")
+        .bind(task).bind(run).fetch_optional(store.pool()).await?;
+    let raw = raw.context("task does not exist")?;
+    let reports:Vec<(String,String,Value)>=sqlx::query_as("SELECT role,worker_id,state->'previous' FROM task_performance_workers WHERE task_id=$1 ORDER BY role,worker_id")
+        .bind(task).fetch_all(store.pool()).await?;
+    let at = reports
+        .iter()
+        .filter_map(|(_, _, r)| crate::performance::timestamp(r))
+        .max()
+        .unwrap_or_else(Utc::now);
+    let mut nodes = Vec::new();
+    let mut evaluators = Vec::new();
+    let mut samplers = Vec::new();
+    for (role, name, report) in reports {
+        let m = &report["metrics"];
+        if crate::performance::timestamp(&report).is_some_and(|t| (at - t).num_seconds() <= 10) {
+            nodes.push(json!({"name":name,"uuid":m["node_uuid"],"live":true,"active_run_id":run,"desired_run_id":run,"active_role":role,"desired_role":role}));
+        }
+        if role == "evaluator" {
+            evaluators.push(report);
+        } else {
+            samplers.push(report);
+        }
+    }
+    Ok(PerformanceSnapshot {
+        schema_version: crate::compatibility::PERFORMANCE_SCHEMA_VERSION,
+        observed_at: at,
+        run_id: run,
+        run_name: format!(
+            "{} · {}",
+            raw["run_name"].as_str().unwrap_or(""),
+            raw["task_name"].as_str().unwrap_or("")
+        ),
+        task_id: Some(task.to_string()),
+        completed_samples: raw["samples"].as_i64().unwrap_or(0),
+        allocated_core_seconds: raw["cpu"].as_f64().unwrap_or(0.),
+        failed_tasks: i64::from(raw["state"] == "failed"),
+        unfinished_tasks: i64::from(raw["state"] == "active" || raw["state"] == "pending"),
+        queue: Value::Null,
+        nodes,
+        evaluators,
+        samplers,
+    })
 }
 
 #[cfg(test)]

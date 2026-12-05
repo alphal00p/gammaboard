@@ -730,11 +730,7 @@ pub(crate) async fn get_task_output_snapshots(
             s.task_id,
             s.persisted_observable AS persisted_output,
             s.created_at,
-            (SELECT (p.metrics->>'sampler_uptime_ms')::double precision
-             FROM sampler_aggregator_performance_history p
-             WHERE p.run_id=s.run_id AND p.created_at<=s.created_at
-               AND p.metrics->>'task_id'=s.task_id::text
-             ORDER BY p.created_at DESC,p.id DESC LIMIT 1) AS sampler_uptime_ms
+            s.sampler_uptime_ms AS sampler_uptime_ms
         FROM persisted_observable_snapshots s
         WHERE run_id = $1
           AND task_id = $2
@@ -1075,17 +1071,19 @@ async fn get_worker_performance_history<M: DeserializeOwned>(
     let role = role.as_str();
     let rows = sqlx::query_as::<_, WorkerPerformanceHistoryRow>(&format!(
         r#"
-        SELECT id, run_id, worker_id, metrics, rss_bytes, created_at
-        FROM {role}_performance_history
-        WHERE run_id = $1
-          AND ($2::text IS NULL OR worker_id = $2)
-        ORDER BY created_at DESC, id DESC
-        LIMIT $3
+        SELECT id, run_id, worker_id, metrics, rss_bytes, created_at FROM (
+            SELECT r.id,w.run_id,r.worker_id,r.report->'metrics' AS metrics,(r.report->>'rss_bytes')::bigint AS rss_bytes,r.created_at
+            FROM task_performance_reports r JOIN task_performance_workers w USING(task_id,role,worker_id)
+            WHERE w.run_id=$1 AND r.role=$4 AND ($2::text IS NULL OR r.worker_id=$2)
+            UNION ALL
+            SELECT id,run_id,worker_id,metrics,rss_bytes,created_at FROM {role}_performance_history WHERE run_id=$1 AND ($2::text IS NULL OR worker_id=$2)
+        ) reports ORDER BY created_at DESC,id DESC LIMIT $3
         "#,
     ))
     .bind(run_id)
     .bind(worker_id)
     .bind(limit)
+    .bind(role)
     .fetch_all(pool)
     .await?;
     rows.into_iter().map(TryInto::try_into).collect()

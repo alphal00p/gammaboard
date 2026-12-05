@@ -4,48 +4,6 @@ mod overview;
 use super::*;
 use crate::core::{IntegrationCampaignAllocationSpec, IntegrationCampaignStopCondition};
 use serde_json::{Value, json};
-use std::{
-    collections::HashMap,
-    sync::Arc,
-    time::{Duration, Instant},
-};
-use tokio::sync::Mutex;
-
-type CacheSlot = Arc<Mutex<Option<Cached>>>;
-
-#[derive(Default, Clone)]
-pub(super) struct CampaignCache(Arc<Mutex<HashMap<String, CacheSlot>>>);
-struct Cached {
-    at: Instant,
-    value: Value,
-}
-impl CampaignCache {
-    async fn slot(&self, key: String) -> CacheSlot {
-        let mut slots = self.0.lock().await;
-        if let Some(slot) = slots.get(&key) {
-            return slot.clone();
-        }
-        // At most 64 entries, each at most 1 MiB. In-flight entries remain shared.
-        if slots.len() >= 64 {
-            if let Some(old) = slots
-                .iter()
-                .find(|(_, v)| Arc::strong_count(v) == 1)
-                .map(|(k, _)| k.clone())
-            {
-                slots.remove(&old);
-            } else {
-                return Arc::new(Mutex::new(None));
-            }
-        }
-        let slot = Arc::new(Mutex::new(None));
-        slots.insert(key, slot.clone());
-        slot
-    }
-    async fn invalidate(&self) {
-        self.0.lock().await.clear();
-    }
-}
-
 #[derive(Default, Deserialize, Serialize)]
 pub(super) struct CampaignQuery {
     #[serde(default = "settings_section")]
@@ -62,9 +20,13 @@ impl CampaignQuery {
     fn range(&self) -> performance_panels::history::RangeQuery {
         performance_panels::history::RangeQuery {
             window_seconds: self.window_seconds,
+            task_id: None,
             start_ms: self.start_ms,
             end_ms: self.end_ms,
             node_name: self.node_name.clone(),
+            if_revision: None,
+            context: false,
+            view: None,
         }
     }
 }
@@ -96,25 +58,6 @@ pub(super) async fn get(
     if query.section == "settings" {
         return json_response(metadata(&state.store, run, &task).await?);
     }
-    use std::hash::{Hash, Hasher};
-    let mut revision = std::collections::hash_map::DefaultHasher::new();
-    serde_json::to_string(&task.task)
-        .unwrap()
-        .hash(&mut revision);
-    let key = format!(
-        "{run}:{}:{}:{}",
-        task.id,
-        revision.finish(),
-        serde_json::to_string(&query).unwrap()
-    );
-    let slot = state.campaign_cache.slot(key).await;
-    let mut cached = slot.lock().await;
-    if let Some(saved) = cached
-        .as_ref()
-        .filter(|v| v.at.elapsed() < Duration::from_secs(8))
-    {
-        return json_response(saved.value.clone());
-    }
     let mut result = metadata(&state.store, run, &task).await?;
     let response = if query.section == "diagnostics" {
         diagnostics::load(&state.store, run, &task, query.group.as_deref()).await?
@@ -125,12 +68,6 @@ pub(super) async fn get(
         .as_object_mut()
         .unwrap()
         .extend(response.as_object().unwrap().clone());
-    if serde_json::to_vec(&result).is_ok_and(|v| v.len() <= 1024 * 1024) {
-        *cached = Some(Cached {
-            at: Instant::now(),
-            value: result.clone(),
-        });
-    }
     json_response(result)
 }
 
@@ -201,7 +138,6 @@ pub(super) async fn scheduling(
             edit.stop_condition,
         )
         .await?;
-    state.campaign_cache.invalidate().await;
     tracing::info!(
         source = "control",
         action = "campaign_scheduling",
@@ -228,7 +164,6 @@ pub(super) async fn tuning(
         .store
         .update_campaign_queue_tuning(run, task, &edit.children, &edit.scope, edit.patch)
         .await?;
-    state.campaign_cache.invalidate().await;
     tracing::info!(
         source = "control",
         action = "campaign_queue_tuning",
@@ -254,7 +189,6 @@ pub(super) async fn apply_edit(
     edit: crate::stores::pg_store::campaign_edits::ChildEdit,
 ) -> Result<Value, ApiError> {
     let result = state.store.apply_campaign_edit(run, task, edit).await?;
-    state.campaign_cache.invalidate().await;
     Ok(result)
 }
 
@@ -321,7 +255,7 @@ mod tests {
             .await
             .unwrap()
             .remove(0);
-        sqlx::query("INSERT INTO nodes(name,uuid,lease_expires_at) VALUES('reused-worker','node',now()-interval '1 hour')").execute(store.pool()).await.unwrap();
+        sqlx::query("INSERT INTO nodes(name,uuid,lease_expires_at) VALUES('reused-worker','node',now()-interval '1 hour') ON CONFLICT(name) DO NOTHING").execute(store.pool()).await.unwrap();
         for (label, values, active) in [
             ("A", vec![2., 4.], true),
             ("B", vec![1., 1., 1., 5.], false),
@@ -380,7 +314,19 @@ mod tests {
             .unwrap();
             for (time, n) in [(100, 0), (110, if active { 20 } else { 40 })] {
                 let metrics = json!({"epoch":label,"node_uuid":"node","task_id":child_task.id.to_string(),"completed_samples_total":n,"busy":{"elapsed_seconds":time-100,"compute_seconds":(time-100) as f64*0.2,"io_seconds":0}});
-                sqlx::query("INSERT INTO sampler_aggregator_performance_history(run_id,worker_id,metrics,created_at) VALUES($1,'reused-worker',$2,to_timestamp($3))").bind(run).bind(metrics).bind(time as f64).execute(store.pool()).await.unwrap();
+                crate::stores::performance::record_at(
+                    store.pool(),
+                    "sampler_aggregator",
+                    &crate::core::WorkerPerformanceSnapshot {
+                        run_id: run,
+                        node_name: "reused-worker".into(),
+                        metrics,
+                        rss_bytes: None,
+                    },
+                    chrono::DateTime::from_timestamp(time, 0),
+                )
+                .await
+                .unwrap();
             }
         }
         let data = diagnostics::load(&store, parent, &task, None)
@@ -406,6 +352,16 @@ mod tests {
                 .unwrap()["value"],
             6
         );
+        let before: Vec<(i32,chrono::DateTime<chrono::Utc>)> = sqlx::query_as("SELECT run_id,computed_at FROM dashboard_resources WHERE kind='diagnostic_child' AND run_id IN(SELECT id FROM runs WHERE parent_run_id=$1) ORDER BY run_id").bind(parent).fetch_all(store.pool()).await.unwrap();
+        let cached = diagnostics::load(&store, parent, &task, None)
+            .await
+            .unwrap();
+        assert_eq!(cached["updates"], data["updates"]);
+        let after: Vec<(i32,chrono::DateTime<chrono::Utc>)> = sqlx::query_as("SELECT run_id,computed_at FROM dashboard_resources WHERE kind='diagnostic_child' AND run_id IN(SELECT id FROM runs WHERE parent_run_id=$1) ORDER BY run_id").bind(parent).fetch_all(store.pool()).await.unwrap();
+        assert_eq!(
+            before, after,
+            "unchanged children must reuse their persisted numerical resources"
+        );
         // Older tasks may omit default fields and retain only a bare persistent
         // observable snapshot. The view must still work without a controller rerun.
         sqlx::query("UPDATE run_tasks SET task=task-'publish_result' WHERE state='completed' AND run_id IN (SELECT id FROM runs WHERE parent_run_id=$1)").bind(parent).execute(store.pool()).await.unwrap();
@@ -420,28 +376,37 @@ mod tests {
         let data = overview::load(&store, parent, task.id, &Default::default())
             .await
             .unwrap();
-        let overview = &data["updates"][0]["panel"]["entries"];
+        let overview = data["updates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|p| p["panel"]["entries"].as_array().into_iter().flatten())
+            .cloned()
+            .collect::<Vec<_>>();
         assert_eq!(
             overview
-                .as_array()
-                .unwrap()
                 .iter()
                 .find(|e| e["key"] == "accepted_rate")
                 .unwrap()["value"],
             6.0
         );
         assert_eq!(
-            overview
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|e| e["key"] == "samples")
-                .unwrap()["value"],
+            overview.iter().find(|e| e["key"] == "samples").unwrap()["value"],
             6
         );
         let meta = metadata(&store, parent, &task).await.unwrap();
         assert_eq!(meta["children"].as_array().unwrap().len(), 2);
         assert_eq!(meta["children"][0]["tasks"][0]["name"], "infer");
+        // A failed publishing task keeps its last valid stored diagnostics.
+        sqlx::query("UPDATE run_tasks SET state='failed' WHERE state='completed' AND run_id IN(SELECT id FROM runs WHERE parent_run_id=$1)").bind(parent).execute(store.pool()).await.unwrap();
+        let failed = diagnostics::load(&store, parent, &task, None)
+            .await
+            .unwrap();
+        assert_eq!(failed["updates"], legacy["updates"]);
         store.remove_run(parent).await.unwrap();
+        sqlx::query("DELETE FROM nodes WHERE name='reused-worker'")
+            .execute(store.pool())
+            .await
+            .unwrap();
     }
 }

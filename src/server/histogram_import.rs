@@ -1,4 +1,5 @@
 use super::{ApiError, Json, json_response};
+use crate::services::results::HWU_IDENTITY_PREFIX;
 use serde_json::{Map, Value, json};
 
 pub(super) const MAX_IMPORT_BYTES: usize = 16 * 1024 * 1024;
@@ -13,7 +14,7 @@ pub(super) async fn import_hwu(contents: String) -> Result<Json<Value>, ApiError
 
 /// HwU contains estimates, not the raw moments required to restore an accumulator.
 /// Return normalized comparison bins without fabricating counts or second moments.
-fn parse_hwu(contents: &str) -> Result<Value, String> {
+pub(super) fn parse_hwu(contents: &str) -> Result<Value, String> {
     if contents.len() > MAX_IMPORT_BYTES {
         return Err("Histogram bundles must be at most 16 MiB.".into());
     }
@@ -21,6 +22,7 @@ fn parse_hwu(contents: &str) -> Result<Value, String> {
     let mut warnings = Vec::new();
     let mut columns: Vec<String> = Vec::new();
     let mut current: Option<(String, usize, Value, Vec<Value>)> = None;
+    let mut identity: Option<Value> = None;
     let mut total_bins = 0;
     for (index, line) in contents.trim_start_matches('\u{feff}').lines().enumerate() {
         let line = line.trim();
@@ -43,6 +45,21 @@ fn parse_hwu(contents: &str) -> Result<Value, String> {
             if columns.len() > 4 && warnings.is_empty() {
                 warnings.push("Imported central value and dy only; additional HwU weight columns were not imported.");
             }
+            continue;
+        }
+        if let Some(metadata) = line.strip_prefix(HWU_IDENTITY_PREFIX) {
+            if current.is_some() {
+                return Err(error("observable identity inside histogram"));
+            }
+            let metadata: Value =
+                serde_json::from_str(metadata).map_err(|_| error("invalid observable identity"))?;
+            if metadata["name"]
+                .as_str()
+                .is_none_or(|name| name.trim().is_empty())
+            {
+                return Err(error("observable identity needs a name"));
+            }
+            identity = Some(metadata);
             continue;
         }
         if line.starts_with('#') {
@@ -69,8 +86,13 @@ fn parse_hwu(contents: &str) -> Result<Value, String> {
                 .and_then(|s| s.strip_suffix('"'))
                 .ok_or_else(|| error("expected a quoted histogram title"))?;
             let mut parts = description.split('|');
-            let title = parts.next().unwrap_or_default().trim();
-            if title.is_empty() {
+            let display_title = parts.next().unwrap_or_default().trim();
+            let metadata = identity.take();
+            let title = metadata
+                .as_ref()
+                .and_then(|m| m["title"].as_str())
+                .unwrap_or(display_title);
+            if display_title.is_empty() {
                 return Err(error("empty histogram title"));
             }
             let mut histogram =
@@ -85,10 +107,14 @@ fn parse_hwu(contents: &str) -> Result<Value, String> {
                     }
                 }
             }
-            let mut name = title.to_owned();
+            let original_name = metadata
+                .as_ref()
+                .and_then(|m| m["name"].as_str())
+                .unwrap_or(title);
+            let mut name = original_name.to_owned();
             let mut suffix = 2;
             while histograms.contains_key(&name) {
-                name = format!("{title} ({suffix})");
+                name = format!("{original_name} ({suffix})");
                 suffix += 1;
             }
             current = Some((name, count, histogram, Vec::new()));
@@ -228,15 +254,20 @@ mod tests {
         let exported =
             super::super::histogram_export::write_hwu(&serde_json::to_value(&bundle).unwrap())
                 .unwrap();
-        assert_eq!(exported, std::fs::read_to_string(file.path()).unwrap());
+        let legacy = parse_hwu(&std::fs::read_to_string(file.path()).unwrap()).unwrap();
         let result = parse_hwu(&exported).unwrap();
+        assert_eq!(result["histograms"]["energy"]["title"], "Energy");
+        assert_eq!(
+            result["histograms"]["energy"]["bins"],
+            legacy["histograms"]["Energy"]["bins"]
+        );
         for (index, bin) in snapshot.bins.iter().enumerate() {
             assert_eq!(
-                result["histograms"]["Energy"]["bins"][index]["value"],
+                result["histograms"]["energy"]["bins"][index]["value"],
                 bin.average(snapshot.sample_count)
             );
             assert_eq!(
-                result["histograms"]["Energy"]["bins"][index]["error"],
+                result["histograms"]["energy"]["bins"][index]["error"],
                 bin.error(snapshot.sample_count)
             );
         }

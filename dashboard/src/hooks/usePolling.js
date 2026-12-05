@@ -1,18 +1,18 @@
 import { useCallback, useEffect, useRef } from "react";
 import { usePageVisible } from "./usePageVisible";
 import { useWorkspaceActive } from "../components/common/WorkspaceTabs";
-import { dropdownIsActive, subscribeDropdownActivity, useDropdownActivity } from "./dropdownActivity";
 
-export const usePolling = ({ enabled = true, intervalMs, poll, reset = null, paused = false }) => {
+export const usePolling = ({ enabled = true, intervalMs, poll, reset = null, paused = false, initialDelayMs = 0 }) => {
   const workspaceActive = useWorkspaceActive();
   const pageVisible = usePageVisible();
-  const dropdownActive = useDropdownActivity();
-  const active = workspaceActive && !paused && pageVisible && !dropdownActive;
+  const active = workspaceActive && !paused && pageVisible;
   const resetSource = useRef(null);
   const timeoutRef = useRef(null);
   const controllerRef = useRef(null);
   const cancelledRef = useRef(true);
   const runTokenRef = useRef(0);
+  const promiseRef = useRef(null);
+  const triggerRef = useRef(null);
 
   const clearScheduled = useCallback(() => {
     if (timeoutRef.current) {
@@ -21,18 +21,8 @@ export const usePolling = ({ enabled = true, intervalMs, poll, reset = null, pau
     }
   }, []);
 
-  useEffect(() => subscribeDropdownActivity(() => {
-    // Abort synchronously on open, including responses that arrive before
-    // React applies the paused render. Existing data stays on screen.
-    if (dropdownIsActive()) {
-      clearScheduled();
-      controllerRef.current?.abort();
-    }
-  }), [clearScheduled]);
-
   const run = useCallback(
     async (token) => {
-      if (dropdownIsActive()) return;
       const controller = new AbortController();
       controllerRef.current = controller;
       let nextIntervalMs = intervalMs;
@@ -45,11 +35,11 @@ export const usePolling = ({ enabled = true, intervalMs, poll, reset = null, pau
         }
       } finally {
         if (controllerRef.current === controller) controllerRef.current = null;
-        if (!cancelledRef.current && !dropdownIsActive() && token === runTokenRef.current && nextIntervalMs != null) {
+        if (!cancelledRef.current && token === runTokenRef.current && nextIntervalMs != null) {
           timeoutRef.current = setTimeout(() => {
             const nextToken = runTokenRef.current + 1;
             runTokenRef.current = nextToken;
-            run(nextToken);
+            promiseRef.current = run(nextToken);
           }, nextIntervalMs);
         }
       }
@@ -57,13 +47,25 @@ export const usePolling = ({ enabled = true, intervalMs, poll, reset = null, pau
     [intervalMs, poll],
   );
 
-  const trigger = useCallback(() => {
-    if (!enabled || !active || cancelledRef.current || dropdownIsActive()) return;
-    clearScheduled();
-    runTokenRef.current += 1;
-    if (controllerRef.current) controllerRef.current.abort();
-    return run(runTokenRef.current);
+  useEffect(() => {
+    triggerRef.current = ({ join = false } = {}) => {
+      if (!enabled || !active || cancelledRef.current) return;
+      if (join && controllerRef.current && !controllerRef.current.signal.aborted) return promiseRef.current;
+      clearScheduled();
+      runTokenRef.current += 1;
+      controllerRef.current?.abort();
+      promiseRef.current = run(runTokenRef.current);
+      return promiseRef.current;
+    };
   }, [clearScheduled, enabled, active, run]);
+
+  const trigger = useCallback((options = {}) => {
+    // A mutation can invalidate resources just before its caller asks to refresh.
+    // Wait for that render, then join its new request instead of aborting it with
+    // the caller's previous closure. Panel-input changes still refresh immediately.
+    if (options.join) return new Promise((resolve) => setTimeout(() => resolve(triggerRef.current?.(options)), 0));
+    return triggerRef.current?.(options);
+  }, []);
 
   useEffect(() => {
     const previous = resetSource.current;
@@ -77,7 +79,8 @@ export const usePolling = ({ enabled = true, intervalMs, poll, reset = null, pau
     if (!enabled || !active) return undefined;
 
     runTokenRef.current += 1;
-    run(runTokenRef.current);
+    if (initialDelayMs) timeoutRef.current = setTimeout(() => { promiseRef.current = run(runTokenRef.current); }, initialDelayMs);
+    else promiseRef.current = run(runTokenRef.current);
 
     return () => {
       cancelledRef.current = true;
@@ -85,7 +88,7 @@ export const usePolling = ({ enabled = true, intervalMs, poll, reset = null, pau
       clearScheduled();
       if (controllerRef.current) controllerRef.current.abort();
     };
-  }, [clearScheduled, enabled, active, run, reset, poll]);
+  }, [clearScheduled, enabled, active, run, reset, poll, initialDelayMs]);
 
   return trigger;
 };

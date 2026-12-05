@@ -21,6 +21,9 @@ type RecordedInsertAttempts = Arc<Mutex<Vec<(Vec<i64>, Vec<Vec<u8>>, bool)>>>;
 
 #[derive(Default)]
 pub(crate) struct CheckpointRecording {
+    pub run_progress: Vec<(i64, i64)>,
+    pub performance: Vec<SamplerAggregatorPerformanceSnapshot>,
+    pub performance_errors: std::collections::VecDeque<StoreError>,
     pub saved: Vec<(
         crate::core::SamplerAggregatorCheckpoint,
         Option<RunStageSnapshot>,
@@ -203,9 +206,15 @@ impl WorkQueueStore for RecordingStore {
 
     async fn record_sampler_performance_snapshot(
         &self,
-        _snapshot: &SamplerAggregatorPerformanceSnapshot,
+        snapshot: &SamplerAggregatorPerformanceSnapshot,
     ) -> Result<(), StoreError> {
         self.record_checkpoint_step("performance");
+        let mut guard = self.checkpoints.lock().unwrap();
+        let recording = guard.as_mut().unwrap();
+        if let Some(error) = recording.performance_errors.pop_front() {
+            return Err(error);
+        }
+        recording.performance.push(snapshot.clone());
         Ok(())
     }
 
@@ -357,11 +366,18 @@ impl AggregationStore for RecordingStore {
     async fn save_run_sample_progress(
         &self,
         _run_id: i32,
-        _nr_produced_samples: i64,
-        _nr_completed_samples: i64,
+        nr_produced_samples: i64,
+        nr_completed_samples: i64,
         _sampler_runner_uptime_ms: f64,
     ) -> Result<(), StoreError> {
         self.record_checkpoint_step("run_progress");
+        self.checkpoints
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .run_progress
+            .push((nr_produced_samples, nr_completed_samples));
         Ok(())
     }
 

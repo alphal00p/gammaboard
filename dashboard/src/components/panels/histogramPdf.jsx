@@ -5,6 +5,7 @@ import { svg2pdf } from "svg2pdf.js";
 import { echarts } from "../../lib/echarts";
 import ObservableHistogramPanel from "./ObservableHistogramPanel";
 import { registerPdfFont } from "./pdfFont";
+import { observableLabel } from "./observableLabels";
 import { histogramSelectionKey, normalizeHistogramSelectionState, histogramIsDiscrete,
   buildHistogramData, normalizeGammaLoopHistogramBins } from "./histogramUtils";
 
@@ -62,10 +63,10 @@ export const renderHistogramBundlePdf = async ({ payload, panelId, value, upload
         </PlotErrorBoundary>);
       });
       checkAborted(signal);
-      if (plots.errors.length) throw new Error(`${histogram.title || name}: ${plots.errors.join(" ")}`);
+      if (plots.errors.length) throw new Error(`${observableLabel(name, histogram.title)}: ${plots.errors.join(" ")}`);
       if (index > 0) pdf.addPage();
       pdf.setFontSize(15);
-      const title = pdf.splitTextToSize(histogram.title || name, width - margin * 2);
+      const title = pdf.splitTextToSize(observableLabel(name, histogram.title), width - margin * 2);
       pdf.text(title, margin, 40);
       let top = 52 + (title.length - 1) * 18;
       pdf.setFontSize(9);

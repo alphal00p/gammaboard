@@ -4,8 +4,6 @@ use crate::core::{
     InsertBatchesOutcome, SamplerAggregatorPerformanceSnapshot, StoreError, WorkerRole,
 };
 use chrono::{DateTime, Utc};
-use serde::Serialize;
-use serde_json::Value as JsonValue;
 use sqlx::{PgPool, Postgres, QueryBuilder};
 use std::time::Instant;
 
@@ -101,11 +99,6 @@ pub(crate) async fn fetch_completed_window(
         });
     }
     Ok(window)
-}
-
-fn encode_json<T: Serialize>(label: &str, value: &T) -> Result<JsonValue, sqlx::Error> {
-    serde_json::to_value(value)
-        .map_err(|err| sqlx::Error::Protocol(format!("failed to serialize {label}: {err}")))
 }
 
 const PG_COPY_BINARY_HEADER: &[u8] = b"PGCOPY\n\xff\r\n\0";
@@ -540,34 +533,7 @@ async fn insert_performance_snapshot<M: serde::Serialize>(
     role: WorkerRole,
     snapshot: &crate::core::WorkerPerformanceSnapshot<M>,
 ) -> Result<(), sqlx::Error> {
-    let metrics = encode_json("worker performance metrics", &snapshot.metrics)?;
-    let role = role.as_str();
-    let row = sqlx::query_scalar::<_, i64>(&format!(
-        r#"
-        WITH owner AS (
-            INSERT INTO run_telemetry_workers (run_id, worker_id) VALUES ($1, $2)
-            ON CONFLICT DO NOTHING
-        )
-        INSERT INTO {role}_performance_history (run_id, worker_id, metrics, rss_bytes)
-        VALUES ($1, $2, $3, $4) RETURNING id
-    "#
-    ))
-    .bind(snapshot.run_id)
-    .bind(&snapshot.node_name)
-    .bind(&metrics)
-    .bind(snapshot.rss_bytes)
-    .fetch_one(pool)
-    .await?;
-    sqlx::query(&format!(r#"
-        INSERT INTO {role}_performance_latest (run_id, worker_id, id, metrics, rss_bytes, created_at)
-        VALUES ($1, $2, $3, $4, $5, now())
-        ON CONFLICT (run_id, worker_id) DO UPDATE
-        SET id = EXCLUDED.id, metrics = EXCLUDED.metrics,
-            rss_bytes = EXCLUDED.rss_bytes, created_at = EXCLUDED.created_at
-    "#))
-        .bind(snapshot.run_id).bind(&snapshot.node_name).bind(row).bind(&metrics).bind(snapshot.rss_bytes)
-        .execute(pool).await?;
-    Ok(())
+    crate::stores::performance::record(pool, role.as_str(), snapshot).await
 }
 
 pub(crate) async fn fail_batch(

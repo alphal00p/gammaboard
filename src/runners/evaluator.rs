@@ -52,6 +52,10 @@ pub struct EvaluatorRunner<S> {
     performance_snapshot_interval: Duration,
     last_snapshot_at: Instant,
     epoch: String,
+    report_task_id: Option<i64>,
+    report_generation: i64,
+    report_sequence: u64,
+    epoch_started_at: chrono::DateTime<chrono::Utc>,
     cumulative: crate::core::models::EvaluatorCumulativeMetrics,
     batches_completed_total: i64,
     samples_evaluated_total: i64,
@@ -460,6 +464,10 @@ where
             performance_snapshot_interval,
             last_snapshot_at: Instant::now(),
             epoch: uuid::Uuid::new_v4().to_string(),
+            report_task_id: None,
+            report_generation: 0,
+            report_sequence: 0,
+            epoch_started_at: chrono::Utc::now(),
             cumulative: Default::default(),
             batches_completed_total: 0,
             samples_evaluated_total: 0,
@@ -494,6 +502,24 @@ where
             return Ok(());
         }
 
+        // A task transition is rare. Finish the preceding submission before
+        // closing its reporting epoch so it cannot be charged to the next task.
+        let outcome = self
+            .submit_buffer
+            .wait_for_slot(self.run_id, &self.node_name)
+            .await?;
+        self.consume_submitted_result(outcome).await?;
+        self.flush_performance_snapshot_if_due(true).await?;
+        let task = self
+            .store
+            .load_run_task(task_id)
+            .await?
+            .ok_or_else(|| StoreError::store("task disappeared"))?;
+        if self.report_task_id != Some(task_id)
+            || self.report_generation != task.performance_generation
+        {
+            self.reset_reporting(Some(task_id), task.performance_generation);
+        }
         let TaskRuntimeContext {
             evaluator_config,
             materializer,
@@ -959,21 +985,52 @@ where
             .unwrap_or(self.samples_evaluated_total);
         // Idle workers are observable before winning a batch, including after
         // a task transition. An in-flight batch retains its own task identity.
-        let task_id = self
-            .active_batch
-            .as_ref()
-            .map(|batch| batch.claim.task_id)
-            .or_else(|| {
-                progress
-                    .as_ref()
-                    .and_then(|progress| progress.active_task_id)
-            });
+        if self.active_batch.is_none()
+            && self.submit_buffer.is_idle()
+            && progress.as_ref().is_some_and(|p| {
+                p.active_task_id != self.report_task_id
+                    || p.active_task_generation != self.report_generation
+            })
+        {
+            self.publish_performance(completed_samples_total).await?;
+            let p = progress.as_ref().unwrap();
+            self.reset_reporting(p.active_task_id, p.active_task_generation);
+            // Runtime configuration can stay, but must observe a recovery generation.
+            self.current_task_id = None;
+        }
+        self.publish_performance(completed_samples_total).await
+    }
 
+    fn reset_reporting(&mut self, task: Option<i64>, generation: i64) {
+        self.report_task_id = task;
+        self.report_generation = generation;
+        self.report_sequence = 0;
+        self.epoch = uuid::Uuid::new_v4().to_string();
+        self.epoch_started_at = chrono::Utc::now();
+        self.cumulative = Default::default();
+        self.batches_completed_total = 0;
+        self.samples_evaluated_total = 0;
+        self.rolling = Default::default();
+        self.counters = Default::default();
+        self.busy = BusyTime::default();
+        self.prefetch_buffer.busy = self.busy.clone();
+        self.submit_buffer.busy = self.busy.clone();
+    }
+
+    async fn publish_performance(
+        &mut self,
+        completed_samples_total: i64,
+    ) -> Result<(), EvaluatorRunnerError> {
+        let task_id = self.report_task_id;
         let snapshot = EvaluatorPerformanceSnapshot {
             run_id: self.run_id,
             node_name: self.node_name.clone(),
             metrics: EvaluatorPerformanceMetrics {
                 worker: crate::core::WorkerReportContext {
+                    report_sequence: self.report_sequence + 1,
+                    task_generation: self.report_generation,
+                    epoch_started_at: Some(self.epoch_started_at),
+                    progress_baseline: 0,
                     epoch: self.epoch.clone(),
                     node_uuid: self.prefetch_buffer.node_uuid.clone(),
                     task_id: task_id.map(|id| id.to_string()),
@@ -1054,6 +1111,7 @@ where
             .await
             .map_err(EvaluatorRunnerError::Store)?;
 
+        self.report_sequence += 1;
         self.last_snapshot_at = Instant::now();
         Ok(())
     }

@@ -8,6 +8,7 @@ import { formatScientific, numberOrNaN } from "../../utils/formatters";
 import RebinControl from "./RebinControl";
 import { rebinHistogramBins, alignComparisonBins, alignCumulativeBins } from "./histogramRebin";
 import FigureExportActions from "./FigureExportActions";
+import { observableLabel } from "./observableLabels";
 import { EmptyPlotPanel } from "./BasicPanels";
 import {
   HISTOGRAM_MODE_CDF,
@@ -100,7 +101,7 @@ const HistogramPanel = ({
   const echartsRef = useRef(null);
   const panelId = state?.panel_id || null;
   const sourcePanelId = state?.source_panel_id || panelId;
-  const displayTitle = state?.title || (state?.source_panel_id ? state?.name : title) || title;
+  const displayTitle = observableLabel(state?.name, state?.title || (state?.source_panel_id ? null : title)) || title;
   const isBundleControlled = controlledView || Boolean(sourcePanelId && sourcePanelId !== panelId);
   const currentHistogramName = typeof state?.name === "string" ? state.name : null;
   const defaultYScale = inferDefaultHistogramYScale();
@@ -277,7 +278,7 @@ const HistogramPanel = ({
             const discreteMatchMode =
               selectionState.discreteAlignmentByHistogram?.[selectedName] === "by_index" ? "by_index" : "by_key";
             const color = histogramOverlayColors[(bundleIndex * 3 + selectedIndex) % histogramOverlayColors.length];
-            const seriesLabel = `${bundle.label}: ${selectedName}`;
+            const seriesLabel = `${bundle.label}: ${observableLabel(selectedName, histogram.title)}`;
             if (isDiscrete) {
               const overlayCanonicalBins = buildHistogramData(histogram.bins).map((bin) =>
                 histogram.source_format === "hwu" ? { ...bin, bin_id: bin.start } : bin);
@@ -705,14 +706,16 @@ const HistogramPanel = ({
     cumulativeErrorsUnavailable: histogramMode === HISTOGRAM_MODE_CDF,
     unmatchedComparison: comparedOverlaySeries.some((series) => series.unmatched),
   });
-  if (bins.length === 0) return <EmptyPlotPanel title={title} />;
+  if (bins.length === 0) return <EmptyPlotPanel title={displayTitle} />;
   return (
     <Card variant="outlined">
       <CardContent>
         <PanelHeader title={displayTitle}>
           {showExportAction || showResetViewAction ? (
             <FigureExportActions
-              baseName={state?.panel_id || state?.name || title || "histogram"}
+              baseName={state?.name || state?.panel_id || title || "histogram"}
+              displayTitle={displayTitle}
+              showExport={showExportAction}
               payload={{ panel_id: state?.panel_id ?? null, kind: "histogram", state: { ...state, bins }, comparison_series: comparedOverlaySeries, histogram_mode: histogramMode, rebin_factor: rebinFactor, comparison_density_inputs: view.density_inputs, uncertainty_note: "Merged-bin errors assume uncorrelated bins. Cumulative errors are unavailable without covariance.", xScale: effectiveXScale, yScale }}
               elementRef={figureRef}
               onResetView={
@@ -988,7 +991,7 @@ const HistogramPanel = ({
                           >
                             {histogramNames.map((name) => (
                               <MenuItem key={`${bundle.id}-${comparedIndex}-${name}`} value={name}>
-                                {name}
+                                {observableLabel(name, bundle.histograms[name]?.title)}
                               </MenuItem>
                             ))}
                           </Select>

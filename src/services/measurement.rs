@@ -339,6 +339,7 @@ mod tests {
 
     fn sample_task(id: i64, name: &str, sequence_nr: i32) -> RunTask {
         RunTask {
+            performance_generation: 0,
             id,
             run_id: 1,
             name: name.to_string(),

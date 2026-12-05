@@ -2,7 +2,7 @@
 use serde::{Deserialize, Deserializer};
 
 /// Fresh database schema; checkpoint and queue formats have independent versions.
-pub const DATABASE_MODEL_VERSION: u32 = 11;
+pub const DATABASE_MODEL_VERSION: u32 = 13;
 
 pub const MODEL_VERSION: u32 = 6;
 pub const PERFORMANCE_SCHEMA_VERSION: u32 = 2;

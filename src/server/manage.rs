@@ -238,6 +238,7 @@ async fn execute(state: &AppState, request: ManagementRequest) -> Result<Value> 
             if dry_run {
                 return Ok(json!({"dry_run":true,"runs":runs}));
             }
+            // Disposable cache work must yield its FK locks to operator deletion.
             // Parent deletion includes descendants; never race overlapping cascades.
             let ids: std::collections::HashSet<_> = runs.iter().map(|run|run.run_id).collect();
             let mut submitted = std::collections::HashSet::new();

@@ -1,3 +1,4 @@
+import { clearResourceCache } from "../services/resourceCache";
 import { useState } from "react";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
@@ -27,25 +28,26 @@ const detail = { ...full, selection: [101000, 201000], bin_seconds: 1 / 6, state
   { panel_id: "busy_history", series: [{ id: "evaluator-compute", points: [{ x: 120000, y: 0 }, { x: 150000, y: 100 }] }] },
 ] };
 beforeEach(() => {
+  clearResourceCache();
   vi.useFakeTimers();
-  fetchRunPerformanceGraphs.mockImplementation((_run, range) => Promise.resolve(range ? detail : full));
+  fetchRunPerformanceGraphs.mockImplementation((_run, range) => Promise.resolve({ full, detail: range ? detail : null, resource: { revision: "first" } }));
 });
 afterEach(() => { cleanup(); vi.useRealTimers(); vi.clearAllMocks(); });
 
 test("graph navigation fetches detail, synchronizes ranges, and can restore full history", async () => {
   render(<Harness />);
   await act(async () => vi.advanceTimersByTimeAsync(1));
-  expect(fetchRunPerformanceGraphs).toHaveBeenCalledWith(12, null, expect.any(AbortSignal));
+  expect(fetchRunPerformanceGraphs).toHaveBeenCalledWith(12, null, expect.any(AbortSignal), expect.objectContaining({ context: true }));
   expect(screen.getByText(/Observed report spacing/)).toHaveTextContent("0.5 s average");
   fireEvent.click(screen.getByText("Select history"));
   await act(async () => vi.advanceTimersByTimeAsync(151));
-  expect(fetchRunPerformanceGraphs).toHaveBeenLastCalledWith(12, { start: 101000, end: 201000 }, expect.any(AbortSignal));
+  expect(fetchRunPerformanceGraphs).toHaveBeenLastCalledWith(12, { start: 101000, end: 201000, follow: false }, expect.any(AbortSignal), expect.objectContaining({ context: true }));
   const values = renderPanels.mock.lastCall[0].panelValues;
   expect(values.busy_history.zoom).toEqual({ start: 25, end: 50 });
   expect(values.accepted_rate_history.zoom).toEqual(values.busy_history.zoom);
   fireEvent.click(screen.getByText("All"));
   await act(async () => vi.advanceTimersByTimeAsync(1));
-  expect(fetchRunPerformanceGraphs).toHaveBeenCalledTimes(2);
+  expect(fetchRunPerformanceGraphs).toHaveBeenCalledTimes(3);
   expect(renderPanels.mock.lastCall[0].panelValues.busy_history.zoom).toEqual({ start: 0, end: 100 });
 });
 
@@ -77,7 +79,7 @@ test("a failed refresh keeps historical data visible with a warning", async () =
 test("rolling presets constrain the plot and keep full navigation context", async () => {
   render(<Harness initial={{ seconds: 30 }} />);
   await act(async () => vi.advanceTimersByTimeAsync(151));
-  expect(fetchRunPerformanceGraphs).toHaveBeenLastCalledWith(12, { start: 371000, end: 401000 }, expect.any(AbortSignal));
+  expect(fetchRunPerformanceGraphs).toHaveBeenLastCalledWith(12, { seconds: 30 }, expect.any(AbortSignal), expect.objectContaining({ context: true }));
   const props = renderPanels.mock.lastCall[0];
   expect(props.panelStates[0].x_range).toEqual(full.bounds);
   expect(props.panelValues.busy_history.zoom).toEqual({ start: 92.5, end: 100 });
@@ -94,4 +96,31 @@ test("vertical zoom preserves a rolling preset", async () => {
   }));
   expect(change).not.toHaveBeenCalled();
   expect(renderPanels.mock.lastCall[0].panelValues.busy_history.yZoom).toEqual({ start: 20, end: 80 });
+});
+
+
+test("unchanged graph revisions retain data during refreshes", async () => {
+  render(<Harness />);
+  await act(async () => vi.advanceTimersByTimeAsync(1));
+  fetchRunPerformanceGraphs.mockResolvedValue({ not_modified: true, resource: { revision: "first" } });
+  await act(async () => vi.advanceTimersByTimeAsync(5000));
+  expect(fetchRunPerformanceGraphs).toHaveBeenLastCalledWith(12, null, expect.any(AbortSignal), { context: true, revision: "first" });
+  expect(screen.getByText("Select history")).toBeVisible();
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+});
+
+test("a fixed past viewport refreshes its navigation context only every thirty seconds", async () => {
+  let first = true;
+  fetchRunPerformanceGraphs.mockImplementation((_run, _range, _signal, options) => {
+    const resource = { revision: first ? "first" : "second" };
+    first = false;
+    return Promise.resolve(options.context ? { full, detail, resource } : { ...detail, resource });
+  });
+  render(<Harness initial={{ start: 101000, end: 201000, follow: false }} />);
+  await act(async () => vi.advanceTimersByTimeAsync(151));
+  await act(async () => vi.advanceTimersByTimeAsync(5000));
+  expect(fetchRunPerformanceGraphs.mock.lastCall[3]).toEqual({ context: false, revision: "first" });
+  expect(renderPanels.mock.lastCall[0].panelStates[0].x_range).toEqual(full.bounds);
+  await act(async () => vi.advanceTimersByTimeAsync(25000));
+  expect(fetchRunPerformanceGraphs.mock.lastCall[3]).toEqual({ context: true, revision: "first" });
 });

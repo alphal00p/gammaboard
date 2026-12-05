@@ -26,6 +26,7 @@ pub mod instance;
 pub mod local_control;
 #[doc(hidden)]
 pub mod local_db;
+pub(crate) mod performance;
 pub mod preprocess;
 mod process_runtime;
 mod process_worker;

@@ -11,7 +11,7 @@ helper revisions. Package versions alone do not establish format compatibility.
 | Process protocol | `gammaboard-jsonrpc-v10` |
 | Selected-output evaluator extension | `gammaboard-evaluation-v1` |
 | Selected-output binary encoding | `gammaboard-evaluation-binary-v1` |
-| Database model | 11 |
+| Database model | 13 |
 | Batch accumulator payload | `GBAC` followed by byte `0x01` (compressed MessagePack) |
 | Sampler checkpoint / saved sampler envelope | 6 |
 | Queue envelope | `GBQ` followed by byte `0x04` |
@@ -20,12 +20,17 @@ helper revisions. Package versions alone do not establish format compatibility.
 | Result export/import bundle | 2 |
 
 [Runtime checks](../src/compatibility.rs) reject unsupported formats. Database
-models 9–11 have sequential migrations from model 8. They preserve existing JSON batch
+models 9–13 have sequential migrations from model 8. They preserve existing JSON batch
 results and checkpoints; new workers write compact binary accumulators. Histogram
 layouts are stored once per task and layout hash, including stratified layouts.
 Schema rows and results are committed together and removed with their task. Model 11
 removes the maintained queue counters and their trigger; readers derive counts
-from batch status using indexes. Existing batches and results are preserved. Binary histogram byte
+from batch status using indexes. Model 12 adds rebuildable dashboard resources and
+per-publisher telemetry revisions. Model 13 replaces the performance history cache
+with durable task totals, five-minute reports, compact graphs and recovery-checkpoint
+copies. Its startup conversion consumes legacy reports before serving requests;
+stop old services/workers before upgrading. See [dashboard resources](dashboard-resources.md).
+Existing batches and results are preserved. Binary histogram byte
 blobs and legacy byte arrays remain mutually readable. Restart
 the service and workers on the same revision after migration.
 An incompatible model or migration history requires matching software or a fresh

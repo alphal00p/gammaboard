@@ -15,11 +15,6 @@ pub(super) fn histogram_bundle_panel(
     object.entry("actions").or_insert_with(|| json!({}))["upload_bundle"] = json!(true);
     object.entry("actions").or_insert_with(|| json!({}))["export"] = json!(true);
     let histograms = object.get("histograms")?.as_object()?;
-    let mut titles = std::collections::BTreeSet::new();
-    let repeated_titles = histograms
-        .values()
-        .filter_map(|h| h.get("title")?.as_str())
-        .any(|title| !titles.insert(title));
     let rows = histograms
         .iter()
         .map(|(name, histogram)| {
@@ -54,11 +49,7 @@ pub(super) fn histogram_bundle_panel(
         rows,
         Some(payload),
         TableStateOptions {
-            visible_column_indices: if repeated_titles {
-                vec![0, 1, 2, 3, 4]
-            } else {
-                vec![1, 2, 3, 4]
-            },
+            visible_column_indices: vec![0, 1, 2, 3, 4],
             row_keys: Some(row_keys),
         },
     ))
@@ -67,6 +58,22 @@ pub(super) fn histogram_bundle_panel(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unique_titles_also_show_names() {
+        let panel = histogram_bundle_panel(
+            "observables",
+            "Observable",
+            json!({"histograms": {
+                "higgs_energy_002": {"title":"H E","bins":[]}
+            }}),
+        )
+        .unwrap();
+        let value = serde_json::to_value(panel).unwrap();
+        assert_eq!(value["visible_column_indices"], json!([0, 1, 2, 3, 4]));
+        assert_eq!(value["rows"][0][0], "higgs_energy_002");
+        assert_eq!(value["rows"][0][1], "H E");
+    }
 
     #[test]
     fn repeated_titles_show_the_distinct_observable_names() {

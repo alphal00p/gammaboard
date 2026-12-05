@@ -1,3 +1,4 @@
+import { useResourceRevision } from "./useResourceRevision";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { fetchRuns, fetchRunSummary } from "../services/api";
 import { usePolledResource } from "./usePolledResource";
@@ -11,6 +12,7 @@ const useRunCatalog = ({ refreshInterval, includeChildren, paused = false }) => 
     fetchResource,
     onError: (err) => console.error("Failed to fetch runs:", err),
   });
+  const { discarded } = useResourceRevision();
   const [extraPages, setExtraPages] = useState([]);
   const [isLoadingMore, setIsLoadingMore] = useState(false);
   const pageRequest = useRef(null);
@@ -19,6 +21,13 @@ const useRunCatalog = ({ refreshInterval, includeChildren, paused = false }) => 
     if (paused) setIsLoadingMore(false);
     return () => { pageRequest.current?.abort(); pageRequest.current = null; };
   }, [paused]);
+
+  useEffect(() => {
+    setExtraPages([]);
+    pageRequest.current?.abort();
+    pageRequest.current = null;
+    setIsLoadingMore(false);
+  }, [discarded]);
 
   const pages = useMemo(() => [firstPage, ...extraPages], [firstPage, extraPages]);
   const runs = useMemo(() => {
@@ -39,7 +48,7 @@ const useRunCatalog = ({ refreshInterval, includeChildren, paused = false }) => 
       const page = await fetchRuns({ includeChildren, offset: nextOffset }, request.signal);
       if (!request.signal.aborted) setExtraPages((current) => [...current, page]);
     } catch (err) {
-      if (!request.signal.aborted) console.error("Failed to fetch more runs:", err);
+      if (!request.signal.aborted && err?.name !== "AbortError") console.error("Failed to fetch more runs:", err);
     } finally {
       if (pageRequest.current === request) { pageRequest.current = null; setIsLoadingMore(false); }
     }

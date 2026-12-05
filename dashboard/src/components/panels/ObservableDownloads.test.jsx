@@ -3,6 +3,7 @@ import { afterEach, describe, expect, test, vi } from "vitest";
 import TablePanel from "./TablePanel";
 import { downloadBlob, downloadTextFile } from "./FigureExportActions";
 import { renderHistogramBundlePdf } from "./histogramPdf";
+import { openExport, chooseFormat } from "../../testUtils/exportMenu";
 
 vi.mock("./histogramPdf", () => ({ renderHistogramBundlePdf: vi.fn() }));
 vi.mock("./FigureExportActions", async (original) => ({ ...await original(), downloadBlob: vi.fn(), downloadTextFile: vi.fn() }));
@@ -44,14 +45,16 @@ test("campaign JSON/HwU fetch on demand and default to aggregate only", async ()
   const fetch = vi.fn(async () => ({ ok: true, json: async () => ({ filename: "bundle.json", contents: "{}" }) }));
   vi.stubGlobal("fetch", fetch);
   render(<TablePanel state={{ panel_id: "campaign_histograms", columns: ["Title"], rows: [["Energy"]], payload }} />);
-  const checkbox = screen.getByRole("checkbox", { name: "Include child observables" });
-  expect(checkbox).not.toBeChecked();
+  expect(screen.queryByRole("checkbox", { name: "Include child observables" })).not.toBeInTheDocument();
   expect(fetch).not.toHaveBeenCalled();
   for (const include of [false, true]) {
-    if (include) fireEvent.click(checkbox);
     for (const format of ["JSON", "HwU"]) {
-      fireEvent.click(screen.getByRole("button", { name: format, exact: true }));
-      await waitFor(() => expect(screen.getByRole("button", { name: format, exact: true })).toBeEnabled());
+      const menu = openExport("Export observables");
+      chooseFormat(menu, format);
+      const checkbox = menu.getByRole("checkbox", { name: "Include child observables" });
+      if (checkbox.checked !== include) fireEvent.click(checkbox);
+      fireEvent.click(menu.getByRole("button", { name: "Download" }));
+      await waitFor(() => expect(screen.queryByRole("dialog", { name: "Export observables" })).not.toBeInTheDocument());
       expect(fetch.mock.lastCall[0]).toBe("/api/histogram-bundle/campaign-export");
       expect(JSON.parse(fetch.mock.lastCall[1].body)).toEqual({ ...source, format: format.toLowerCase(), include_children: include });
     }
@@ -90,29 +93,38 @@ describe.each(["campaign_histograms", "gammaloop_histogram_bundle"])("%s downloa
     const { rerender } = render(<TablePanel state={state} />);
     expect(screen.queryByRole("checkbox", { name: "Include comparisons in PDF" })).not.toBeInTheDocument();
     for (const format of ["JSON", "HwU"]) {
-      fireEvent.click(screen.getByRole("button", { name: format, exact: true }));
+      const menu = openExport("Export observables");
+      chooseFormat(menu, format);
+      fireEvent.click(menu.getByRole("button", { name: "Download" }));
       await waitFor(() => expect(downloadTextFile).toHaveBeenCalledWith(`histograms.${format.toLowerCase()}`, `full-${format.toLowerCase()}`, "text/plain"));
+      await waitFor(() => expect(screen.queryByRole("dialog", { name: "Export observables" })).not.toBeInTheDocument());
       expect(JSON.parse(fetch.mock.lastCall[1].body).payload.histograms).toEqual(payload.histograms);
     }
     const bundles = [{ id: "reference", label: "reference.json", histograms: payload.histograms }];
     rerender(<TablePanel state={state} uploadedBundles={bundles} />);
+    let menu = openExport("Export observables");
+    chooseFormat(menu, "JSON");
+    expect(menu.queryByRole("checkbox", { name: "Include comparisons in PDF" })).not.toBeInTheDocument();
+    chooseFormat(menu, "PDF");
     const checkbox = screen.getByRole("checkbox", { name: "Include comparisons in PDF" });
     expect(checkbox).not.toBeChecked();
     let finish;
     renderHistogramBundlePdf.mockImplementation(() => new Promise((resolve) => { finish = resolve; }));
     fireEvent.click(checkbox);
-    fireEvent.click(screen.getByRole("button", { name: "Download plots PDF" }));
+    fireEvent.click(menu.getByRole("button", { name: "Download" }));
     await waitFor(() => expect(renderHistogramBundlePdf).toHaveBeenCalledOnce());
     expect(renderHistogramBundlePdf.mock.lastCall[0]).toMatchObject({ payload, value: state.selected_value,
       uploadedBundles: bundles, includeComparisons: true });
     expect(checkbox).toBeDisabled();
-    expect(screen.getByRole("button", { name: "JSON", exact: true })).toBeDisabled();
+    expect(menu.getByRole("combobox", { name: "Format" })).toHaveAttribute("aria-disabled", "true");
     const blob = new Blob(["%PDF-1.4"], { type: "application/pdf" });
     await act(async () => finish(blob));
     expect(downloadBlob).toHaveBeenCalledWith(`${panelId}.pdf`, blob);
-    fireEvent.click(checkbox);
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Export observables" })).not.toBeInTheDocument());
+    menu = openExport("Export observables");
+    fireEvent.click(menu.getByRole("checkbox", { name: "Include comparisons in PDF" }));
     renderHistogramBundlePdf.mockResolvedValue(blob);
-    fireEvent.click(screen.getByRole("button", { name: "Download plots PDF" }));
+    fireEvent.click(menu.getByRole("button", { name: "Download" }));
     await waitFor(() => expect(renderHistogramBundlePdf).toHaveBeenCalledTimes(2));
     expect(renderHistogramBundlePdf.mock.lastCall[0].includeComparisons).toBe(false);
   });
@@ -121,9 +133,10 @@ describe.each(["campaign_histograms", "gammaloop_histogram_bundle"])("%s downloa
     renderHistogramBundlePdf.mockRejectedValue(new Error("Cannot merge bins across a gap."));
     render(<TablePanel state={{ panel_id: panelId, columns: ["Observable"], rows: [["energy"]],
       payload: { actions: { export: true }, histograms: { energy: { bins: [] } } } }} />);
-    fireEvent.click(screen.getByRole("button", { name: "Download plots PDF" }));
+    const menu = openExport("Export observables");
+    fireEvent.click(menu.getByRole("button", { name: "Download" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("Cannot merge bins across a gap");
-    expect(screen.getByRole("button", { name: "Download plots PDF" })).toBeEnabled();
+    expect(menu.getByRole("button", { name: "Download" })).toBeEnabled();
     expect(downloadBlob).not.toHaveBeenCalled();
   });
 });

@@ -498,6 +498,9 @@ impl Service {
     }
 }
 async fn serve(instance: Instance, args: StartArgs, allowed: bool) -> Result<()> {
+    // Claim ctrlc's single registration before any evaluator can initialize it.
+    // Both shell interrupts and the dashboard use the same persisted stop path.
+    let shutdown = super::shutdown_signal::ShutdownSignal::install()?;
     let _owner_lock = lock(&instance.paths.state_dir.join("service.lock"))?;
     let _db_lock = db_lock(&instance)?;
     if args.component.as_deref() != Some("server") {
@@ -548,15 +551,18 @@ async fn serve(instance: Instance, args: StartArgs, allowed: bool) -> Result<()>
         drain: None,
         error: None,
     };
-    let mut api = gammaboard::server::spawn(
+    let starting = gammaboard::server::spawn(
         store.clone(),
         instance.server.clone(),
         runtime.clone().with_local_processes(false),
         dashboard,
         Some(instance.clone()),
         origins,
-    )
-    .await?;
+    );
+    let mut api = tokio::select! {
+        result=starting=>result?,
+        _=shutdown.recv()=>anyhow::bail!("startup interrupted while preparing task performance"),
+    };
     service.publish().await?;
     let local = !instance.runtime.externally_managed && instance.server.allow_local_node_spawn;
     // The service owns local fulfillment. HTTP handlers only persist requests.
@@ -614,8 +620,6 @@ async fn serve(instance: Instance, args: StartArgs, allowed: bool) -> Result<()>
     if dashboard {
         println!("Dashboard: {}/", service_url(&instance));
     }
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     let heartbeat_store = store.clone();
     let heartbeat_owner = service.owner.clone();
@@ -629,8 +633,10 @@ async fn serve(instance: Instance, args: StartArgs, allowed: bool) -> Result<()>
         tokio::select! {
             result=&mut api=>{heartbeat.abort();result??;anyhow::bail!("API service exited unexpectedly; workers and database retained");}
             _=tick.tick()=>{if let Err(error)=service.tick().await {service.error=Some(format!("{error:#}"));service.publish().await?;}}
-            _=terminate.recv()=>{service.request_stop().await?;}
-            _=interrupt.recv()=>{service.request_stop().await?;}
+            _=shutdown.recv()=>{
+                tracing::info!(source="control", "shutdown signal received; stopping instance");
+                service.request_stop().await?;
+            }
         }
     }
     // The API remains available briefly to deliver application completion.

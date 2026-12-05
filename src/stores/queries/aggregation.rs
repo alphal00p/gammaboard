@@ -227,14 +227,15 @@ pub(crate) async fn get_task_activation_stage_snapshot(
 pub(crate) async fn get_run_sample_progress(
     pool: &PgPool,
     run_id: i32,
-) -> Result<Option<(i64, i64, f64, Option<i64>)>, sqlx::Error> {
-    sqlx::query_as::<_, (i64, i64, f64, Option<i64>)>(
+) -> Result<Option<(i64, i64, f64, Option<i64>, i64)>, sqlx::Error> {
+    sqlx::query_as::<_, (i64, i64, f64, Option<i64>, i64)>(
         r#"
         SELECT
             nr_produced_samples,
             nr_completed_samples,
             sampler_runner_uptime_ms,
-            (SELECT id FROM run_tasks WHERE run_id=runs.id AND state='active')
+            (SELECT id FROM run_tasks WHERE run_id=runs.id AND state='active'),
+            COALESCE((SELECT performance_generation FROM run_tasks WHERE run_id=runs.id AND state='active'),0)
         FROM runs
         WHERE id = $1
         "#,
@@ -299,10 +300,24 @@ pub(crate) async fn upsert_run_sampler_checkpoint(
     stage: Option<&RunStageSnapshot>,
 ) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
+    crate::stores::performance::lock(&mut tx, checkpoint.task_id, true).await?;
+    let generation: i64 = sqlx::query_scalar(
+        "SELECT performance_generation FROM run_tasks WHERE id=$1 AND run_id=$2",
+    )
+    .bind(checkpoint.task_id)
+    .bind(run_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if generation != checkpoint.performance_generation {
+        return Err(sqlx::Error::Protocol(
+            "checkpoint belongs to an abandoned task generation".into(),
+        ));
+    }
     // Cleanup may follow immediately, so checkpoint acknowledgement must wait for WAL.
     sqlx::query("SET LOCAL synchronous_commit = on")
         .execute(&mut *tx)
         .await?;
+    let performance = crate::stores::performance::checkpoint(&mut tx, checkpoint.task_id).await?;
     let mut checkpoint = checkpoint.clone();
     let (output_id, batches_completed): (Option<i64>, i32) = sqlx::query_as(
         "SELECT (SELECT max(id) FROM persisted_observable_snapshots WHERE run_id=$1 AND task_id=$2),COALESCE(batches_completed,0) FROM runs WHERE id=$1"
@@ -322,18 +337,20 @@ pub(crate) async fn upsert_run_sampler_checkpoint(
     })?;
     sqlx::query(
         r#"
-        INSERT INTO run_sampler_checkpoints (run_id, task_id, sampler_checkpoint)
-        VALUES ($1, $2, $3)
+        INSERT INTO run_sampler_checkpoints (run_id, task_id, sampler_checkpoint, performance_snapshot)
+        VALUES ($1, $2, $3, $4)
         ON CONFLICT (run_id)
         DO UPDATE SET
             task_id = EXCLUDED.task_id,
             sampler_checkpoint = EXCLUDED.sampler_checkpoint,
+            performance_snapshot = EXCLUDED.performance_snapshot,
             updated_at = now()
         "#,
     )
     .bind(run_id)
     .bind(checkpoint.task_id)
     .bind(payload)
+    .bind(performance)
     .execute(&mut *tx)
     .await?;
     sqlx::query("UPDATE runs SET checkpoint_status=checkpoint_status || $2 WHERE id=$1")

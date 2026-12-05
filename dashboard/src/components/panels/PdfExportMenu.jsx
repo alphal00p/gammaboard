@@ -1,16 +1,12 @@
 import { useState } from "react";
 import {
-  Alert,
-  Button,
   Checkbox,
   FormControlLabel,
   MenuItem,
-  Popover,
-  Stack,
   TextField,
-  Typography,
 } from "@mui/material";
 import { prefixLabel } from "./strataUtils";
+import ExportMenu from "../common/ExportMenu";
 
 export const availablePdfPlots = (state, settings) => [
   ...(state.geometry.kind === "line" ? ["density"] : ["target", "sampler"]),
@@ -29,18 +25,11 @@ export const PDF_PLOT_LABELS = {
 };
 
 export default function PdfExportMenu({ state, settings, scope, zoom, plot }) {
-  const [anchor, setAnchor] = useState(null),
-    [plots, setPlots] = useState([]),
-    [strata, setStrata] = useState([]),
-    [format, setFormat] = useState("pdf");
-  const [extent, setExtent] = useState("current"),
-    [busy, setBusy] = useState(false),
-    [error, setError] = useState(null);
-  const open = (event) => {
+  const [plots, setPlots] = useState([]), [strata, setStrata] = useState([]);
+  const [extent, setExtent] = useState("current");
+  const open = () => {
     setPlots(plot ? [plot] : availablePdfPlots(state, settings));
     setStrata([scope]);
-    setError(null);
-    setAnchor(event.currentTarget);
   };
   const choices = [
     ["overall", "Overall"],
@@ -50,32 +39,18 @@ export default function PdfExportMenu({ state, settings, scope, zoom, plot }) {
     ]),
   ];
   return (
-    <>
-      <Button
-        size="small"
-        variant="outlined"
-        aria-label={plot ? `Export ${PDF_PLOT_LABELS[plot]}` : "Export plots"}
-        onClick={open}
-      >
-        Export ▾
-      </Button>
-      <Popover
-        open={Boolean(anchor)}
-        anchorEl={anchor}
-        onClose={() => {
-          if (!busy) setAnchor(null);
-        }}
-        anchorOrigin={{ vertical: "bottom", horizontal: "right" }}
-        transformOrigin={{ vertical: "top", horizontal: "right" }}
-      >
-        <Stack spacing={1.5} sx={{ p: 2, width: 330, maxWidth: "90vw" }}>
-          <Typography variant="subtitle2">
-            Export {plot ? PDF_PLOT_LABELS[plot] : "plots"}
-          </Typography>
+    <ExportMenu title={plot ? `Export ${PDF_PLOT_LABELS[plot]}` : "Export plots"}
+      formats={["pdf", "svg", "png", "json", "csv"]} defaultFormat="pdf" onOpen={open}
+      canDownload={plots.length > 0 && strata.length > 0} onExport={async (format) => {
+        const { exportPdfDiagnostics } = await import("./pdfDiagnosticExport");
+        await exportPdfDiagnostics({ state, settings, scopes: strata, plots, format, zoom: extent === "full" ? null : zoom });
+      }}>
+      {(_, busy) => <>
           {!plot && (
             <TextField
               select
               label="Plots"
+              disabled={busy}
               value={plots}
               slotProps={{
                 select: {
@@ -97,6 +72,7 @@ export default function PdfExportMenu({ state, settings, scope, zoom, plot }) {
             <TextField
               select
               label="Strata"
+              disabled={busy}
               value={strata}
               slotProps={{
                 select: {
@@ -114,22 +90,11 @@ export default function PdfExportMenu({ state, settings, scope, zoom, plot }) {
               ))}
             </TextField>
           )}
-          <TextField
-            select
-            label="Format"
-            value={format}
-            onChange={(e) => setFormat(e.target.value)}
-          >
-            {["pdf", "svg", "png", "json", "csv"].map((f) => (
-              <MenuItem key={f} value={f}>
-                {f.toUpperCase()}
-              </MenuItem>
-            ))}
-          </TextField>
           <FormControlLabel
             label="Full slice (otherwise current view)"
             control={
               <Checkbox
+                disabled={busy}
                 checked={extent === "full"}
                 onChange={(e) =>
                   setExtent(e.target.checked ? "full" : "current")
@@ -137,37 +102,7 @@ export default function PdfExportMenu({ state, settings, scope, zoom, plot }) {
               />
             }
           />
-          {error && <Alert severity="error">{error}</Alert>}
-          <Button
-            variant="contained"
-            disabled={busy || !plots.length || !strata.length}
-            onClick={async () => {
-              setBusy(true);
-              setError(null);
-              try {
-                const { exportPdfDiagnostics } = await import(
-                  "./pdfDiagnosticExport"
-                );
-                await exportPdfDiagnostics({
-                  state,
-                  settings,
-                  scopes: strata,
-                  plots,
-                  format,
-                  zoom: extent === "full" ? null : zoom,
-                });
-                setAnchor(null);
-              } catch (e) {
-                setError(e.message);
-              } finally {
-                setBusy(false);
-              }
-            }}
-          >
-            {busy ? "Preparing export…" : "Download"}
-          </Button>
-        </Stack>
-      </Popover>
-    </>
+      </>}
+    </ExportMenu>
   );
 }

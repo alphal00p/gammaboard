@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Reject obsolete CLI spellings in maintained guides, templates and errors."""
 import re
+import subprocess
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -25,17 +26,19 @@ OBSOLETE = re.compile(
 
 
 def maintained_paths():
-    yield ROOT / 'README.md'
-    yield ROOT / 'dashboard/README.md'
-    yield ROOT / 'src/server/auth.rs'
-    yield ROOT / 'src/config_defaults/run.toml'
-    for folder in ['docs', 'process_api', 'resources', 'ops']:
-        for path in (ROOT / folder).rglob('*'):
-            relative = path.relative_to(ROOT)
-            # Reports document the software and commands used at their revision.
-            historical = relative.parts[:2] in [('docs', 'validation'), ('docs', 'benchmarks')]
-            if path.suffix in ('.md', '.toml') and not historical:
-                yield path
+    explicit = {'README.md', 'dashboard/README.md', 'src/server/auth.rs',
+                'src/config_defaults/run.toml'}
+    # Local cards, generated state and environment files are not repository
+    # documentation. Match the files CI receives in its checkout.
+    tracked = subprocess.check_output(
+        ['git', 'ls-files', '-z', '--', *sorted(explicit),
+         'docs', 'process_api', 'resources', 'ops'], cwd=ROOT,
+    ).decode().split('\0')
+    for name in filter(None, tracked):
+        relative = Path(name)
+        historical = relative.parts[:2] in [('docs', 'validation'), ('docs', 'benchmarks')]
+        if name in explicit or (relative.suffix in ('.md', '.toml') and not historical):
+            yield ROOT / relative
 
 
 def main():

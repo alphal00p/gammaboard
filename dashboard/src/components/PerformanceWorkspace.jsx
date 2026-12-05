@@ -3,7 +3,7 @@ import { CampaignPanelResponse } from "./runs/CampaignPanels";
 import CampaignQueueTuning from "./runs/CampaignQueueTuning";
 import LoadingStatus from "./common/LoadingStatus";
 import StableTaskOutput from "./common/StableTaskOutput";
-import { Alert, FormControl, MenuItem, Select, Stack, ToggleButton, ToggleButtonGroup, Typography } from "@mui/material";
+import { Alert, FormControl, MenuItem, Select, Stack, TextField, ToggleButton, ToggleButtonGroup, Typography } from "@mui/material";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useAuth } from "../auth/AuthProvider";
 import PerformanceGraphs from "./PerformanceGraphs";
@@ -27,7 +27,7 @@ const ACTIVITY_HELP = {
 };
 
 const PerformanceWorkspaceContent = (props) => {
-  const { runs, workers, selectedRun, isConnected, tasks = [], view: controlledView, onViewChange } = props;
+  const { runs, workers, selectedRun, isConnected, tasks = [], selectedTaskId = null, onSelectTask, view: controlledView, onViewChange } = props;
   const { authenticated } = useAuth();
   const [selection, setSelection] = useState({ seconds: 30 });
   const [localView, setLocalView] = useState("overview");
@@ -37,7 +37,8 @@ const PerformanceWorkspaceContent = (props) => {
   const [queueTuningStatus, setQueueTuningStatus] = useState(null);
   const [expired, setExpired] = useState(false);
   const currentRun = asArray(runs).find((entry) => entry?.run_id === selectedRun) ?? null;
-  const campaignTask = asArray(tasks).find((task) => task.task_kind === "integration_campaign");
+  const campaignTask = asArray(tasks).find((task) => String(task.id) === String(selectedTaskId) && task.task_kind === "integration_campaign")
+    ?? asArray(tasks).find((task) => task.task_kind === "integration_campaign");
   const campaign = currentRun?.kind === "integration_campaign";
   const campaignData = useCampaign({ runId: campaign ? selectedRun : null, taskId: campaignTask?.id,
     section: view === "overview" ? "overview" : "settings", selection: view === "overview" ? selection : null });
@@ -54,13 +55,39 @@ const PerformanceWorkspaceContent = (props) => {
     }
   }, [campaign, childRun, childRuns, chosenChild, selectedRun]);
   const performanceRun = campaign ? childRun?.run_id : selectedRun;
+  const [localTask, setLocalTask] = useState(null);
+  const [childTaskChoices, setChildTaskChoices] = useState({});
+  const performanceTasks = campaign ? asArray(childRun?.tasks) : asArray(tasks);
+  const preferredTask = campaign ? childTaskChoices[performanceRun] ?? window.sessionStorage.getItem(`campaign-task:${selectedRun}:${performanceRun}`)
+    : selectedTaskId ?? localTask;
+  const performanceTask = performanceTasks.find((task) => String(task.id) === String(preferredTask))
+    ?? performanceTasks.find((task) => task.state === "active")
+    ?? performanceTasks.filter((task) => task.state !== "pending").at(-1) ?? performanceTasks[0];
+  const performanceTaskId = performanceTask?.id ?? (!campaign ? selectedTaskId : null);
+  const chooseTask = (id) => {
+    if (campaign) {
+      setChildTaskChoices((choices) => ({ ...choices, [performanceRun]: id }));
+      window.sessionStorage.setItem(`campaign-task:${selectedRun}:${performanceRun}`, String(id));
+    } else { setLocalTask(id); onSelectTask?.(id); }
+  };
+  useEffect(() => {
+    if (campaign && performanceTaskId != null && preferredTask == null) {
+      setChildTaskChoices((choices) => ({ ...choices, [performanceRun]: performanceTaskId }));
+    }
+  }, [campaign, performanceRun, performanceTaskId, preferredTask]);
+  useEffect(() => { setSelectedNode(""); setSelection((previous) => previous?.start != null ? { seconds: 30 } : previous); }, [performanceTaskId]);
+  const taskSelector = <TextField select size="small" label="Task" value={performanceTaskId ?? ""}
+    onChange={(event) => chooseTask(event.target.value)} sx={{ minWidth: 180, maxWidth: 320 }}>
+    {performanceTasks.map((task) => <MenuItem key={task.id} value={task.id}>{task.name} · {task.state}</MenuItem>)}
+  </TextField>;
   const sampleTask = asArray(tasks).find((task) => task.state === "active" && task.is_sample) ?? null;
   const tuningStatus = queueTuningStatus?.taskId === sampleTask?.id ? queueTuningStatus : null;
   const evaluators = useMemo(() => asArray(workers)
+    .filter(() => performanceTaskId == null)
     .filter((worker) => worker?.current_run_id === performanceRun && worker?.current_role === "evaluator")
-    .sort(compareNodesByName), [workers, performanceRun]);
+    .sort(compareNodesByName), [workers, performanceRun, performanceTaskId]);
   const evaluatorNodeName = selectedNode || null;
-  const performance = useRunPerformancePanels({ runId: performanceRun, selection, pollMs: campaign ? 10000 : 5000, paused: view === "graphs" || view === "tuning" || (campaign && view === "overview") });
+  const performance = useRunPerformancePanels({ runId: performanceRun, taskId: performanceTaskId, selection, view: ["overview", "diagnostics"].includes(view) ? view : null, pollMs: campaign ? 10000 : 5000, paused: view === "graphs" || view === "tuning" || (campaign && view === "overview") });
   const { panelSpecs, panelStates, panelValues, setPanelValue, error, refreshing, isLoading } = performance;
 
   useEffect(() => {
@@ -119,7 +146,8 @@ const PerformanceWorkspaceContent = (props) => {
         <WorkspaceTabs id="performance" label="Performance view" value={view} onChange={setView} level="detail"
           tabs={[["overview", "Overview"], ["diagnostics", "Diagnostics"], ["graphs", "Graphs"], ["tuning", "Queue tuning"]]}
           disabledTabs={campaign || sampleTask ? {} : { tuning: "Queue tuning requires an active sampling task." }}
-          panelId="performance-content" actions={view !== "tuning" &&
+          panelId="performance-content" actions={view !== "tuning" && <Stack direction="row" spacing={1} alignItems="center">
+          {!campaign && performanceTasks.length > 0 && taskSelector}
           <ToggleButtonGroup size="small" exclusive aria-label="Measurement window"
             value={selection?.seconds ?? (selection ? "custom" : "all")}
             onChange={(_, value) => { if (value != null && value !== "custom") setSelection(value === "all" ? null : { seconds: value }); }}>
@@ -127,7 +155,7 @@ const PerformanceWorkspaceContent = (props) => {
             <ToggleButton value={300}>5 min</ToggleButton>
             <ToggleButton value="all">All</ToggleButton>
             {selection && selection.seconds == null && <ToggleButton value="custom">Custom</ToggleButton>}
-          </ToggleButtonGroup>
+          </ToggleButtonGroup></Stack>
           } />
         {campaign && ["diagnostics", "graphs"].includes(view) && <Stack direction="row" spacing={1} alignItems="center">
           <Typography component="label" id="performance-child-label">Child run</Typography>
@@ -138,16 +166,17 @@ const PerformanceWorkspaceContent = (props) => {
               {childRuns.map((child) => <MenuItem key={child.run_id} value={child.run_id}>{child.label} · {child.run_name} #{child.run_id}</MenuItem>)}
             </Select>
           </FormControl>
+          {performanceTasks.length > 0 && taskSelector}
           {campaignData.error && <Alert severity="error">{campaignData.error.message}</Alert>}
         </Stack>}
         {view !== "tuning" && <>
         <Typography variant="body2" color="text.secondary">
-          {selection?.seconds ? `Latest ${selection.seconds === 30 ? "30 seconds" : "5 minutes"} of recorded history.` : selection ? "Custom recorded interval." : "All recorded history."}
+          {selection?.seconds ? `Latest ${selection.seconds === 30 ? "30 seconds" : "5 minutes"} of recorded history.` : selection ? "Custom recorded interval." : "All recorded history for the selected task."}
           {" "}Activity and rates share this window across tabs. Worker status, memory and report age are current.
         </Typography>
         <LoadingStatus loading={refreshing && view !== "graphs" && !(campaign && view === "overview")} label="Updating… showing the previous interval." />
         </>}
-        <StableTaskOutput source={`${performanceRun}:${view}:${evaluatorNodeName ?? "all"}`}>
+        <StableTaskOutput source={`${performanceRun}:${performanceTaskId}:${view}:${evaluatorNodeName ?? "all"}`}>
         <div id="performance-content" role="tabpanel" aria-labelledby={`performance-tab-${view}`}>
         {campaign && view === "overview" && <CampaignPanelResponse resource={campaignData} />}
         {view === "diagnostics" && <Stack direction="row" alignItems="center" spacing={1.5} useFlexGap flexWrap="wrap">
@@ -169,7 +198,7 @@ const PerformanceWorkspaceContent = (props) => {
               : !isLoading && <EmptyStateCard title="Waiting for measurements" message="Current coverage and measurements will appear after the next refresh." />}
         </>}
         <WorkspacePanel id="performance" value="graphs" active={view === "graphs"}>
-          <PerformanceGraphs key={performanceRun} runId={performanceRun} pollMs={campaign ? 10000 : 5000} selection={selection} onSelectionChange={setSelection} />
+          <PerformanceGraphs key={`${performanceRun}:${performanceTaskId}`} runId={performanceRun} taskId={performanceTaskId} pollMs={campaign ? 10000 : 5000} selection={selection} onSelectionChange={setSelection} />
         </WorkspacePanel>
         <WorkspacePanel id="performance" value="tuning" active={view === "tuning"}>
           {campaign ? <CampaignQueueTuning runId={selectedRun} taskId={campaignTask?.id} resource={campaignData} /> : sampleTask ? <>

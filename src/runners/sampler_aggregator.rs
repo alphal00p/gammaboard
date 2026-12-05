@@ -138,6 +138,10 @@ pub enum RunnerError {
 
 pub struct SamplerAggregatorRunner<S> {
     epoch: String,
+    epoch_started_at: chrono::DateTime<chrono::Utc>,
+    report_sequence: u64,
+    pending_performance: Option<SamplerAggregatorPerformanceSnapshot>,
+    progress_baseline: i64,
     run_id: i32,
     node_name: String,
     task: RunTask,
@@ -370,6 +374,10 @@ where
     ) -> SamplerPerformanceMetrics {
         SamplerPerformanceMetrics {
             worker: crate::core::WorkerReportContext {
+                report_sequence: self.report_sequence + 1,
+                task_generation: self.task.performance_generation,
+                epoch_started_at: Some(self.epoch_started_at),
+                progress_baseline: self.progress_baseline,
                 node_uuid: self.node_uuid.clone(),
                 busy: self.busy.snapshot(),
                 epoch: self.epoch.clone(),
@@ -464,6 +472,7 @@ where
         let frontend_sync_interval = Duration::from_millis(params.frontend_sync_interval_ms);
         let now = Instant::now();
         let task_id = task.id;
+        let progress_baseline = task.nr_completed_samples;
         let queue = SamplerQueue::new(
             store.clone(),
             run_id,
@@ -482,6 +491,10 @@ where
             campaign_managed: None,
             run_id,
             epoch: uuid::Uuid::new_v4().to_string(),
+            epoch_started_at: chrono::Utc::now(),
+            report_sequence: 0,
+            pending_performance: None,
+            progress_baseline,
             node_name: node_name.into(),
             task,
             sampler,
@@ -1025,6 +1038,7 @@ where
             }
             self.checkpoint_sampler_uptime_now();
             let checkpoint = SamplerAggregatorCheckpoint {
+                performance_generation: self.task.performance_generation,
                 format_version: crate::compatibility::MODEL_VERSION,
                 completed_samples: self.task.nr_completed_samples,
                 task_id: self.task.id,
@@ -1182,6 +1196,7 @@ where
         let store = self.store.clone();
         let run_id = self.run_id;
         let task_id = self.task.id;
+        let sampler_uptime_ms = self.current_sampler_uptime_ms();
         let wake = self.queue.wake_notification();
         let handle = ReadyTask::spawn(self.io.handle(), wake, async move {
             let _io = busy.io();
@@ -1205,12 +1220,13 @@ where
             .await
             .map_err(|e| StoreError::store(format!("observable snapshot worker: {e}")))??;
             store
-                .save_aggregation(
+                .save_aggregation_with_uptime(
                     run_id,
                     task_id,
                     &current_accumulator,
                     snapshot.as_ref(),
                     flushed_completed_batches,
+                    sampler_uptime_ms,
                 )
                 .await?;
             Ok(started.elapsed())
@@ -1679,6 +1695,9 @@ where
     }
 
     async fn flush_performance_snapshot(&mut self, force: bool) -> Result<(), RunnerError> {
+        if self.pending_performance.is_some() {
+            self.publish_pending_performance().await?;
+        }
         if !self.performance_snapshot_due(force) {
             return Ok(());
         }
@@ -1708,16 +1727,26 @@ where
             metrics: self.performance_metrics(
                 sampler_runtime,
                 queue_runtime,
-                self.nr_completed_samples,
+                self.task.nr_completed_samples,
                 self.current_sampler_uptime_ms(),
                 evaluator_fleet,
                 engine_diagnostics,
             ),
             rss_bytes: current_rss_bytes(),
         };
+        self.pending_performance = Some(snapshot);
+        self.publish_pending_performance().await
+    }
+
+    async fn publish_pending_performance(&mut self) -> Result<(), RunnerError> {
+        let Some(snapshot) = self.pending_performance.as_ref() else {
+            return Ok(());
+        };
         self.store
-            .record_sampler_performance_snapshot(&snapshot)
+            .record_sampler_performance_snapshot(snapshot)
             .await?;
+        self.report_sequence += 1;
+        self.pending_performance = None;
         self.last_snapshot_at = Instant::now();
         Ok(())
     }
@@ -1908,6 +1937,7 @@ mod tests {
     #[test]
     fn carryover_batch_size_is_reduced_and_clamped() {
         let snapshot = SamplerAggregatorCheckpoint {
+            performance_generation: 0,
             format_version: crate::compatibility::MODEL_VERSION,
             completed_samples: 0,
             task_id: 1,

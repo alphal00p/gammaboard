@@ -363,6 +363,24 @@ pub trait AggregationStore: Send + Sync {
         persisted_observable: Option<&JsonValue>,
         delta_batches_completed: i32,
     ) -> Result<(), StoreError>;
+    async fn save_aggregation_with_uptime(
+        &self,
+        run_id: i32,
+        task_id: i64,
+        current_accumulator: &JsonValue,
+        persisted_observable: Option<&JsonValue>,
+        delta_batches_completed: i32,
+        _sampler_uptime_ms: f64,
+    ) -> Result<(), StoreError> {
+        self.save_aggregation(
+            run_id,
+            task_id,
+            current_accumulator,
+            persisted_observable,
+            delta_batches_completed,
+        )
+        .await
+    }
     async fn save_sampler_checkpoint(
         &self,
         run_id: i32,

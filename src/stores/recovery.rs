@@ -23,6 +23,7 @@ impl PgStore {
             .to_json()
             .map_err(|e| StoreError::store(e.to_string()))?;
         let mut tx = self.pool().begin().await?;
+        super::performance::lock(&mut tx, checkpoint.task_id, true).await?;
         let saved: serde_json::Value = sqlx::query_scalar(
             "SELECT sampler_checkpoint FROM run_sampler_checkpoints WHERE run_id=$1 FOR UPDATE",
         )
@@ -46,6 +47,13 @@ impl PgStore {
                 "recovery checkpoint changed during runtime initialization",
             ));
         }
+        let performance: Option<serde_json::Value> = sqlx::query_scalar(
+            "SELECT performance_snapshot FROM run_sampler_checkpoints WHERE run_id=$1",
+        )
+        .bind(run_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        super::performance::restore(&mut tx, checkpoint.task_id, performance).await?;
         let retained: i64 = sqlx::query_scalar(
             "SELECT COALESCE(sum(batch_size),0)::bigint FROM batches WHERE run_id=$1 AND task_id=$2 AND id>$3 AND id<=$4"
         ).bind(run_id).bind(checkpoint.task_id)

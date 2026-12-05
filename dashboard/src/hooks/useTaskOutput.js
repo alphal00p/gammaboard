@@ -1,14 +1,15 @@
 import { useCallback, useMemo } from "react";
 import { fetchRunTaskPanels } from "../services/api";
 import { mergePanelState, usePanelSource } from "./usePanelSource";
-import { readResourceCache, writeResourceCache } from "../services/resourceCache";
+import { readResourceCache, writeResourceCache, getResourceRevision, isResourceCurrent } from "../services/resourceCache";
 
 export const useTaskOutput = ({ runId, taskId, section = "result", pollMs = 3000, panelLimit = 256, refreshKey, paused = false } = {}) => {
   const enabled = runId != null && taskId != null;
   const key = enabled ? `task:${runId}:${taskId}:${section}` : null;
   const fetchCurrent = useCallback(async ({ panelState, panelActions }, signal) => {
+    const version = getResourceRevision();
     const response = await fetchRunTaskPanels(runId, taskId, { limit: panelLimit, panelState, panelActions, section, phase: "current" }, signal);
-    if (!signal.aborted && response?.available_sections) writeResourceCache(`task-meta:${runId}:${taskId}`, response.available_sections);
+    if (!signal.aborted && isResourceCurrent(version) && response?.available_sections) writeResourceCache(`task-meta:${runId}:${taskId}`, response.available_sections, version);
     return response;
   },
   [panelLimit, runId, taskId, section]);

@@ -47,3 +47,38 @@ test("pausing a catalog retains its data while a resumed request refreshes it", 
   await act(async () => finish(["updated"]));
   expect(result.current.data).toEqual(["updated"]);
 });
+
+test("cache invalidation refreshes mounted data and discard fences a late response", async () => {
+  const { clearResourceCache, invalidateResourceCache, readResourceCache } = await import("../services/resourceCache");
+  const requests = [];
+  const fetchResource = vi.fn(() => new Promise((resolve) => requests.push(resolve)));
+  const { result } = renderHook(() => usePolledResource({ initialData: [], fetchResource, cacheKey: "invalidate", pollMs: 60000 }));
+  await act(async () => requests[0](["first"]));
+  act(() => invalidateResourceCache());
+  expect(result.current.data).toEqual(["first"]);
+  await waitFor(() => expect(requests).toHaveLength(2));
+  act(() => clearResourceCache());
+  expect(result.current.data).toEqual([]);
+  await waitFor(() => expect(requests).toHaveLength(3));
+  await act(async () => requests[1](["discarded"]));
+  expect(result.current.data).toEqual([]);
+  expect(readResourceCache("invalidate")).toBeNull();
+  await act(async () => requests[2](["fresh"]));
+  expect(result.current.data).toEqual(["fresh"]);
+});
+
+test("an imperative refresh joins the request started by a mutation invalidation", async () => {
+  const { invalidateResourceCache } = await import("../services/resourceCache");
+  const requests = [];
+  const fetchResource = vi.fn(() => new Promise((resolve) => requests.push(resolve)));
+  const { result } = renderHook(() => usePolledResource({ initialData: [], fetchResource, pollMs: 60000 }));
+  await act(async () => requests[0](["before"]));
+  const refresh = result.current.refresh;
+  let joined;
+  act(() => { invalidateResourceCache(); joined = refresh(); });
+  await waitFor(() => expect(fetchResource).toHaveBeenCalledTimes(2));
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)); });
+  expect(fetchResource).toHaveBeenCalledTimes(2);
+  await act(async () => { requests[1](["after"]); await joined; });
+  expect(result.current.data).toEqual(["after"]);
+});

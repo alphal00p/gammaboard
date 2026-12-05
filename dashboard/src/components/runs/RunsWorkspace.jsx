@@ -193,6 +193,7 @@ function RunContent({ run, runs, workers, isConnected, disabled, notify, onSelec
     </WorkspacePanel>
     <WorkspacePanel id="run" value="performance" active={view === "performance"}>
       <PerformanceWorkspace runs={runs} workers={workers} selectedRun={run.run_id} isConnected={isConnected} tasks={taskList}
+        selectedTaskId={selectedTask?.id} onSelectTask={selectTask}
         view={navigation?.performanceTab} onViewChange={onNavigate ? (performanceTab) => onNavigate({ performanceTab }) : undefined} />
     </WorkspacePanel>
     <WorkspacePanel id="run" value="settings" active={view === "settings"}>

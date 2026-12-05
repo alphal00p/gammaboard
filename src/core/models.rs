@@ -359,6 +359,14 @@ pub struct WorkerBusyMetrics {
 /// Identity and timing shared by all worker reports. A task may be absent while idle.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct WorkerReportContext {
+    #[serde(default)]
+    pub report_sequence: u64,
+    #[serde(default)]
+    pub task_generation: i64,
+    #[serde(default)]
+    pub epoch_started_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub progress_baseline: i64,
     pub epoch: String,
     pub node_uuid: String,
     pub task_id: Option<String>,
@@ -540,6 +548,8 @@ pub type SamplerAggregatorPerformanceSnapshot =
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct RunSampleProgress {
+    #[serde(default)]
+    pub active_task_generation: i64,
     #[serde(default)]
     pub active_task_id: Option<i64>,
     pub nr_produced_samples: i64,

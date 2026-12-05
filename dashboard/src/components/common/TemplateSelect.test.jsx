@@ -2,7 +2,6 @@ import { useState } from "react";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, test, vi } from "vitest";
 import TemplateSelect from "./TemplateSelect";
-import { dropdownIsActive } from "../../hooks/dropdownActivity";
 
 afterEach(cleanup);
 const templates = ["sample.toml", "physics/lo/sample.toml", "physics/nlo/sample.toml", "workers/local.toml"];
@@ -16,7 +15,6 @@ test("folders expand without selecting a template, and leaf selection retains it
   render(<Harness onChange={changed} />);
   const input = screen.getByRole("combobox", { name: "Template" });
   fireEvent.mouseDown(input);
-  expect(dropdownIsActive()).toBe(true);
   expect(screen.queryByRole("option", { name: "physics/nlo/sample.toml" })).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole("option", { name: "Expand folder physics" }));
   fireEvent.click(screen.getByRole("option", { name: "Expand folder physics/nlo" }));
@@ -24,7 +22,7 @@ test("folders expand without selecting a template, and leaf selection retains it
   fireEvent.click(screen.getByRole("option", { name: "physics/nlo/sample.toml" }));
   expect(changed).toHaveBeenCalledWith("physics/nlo/sample.toml");
   expect(input).toHaveValue("physics/nlo/sample.toml");
-  expect(dropdownIsActive()).toBe(false);
+  expect(screen.queryByRole("listbox")).not.toBeInTheDocument();
 });
 
 test("search matches folder paths and distinguishes duplicate filenames", () => {
@@ -57,7 +55,7 @@ test("opening a remembered selection expands its ancestors and Custom remains av
   expect(input).toHaveValue("Custom");
 });
 
-test("folder expansion supports keyboard navigation and Escape releases polling", () => {
+test("folder expansion supports keyboard navigation and Escape closes the popup", () => {
   render(<Harness />);
   const input = screen.getByRole("combobox", { name: "Template" });
   fireEvent.mouseDown(input);
@@ -67,5 +65,5 @@ test("folder expansion supports keyboard navigation and Escape releases polling"
   fireEvent.keyDown(input, { key: "ArrowLeft" });
   expect(screen.queryByRole("option", { name: "Expand folder physics/lo" })).not.toBeInTheDocument();
   fireEvent.keyDown(input, { key: "Escape" });
-  expect(dropdownIsActive()).toBe(false);
+  expect(screen.queryByRole("listbox")).not.toBeInTheDocument();
 });

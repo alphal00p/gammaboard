@@ -3088,6 +3088,12 @@ async fn checkpoint_and_stage_publish_atomically() {
         .restore_sampler_checkpoint(run, &checkpoint)
         .await
         .expect("checkpoint remains restorable");
+    checkpoint.performance_generation =
+        sqlx::query_scalar("SELECT performance_generation FROM run_tasks WHERE id=$1")
+            .bind(task)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
     let compact = serde_json::to_value(&checkpoint).unwrap();
     assert_eq!(compact["runtime_state"].as_object().unwrap().len(), 6);
     assert_eq!(compact["batches_completed"], 0);
@@ -3326,7 +3332,7 @@ async fn idle_evaluator_publishes_current_task_without_receiving_work() {
         .await
         .unwrap();
     assert_eq!(second.evaluators[0]["metrics"]["task_id"], next.to_string());
-    assert_eq!(second.evaluators[0]["metrics"]["epoch"], metrics["epoch"]);
+    assert_ne!(second.evaluators[0]["metrics"]["epoch"], metrics["epoch"]);
     // Exercise the idle backoff, then ensure a newly populated queue is served.
     for _ in 0..20 {
         runner.tick().await.unwrap();
@@ -3520,6 +3526,12 @@ stratification: None, sampler: gammaboard::core::SamplerConfig::NaiveMonteCarlo 
             .is_retry_activation()
     );
     let mut changed = loaded.clone();
+    changed.performance_generation = store
+        .load_run_task(task)
+        .await
+        .unwrap()
+        .unwrap()
+        .performance_generation;
     changed.sampler_snapshot = SavedSampler {
         version: gammaboard::compatibility::MODEL_VERSION,
         config: gammaboard::core::SamplingConfig {
@@ -4115,28 +4127,24 @@ async fn suspended_submission_releases_locks_and_rejects_stale_results() {
 
 #[tokio::test]
 #[ignore = "requires postgres with project migrations applied"]
-async fn plot_history_uses_only_preceding_reports_from_the_same_task() {
+async fn plot_history_retains_its_time_coordinate_after_report_pruning() {
     let (_guard, store) = locked_test_store().await;
-    let (run, task, node, _) = reliability_fixture(&store, 0).await;
-    sqlx::query("INSERT INTO run_telemetry_workers (run_id,worker_id) VALUES ($1,$2)")
+    let (run, task, _, _) = reliability_fixture(&store, 0).await;
+    for (seconds, uptime) in [(0., None), (3., Some(1000.))] {
+        let id:i64=sqlx::query_scalar("INSERT INTO persisted_observable_snapshots(run_id,task_id,persisted_observable,created_at) VALUES($1,$2,'{}',to_timestamp($3)) RETURNING id")
+            .bind(run).bind(task).bind(seconds).fetch_one(store.pool()).await.unwrap();
+        sqlx::query("UPDATE persisted_observable_snapshots SET sampler_uptime_ms=$2 WHERE id=$1")
+            .bind(id)
+            .bind(uptime)
+            .execute(store.pool())
+            .await
+            .unwrap();
+    }
+    sqlx::query("DELETE FROM sampler_aggregator_performance_history WHERE run_id=$1")
         .bind(run)
-        .bind(&node)
         .execute(store.pool())
         .await
         .unwrap();
-    for (seconds, report_task, uptime) in [(1, task, 1000.), (2, task + 1, 9000.), (4, task, 4000.)]
-    {
-        let mut report = serde_json::to_value(gammaboard::core::WorkerReportContext {
-            task_id: Some(report_task.to_string()),
-            ..Default::default()
-        })
-        .unwrap();
-        report["sampler_uptime_ms"] = serde_json::json!(uptime);
-        sqlx::query("INSERT INTO sampler_aggregator_performance_history (run_id,worker_id,metrics,created_at) VALUES ($1,$2,$3,to_timestamp($4))").bind(run).bind(&node).bind(report).bind(seconds as f64).execute(store.pool()).await.unwrap();
-    }
-    for seconds in [0., 3.] {
-        sqlx::query("INSERT INTO persisted_observable_snapshots (run_id,task_id,persisted_observable,created_at) VALUES ($1,$2,'{}'::jsonb,to_timestamp($3))").bind(run).bind(task).bind(seconds).execute(store.pool()).await.unwrap();
-    }
     let snapshots = store
         .get_task_output_snapshots(run, task, None, 10)
         .await
