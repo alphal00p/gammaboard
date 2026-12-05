@@ -695,6 +695,8 @@ persist_runtime_logs=true
             .arg("run")
             .arg("create")
             .arg(config.path())
+            .arg("--base-dir")
+            .arg(config.path().parent().unwrap())
             .assert()
             .success();
     }
@@ -1054,10 +1056,33 @@ pub(super) async fn assert_fresh_controller_duplicate(
     let source = gammaboard::api::runs::export_run_definition(&store, source_id).await?;
     let copy = gammaboard::api::runs::export_run_definition(&store, duplicate_id).await?;
     let source = gammaboard::api::runs::rename_run_definition(&source, &name)?;
-    assert_eq!(
-        toml::from_str::<toml::Value>(&source)?,
-        toml::from_str::<toml::Value>(&copy)?
-    );
+    // Child cards are stored as TOML strings; compare their definitions, not
+    // incidental key order after the CLI serializes the duplicate.
+    fn normalize_children(value: &mut toml::Value) -> anyhow::Result<()> {
+        match value {
+            toml::Value::Table(table) => {
+                if let Some(toml::Value::String(card)) = table.get("run") {
+                    let parsed = toml::from_str::<toml::Value>(card)?;
+                    table.insert("run".into(), parsed);
+                }
+                for (_, value) in table.iter_mut() {
+                    normalize_children(value)?;
+                }
+            }
+            toml::Value::Array(values) => {
+                for value in values {
+                    normalize_children(value)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    let mut source = toml::from_str::<toml::Value>(&source)?;
+    let mut copy = toml::from_str::<toml::Value>(&copy)?;
+    normalize_children(&mut source)?;
+    normalize_children(&mut copy)?;
+    assert_eq!(source, copy);
     Ok(())
 }
 

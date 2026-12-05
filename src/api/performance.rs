@@ -36,7 +36,14 @@ pub async fn snapshot(store: &PgStore, run_id: i32) -> Result<PerformanceSnapsho
             'allocated_core_seconds', (SELECT COALESCE(SUM(task_cpu_seconds(id,cpu_seconds)),0) FROM run_tasks WHERE run_id=r.id),
             'failed_tasks', (SELECT count(*) FROM run_tasks WHERE run_id=r.id AND state='failed'),
             'unfinished_tasks', (SELECT count(*) FROM run_tasks WHERE run_id=r.id AND state NOT IN ('completed','failed')),
-            'queue', COALESCE((SELECT to_jsonb(q)-'run_id' FROM run_batch_queue_counters q WHERE q.run_id=r.id),'{}'),
+            'queue', (SELECT to_jsonb(q) FROM (
+                SELECT count(*) AS total_batches, COALESCE(sum(batch_size),0) AS total_samples,
+                       count(*) FILTER (WHERE status='pending') AS pending_batches,
+                       count(*) FILTER (WHERE status='claimed') AS claimed_batches,
+                       count(*) FILTER (WHERE status='completed') AS completed_batches,
+                       count(*) FILTER (WHERE status='failed') AS failed_batches
+                FROM batches WHERE run_id=r.id
+            ) q),
             'nodes', COALESCE((SELECT jsonb_agg(jsonb_build_object(
                 'name', n.name, 'uuid', n.uuid, 'live', n.lease_expires_at>statement_timestamp(),
                 'pool_run_id', n.pool_run_id, 'pool_role', n.pool_role,

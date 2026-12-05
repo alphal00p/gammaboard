@@ -268,6 +268,163 @@ fn draw_count(runner: &mut SamplerAggregatorRunner<RecordingStore>) -> usize {
     raw["produced_batches_total"].as_u64().unwrap() as usize
 }
 
+fn two_sample_accumulator() -> AccumulatorState {
+    let mut state = AccumulatorState::empty_scalar();
+    let AccumulatorState::Vector(vector) = &mut state else {
+        unreachable!()
+    };
+    let point = crate::Point::new(vec![0.5, 0.5], vec![], 1.0);
+    vector.ingest_vector(&[1.0], &point).unwrap();
+    vector.ingest_vector(&[2.0], &point).unwrap();
+    state
+}
+
+#[tokio::test]
+async fn feedback_starts_next_draw_before_decode_but_checkpoint_joins_the_merge() {
+    let mut run = runner(2, 100, 10);
+    *run.store.checkpoints.lock().unwrap() = Some(Default::default());
+    run.runtime_state.accumulator_checkpoint_state = AccumulatorCheckpointState::Ready;
+    run.produce(BatchQueueCounts::default()).await.unwrap();
+    let batch_id = run.queue.checkpoint().last_produced_batch_id.unwrap();
+    let (release, blocked) = tokio::sync::oneshot::channel();
+    run.accept_completed_feedback(vec![crate::runners::queue::PreparedBatch {
+        batch_id,
+        task_id: 1,
+        batch_size: 2,
+        requires_training_values: true,
+        feedback: Some(crate::sampling::Feedback::new(vec![1.0, 2.0])),
+        completed_at: None,
+        total_eval_time_ms: Some(2.0),
+        worker_uuid: None,
+        accumulator: ReadyTask::spawn(run.io.handle(), run.queue.wake_notification(), async move {
+            blocked.await.unwrap();
+            Ok(two_sample_accumulator())
+        }),
+    }])
+    .unwrap();
+    assert_eq!(run.runtime_state.ingested_samples_total, 2);
+    assert_eq!(run.task.nr_completed_samples, 0);
+    assert_eq!(run.queue.last_completed_batch_id(), None);
+    assert_eq!(run.window_state.eval_ms_per_sample.snapshot().count, 2);
+    assert_eq!(
+        run.window_state.eval_ms_per_sample.snapshot().mean,
+        Some(1.0)
+    );
+    assert!(
+        run.queue.current_batch_size() > 16,
+        "tuning must see the completed cost before decoding"
+    );
+    run.produce(BatchQueueCounts::default()).await.unwrap();
+    assert_eq!(
+        draw_count(&mut run),
+        2,
+        "next draw must not wait for accumulator decoding"
+    );
+    let checkpoints = run.store.checkpoints.clone();
+    {
+        let save = run.persist_sampler_checkpoint(CheckpointKind::Periodic);
+        tokio::pin!(save);
+        tokio::select! {
+            result = &mut save => panic!("checkpoint bypassed pending accumulator: {result:?}"),
+            _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+        }
+        assert!(
+            checkpoints
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .saved
+                .is_empty()
+        );
+        release.send(()).unwrap();
+        save.await.unwrap();
+    }
+    let guard = checkpoints.lock().unwrap();
+    let saved = &guard.as_ref().unwrap().saved[0].0;
+    assert_eq!(saved.completed_samples, 2);
+    assert_eq!(saved.observable_state.sample_count(), 2);
+    assert_eq!(saved.queue.last_completed_batch_id, Some(batch_id));
+    assert_eq!(saved.produced_samples(), 4);
+}
+
+#[tokio::test]
+async fn merging_does_not_record_accepted_evaluation_timings_twice() {
+    let mut run = runner(0, 100, 10);
+    run.accept_completed_feedback(vec![crate::runners::queue::PreparedBatch {
+        batch_id: 42,
+        task_id: 1,
+        batch_size: 2,
+        requires_training_values: false,
+        feedback: None,
+        completed_at: None,
+        total_eval_time_ms: Some(2.0),
+        worker_uuid: None,
+        accumulator: ReadyTask::spawn(run.io.handle(), run.queue.wake_notification(), async {
+            Ok(two_sample_accumulator())
+        }),
+    }])
+    .unwrap();
+    assert_eq!(run.window_state.eval_ms_per_sample.snapshot().count, 2);
+    assert_eq!(run.task.nr_completed_samples, 0);
+    run.merge_ready_accumulators(true).await.unwrap();
+    assert_eq!(run.window_state.eval_ms_per_sample.snapshot().count, 2);
+    assert_eq!(run.window_state.eval_ms_per_batch.snapshot().count, 1);
+    assert_eq!(run.task.nr_completed_samples, 2);
+}
+
+#[tokio::test]
+async fn decoding_failure_after_feedback_cannot_publish_a_checkpoint() {
+    let mut run = runner(2, 100, 10);
+    *run.store.checkpoints.lock().unwrap() = Some(Default::default());
+    run.runtime_state.accumulator_checkpoint_state = AccumulatorCheckpointState::Ready;
+    run.produce(BatchQueueCounts::default()).await.unwrap();
+    let batch_id = run.queue.checkpoint().last_produced_batch_id.unwrap();
+    run.accept_completed_feedback(vec![crate::runners::queue::PreparedBatch {
+        batch_id,
+        task_id: 1,
+        batch_size: 2,
+        requires_training_values: true,
+        feedback: Some(crate::sampling::Feedback::new(vec![1.0, 2.0])),
+        completed_at: None,
+        total_eval_time_ms: None,
+        worker_uuid: None,
+        accumulator: ReadyTask::spawn(run.io.handle(), run.queue.wake_notification(), async {
+            Err(StoreError::store("corrupt payload"))
+        }),
+    }])
+    .unwrap();
+    assert!(run.merge_ready_accumulators(true).await.is_err());
+    assert!(
+        run.persist_sampler_checkpoint(CheckpointKind::Periodic)
+            .await
+            .is_err()
+    );
+    assert!(
+        run.store
+            .checkpoints
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .saved
+            .is_empty()
+    );
+    assert_eq!(run.queue.last_completed_batch_id(), None);
+    run.queue.flush().await.unwrap();
+}
+
+#[test]
+fn observable_publication_and_progress_have_independent_cadences() {
+    let mut run = runner(0, 100, 1000);
+    run.frontend_sync_interval = Duration::ZERO;
+    run.params.observable_sync_interval_ms = Some(10_000);
+    run.last_frontend_sync_at = Instant::now() - Duration::from_secs(3);
+    assert!(run.progress_sync_due(false));
+    assert!(!run.aggregation_flush_due(false));
+    assert!(run.aggregation_flush_due(true));
+}
+
 #[tokio::test]
 async fn campaign_allowance_bounds_buffered_draws_and_waits_for_another_window() {
     let mut runner = runner(0, 32_768, 40_000);
@@ -306,7 +463,7 @@ async fn persistence_reports_execution_time_returned_by_the_operation() {
         .consume_aggregation_flush_task(PendingAggregationFlushTask {
             flushed_completed_batches: 0,
             cleared_initial_round_trip: false,
-            handle: tokio::spawn(async { Ok(Duration::from_millis(7)) }),
+            handle: crate::runners::ready_task::spawn_test(async { Ok(Duration::from_millis(7)) }),
         })
         .await
         .unwrap();
@@ -325,15 +482,15 @@ async fn training_draws_survive_soft_queue_overshoot() {
         (20, true)
     );
     assert_eq!(draw_count(&mut runner), 1);
-    assert_eq!(runner.task.nr_produced_samples, 5000);
-    assert_eq!(runner.runtime_state.generation.pending_samples(), 15_000);
+    assert_eq!(runner.task.nr_produced_samples, 10_000);
+    assert_eq!(runner.runtime_state.generation.pending_samples(), 10_000);
     assert!(matches!(
         runner.sampler.generate(20_000).unwrap(),
         Generation::Waiting
     ));
 
     // A draw already started continues dispatching above the refill threshold.
-    for _ in 0..3 {
+    for _ in 0..1 {
         assert_eq!(
             runner
                 .produce(BatchQueueCounts {
@@ -348,13 +505,13 @@ async fn training_draws_survive_soft_queue_overshoot() {
     assert_eq!(draw_count(&mut runner), 1);
     assert_eq!(runner.task.nr_produced_samples, 20_000);
     assert!(!runner.runtime_state.generation.has_pending());
-    for batch in 0..80 {
+    for batch in 0..40 {
         let result = runner
             .runtime_state
             .generation
-            .accept_feedback(&crate::sampling::Feedback::new((vec![1.0; 250]).to_vec()))
+            .accept_feedback(&crate::sampling::Feedback::new((vec![1.0; 500]).to_vec()))
             .unwrap();
-        if batch == 79 {
+        if batch == 39 {
             let values = result.unwrap();
             assert_eq!(values.len(), 20_000);
             runner.sampler.feedback(&values).unwrap();

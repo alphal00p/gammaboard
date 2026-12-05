@@ -11,7 +11,8 @@ helper revisions. Package versions alone do not establish format compatibility.
 | Process protocol | `gammaboard-jsonrpc-v10` |
 | Selected-output evaluator extension | `gammaboard-evaluation-v1` |
 | Selected-output binary encoding | `gammaboard-evaluation-binary-v1` |
-| Database model | 8 |
+| Database model | 11 |
+| Batch accumulator payload | `GBAC` followed by byte `0x01` (compressed MessagePack) |
 | Sampler checkpoint / saved sampler envelope | 6 |
 | Queue envelope | `GBQ` followed by byte `0x04` |
 | Performance responses | 2 |
@@ -19,7 +20,14 @@ helper revisions. Package versions alone do not establish format compatibility.
 | Result export/import bundle | 2 |
 
 [Runtime checks](../src/compatibility.rs) reject unsupported formats. Database
-model 8 accepts additive [migrations](../migrations) after its supported baseline.
+models 9–11 have sequential migrations from model 8. They preserve existing JSON batch
+results and checkpoints; new workers write compact binary accumulators. Histogram
+layouts are stored once per task and layout hash, including stratified layouts.
+Schema rows and results are committed together and removed with their task. Model 11
+removes the maintained queue counters and their trigger; readers derive counts
+from batch status using indexes. Existing batches and results are preserved. Binary histogram byte
+blobs and legacy byte arrays remain mutually readable. Restart
+the service and workers on the same revision after migration.
 An incompatible model or migration history requires matching software or a fresh
 database; there is no general converter. Database backups do not include external
 sampler artifacts or generated physics states.

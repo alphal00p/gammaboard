@@ -12,6 +12,7 @@
 #[path = "sampler_generation_tests.rs"]
 mod generation_tests;
 
+use super::ready_task::ReadyTask;
 use crate::core::checkpoint::{AccumulatorCheckpointState, SamplerProgress};
 use crate::core::{
     AccumulatorMetricSelector, BatchTransformConfig, EngineError, EvaluatorConfig,
@@ -32,7 +33,7 @@ use crate::sampling::DiscreteSubspace;
 use crate::sampling::{Generation, Sampler};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as JsonValue, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 use thiserror::Error;
@@ -76,6 +77,9 @@ pub struct SamplerAggregatorRunnerParams {
     pub performance_snapshot_interval_ms: u64,
     pub min_tick_time_ms: u64,
     pub frontend_sync_interval_ms: u64,
+    /// Optional cadence for full observable snapshots; progress keeps its own cadence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observable_sync_interval_ms: Option<u64>,
     /// Background sampler I/O threads, fixed for the lifetime of the runner.
     #[serde(default = "default_sampler_io_threads")]
     pub io_threads: NonZeroUsize,
@@ -157,6 +161,8 @@ pub struct SamplerAggregatorRunner<S> {
     last_checkpoint_attempt_at: Option<Instant>,
     pending_checkpoint_notification: Option<PendingCheckpointNotification>,
     pending_aggregation_flush: Option<PendingAggregationFlushTask>,
+    pending_accumulators: VecDeque<crate::runners::queue::PreparedBatch>,
+    pipeline_error: Option<String>,
     runtime_state: SamplerProgress,
     completed_samples_per_second: f64,
     eta_seconds: Option<f64>,
@@ -308,7 +314,7 @@ fn metric_selector_label(selector: &AccumulatorMetricSelector) -> String {
 struct PendingAggregationFlushTask {
     flushed_completed_batches: i32,
     cleared_initial_round_trip: bool,
-    handle: tokio::task::JoinHandle<Result<Duration, StoreError>>,
+    handle: ReadyTask<Result<Duration, StoreError>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -375,6 +381,7 @@ where
                 .queue
                 .target_pending_batches(evaluator_fleet.active_count),
             buffered_generated_samples: self.runtime_state.generation.pending_samples(),
+            pending_accumulator_batches: self.pending_accumulators.len(),
             checkpoint_state: self.runtime_state.accumulator_checkpoint_state,
             produced_batches_total: self.runtime_state.produced_batches_total,
             produced_samples_total: self.runtime_state.produced_samples_total,
@@ -499,6 +506,8 @@ where
             last_checkpoint_attempt_at: None,
             pending_checkpoint_notification: None,
             pending_aggregation_flush: None,
+            pending_accumulators: VecDeque::new(),
+            pipeline_error: None,
             runtime_state,
             completed_samples_per_second: 0.0,
             eta_seconds: None,
@@ -532,6 +541,10 @@ where
         self.runtime_state.sampler_uptime_ms_accumulated = uptime_ms;
         self.sampler_uptime_started_at = Instant::now();
         uptime_ms
+    }
+
+    pub(crate) fn wake_notification(&self) -> std::sync::Arc<tokio::sync::Notify> {
+        self.queue.wake_notification()
     }
 
     pub fn params(&self) -> &SamplerAggregatorRunnerParams {
@@ -786,6 +799,9 @@ where
             self.drain_requested = revision.is_some();
             self.last_drain_poll = Some(Instant::now());
         }
+        self.queue.pause_fetch(
+            self.pending_accumulators.len() >= self.params.queue.completed_batch_fetch_limit.max(1),
+        );
         let QueueTickResult {
             completed,
             queue_counts: queue_before_tick,
@@ -805,33 +821,40 @@ where
             .queue_counts_ms
             .observe_duration(queue_snapshot_duration);
         crate::runners::activity::set("updating sampler");
-        let ingest_stats = self.process_completed_batches(completed).await?;
-        if ingest_stats.completed_batches > 0 {
-            crate::runners::activity::completed_batch();
+        if let Err(error) = self.accept_completed_feedback(completed) {
+            self.pipeline_error = Some(error.to_string());
+            return Err(error);
         }
         crate::runners::activity::set("producing samples");
-        let queue_before_produce = crate::core::BatchQueueCounts {
-            pending: queue_before_tick.pending,
-            claimed: queue_before_tick.claimed,
-            completed: queue_before_tick
-                .completed
-                .saturating_sub(ingest_stats.completed_batches as i64),
-            failed: queue_before_tick.failed,
-        };
-        self.update_completed_samples_per_second(ingest_stats.completed_samples_delta);
+        // Deliver a complete draw's feedback and start the next draw before
+        // merging its full observable payload. The durable cursor stays behind.
         let produce_started = Instant::now();
-        let (produced_batches, sampler_wants_to_produce) =
-            self.produce(queue_before_produce).await?;
+        let (produced_batches, sampler_wants_to_produce) = self.produce(queue_before_tick).await?;
         self.window_state
             .produce_ms
             .observe_duration(produce_started.elapsed());
+
+        let ingest_stats = self.merge_ready_accumulators(false).await?;
+        if ingest_stats.completed_batches > 0 {
+            crate::runners::activity::completed_batch();
+        }
+        let queue_before_produce = crate::core::BatchQueueCounts {
+            completed: queue_before_tick
+                .completed
+                .saturating_sub(ingest_stats.completed_batches as i64),
+            ..queue_before_tick
+        };
+        self.update_completed_samples_per_second(ingest_stats.completed_samples_delta);
 
         // Credit allocation depends on observed completions. Publish a drained
         // window immediately instead of idling for the normal dashboard timer.
         let publish_budget_window = self.waiting_for_campaign_budget
             && ingest_stats.completed_samples_delta > 0
-            && queue_before_produce.open() == 0
-            && !self.runtime_state.generation.has_outstanding();
+            && self.pending_accumulators.is_empty()
+            && !self.runtime_state.generation.has_outstanding()
+            // The cached counts may still include the batches just merged.
+            // A drained campaign window must publish now to receive new credit.
+            && self.queue.fresh_counts().await?.open() == 0;
         self.flush_aggregation(publish_budget_window).await?;
 
         let progress_sync_started = Instant::now();
@@ -945,6 +968,7 @@ where
             .diagnostics_snapshot()
             .and_then(|snapshot| snapshot.active_evaluator_count);
         if !self.runtime_state.generation.finished
+            && self.pending_accumulators.is_empty()
             && !self.waiting_for_campaign_budget
             && no_progress_is_terminal(
                 stop_status.reached,
@@ -969,6 +993,7 @@ where
 
         Ok(
             (stop_status.reached || self.runtime_state.generation.finished)
+                && self.pending_accumulators.is_empty()
                 && open_batch_count == 0
                 && !self.runtime_state.generation.has_outstanding(),
         )
@@ -980,6 +1005,11 @@ where
         &mut self,
         kind: CheckpointKind,
     ) -> Result<(), RunnerError> {
+        if let Some(error) = &self.pipeline_error {
+            return Err(RunnerError::Store(StoreError::retry_activation(format!(
+                "cannot checkpoint an incomplete result pipeline: {error}"
+            ))));
+        }
         crate::runners::activity::set("saving checkpoint");
         self.store.record_checkpoint_status(self.run_id, &json!({
             "state":"saving", "task_id":self.task.id, "save_started_at":chrono::Utc::now(), "error":null,
@@ -1016,7 +1046,7 @@ where
                     name: self.task.name.clone(),
                     sequence_nr: Some(self.task.sequence_nr),
                     // Retained consumed results are recovery history, not open work.
-                    queue_empty: self.queue.queue_counts().await?.open() == 0
+                    queue_empty: self.queue.fresh_counts().await?.open() == 0
                         && !self.runtime_state.generation.has_outstanding(),
                     sampler_snapshot: Some(checkpoint.sampler_snapshot.clone()),
                     observable_state: Some(checkpoint.observable_state.clone()),
@@ -1088,8 +1118,12 @@ where
             if completed.is_empty() {
                 break;
             }
-            self.process_completed_batches(completed).await?;
+            self.accept_completed_feedback(completed)
+                .inspect_err(|error| {
+                    self.pipeline_error = Some(error.to_string());
+                })?;
         }
+        self.merge_ready_accumulators(true).await?;
         self.queue.finish_background_maintenance().await?;
         Ok(())
     }
@@ -1136,40 +1170,40 @@ where
             || self.initial_round_trip_snapshot_pending
             || self.pending_persisted_completed_batches > 0;
         let cleared_initial_round_trip = persist_snapshot;
-        let current_accumulator = self
-            .observable_state
-            .to_json()
-            .map_err(RunnerError::Engine)?;
-        let snapshot = if persist_snapshot
-            && matches!(self.observable_state, AccumulatorState::Stratified(_))
-        {
-            Some(
-                self.observable_state
-                    .to_persistent_json()
-                    .map_err(RunnerError::Engine)?,
-            )
-        } else if persist_snapshot {
-            Some(
-                self.sampler
-                    .persisted_output()
-                    .map_err(RunnerError::Engine)?
-                    .unwrap_or(
-                        self.observable_state
-                            .to_persistent_json()
-                            .map_err(RunnerError::Engine)?,
-                    ),
-            )
-        } else {
-            None
-        };
+        let observable = self.observable_state.clone();
+        let sampler_output =
+            if persist_snapshot && !matches!(observable, AccumulatorState::Stratified(_)) {
+                self.sampler.persisted_output()?
+            } else {
+                None
+            };
         let flushed_completed_batches = self.pending_persisted_completed_batches;
         let busy = self.busy.clone();
         let store = self.store.clone();
         let run_id = self.run_id;
         let task_id = self.task.id;
-        let handle = self.io.handle().spawn(async move {
+        let wake = self.queue.wake_notification();
+        let handle = ReadyTask::spawn(self.io.handle(), wake, async move {
             let _io = busy.io();
             let started = Instant::now();
+            let (current_accumulator, snapshot) = tokio::task::spawn_blocking(move || {
+                let current = observable
+                    .to_json()
+                    .map_err(|e| StoreError::store(e.to_string()))?;
+                let snapshot = if persist_snapshot {
+                    Some(match sampler_output {
+                        Some(output) => output,
+                        None => observable
+                            .to_persistent_json()
+                            .map_err(|e| StoreError::store(e.to_string()))?,
+                    })
+                } else {
+                    None
+                };
+                Ok::<_, StoreError>((current, snapshot))
+            })
+            .await
+            .map_err(|e| StoreError::store(format!("observable snapshot worker: {e}")))??;
             store
                 .save_aggregation(
                     run_id,
@@ -1262,124 +1296,144 @@ where
         Ok(())
     }
 
-    async fn process_completed_batches(
+    fn accept_completed_feedback(
         &mut self,
-        completed: Vec<crate::core::CompletedBatch>,
-    ) -> Result<CompletedIngestStats, RunnerError> {
-        if completed.is_empty() {
-            return Ok(CompletedIngestStats {
-                completed_batches: 0,
-                completed_samples_delta: 0,
-            });
-        }
-
-        // Validate the entire group before mutating the sampler, accumulator, or cursor.
-        if let Some(batch) = completed.iter().find(|batch| batch.task_id != self.task.id) {
-            return Err(RunnerError::Store(StoreError::store(format!(
-                "completed batch {} belongs to task {}, expected task {}",
-                batch.batch_id, batch.task_id, self.task.id
-            ))));
-        }
-
-        let mut completed_samples_delta = 0_i64;
-        let mut completed_training_ingest_ms = 0.0_f64;
-        let mut completed_merge_ms = 0.0_f64;
-        let mut completed_training_ingest_batches = 0_usize;
-        let was_waiting_initial_round_trip = matches!(
-            self.runtime_state.accumulator_checkpoint_state,
-            AccumulatorCheckpointState::WaitingForInitialRoundTrip
-        );
+        completed: Vec<crate::runners::queue::PreparedBatch>,
+    ) -> Result<(), RunnerError> {
+        // Reject the whole received prefix before applying any model feedback.
         for batch in &completed {
-            let batch_samples = batch.batch_size;
-            completed_samples_delta += batch_samples as i64;
-            if let Some(total_eval_time_ms) = batch.total_eval_time_ms
-                && batch_samples > 0
+            if batch.task_id != self.task.id
+                || batch.feedback.is_some() != batch.requires_training_values
             {
-                self.window_state
-                    .eval_ms_per_batch
-                    .observe(total_eval_time_ms);
+                return Err(EngineError::engine(
+                    "completed batch has incompatible task or feedback metadata",
+                )
+                .into());
+            }
+            if let Some(values) = &batch.feedback {
+                values.validate()?;
+                if values.len() != batch.batch_size {
+                    return Err(
+                        EngineError::engine("completed feedback sample count mismatch").into(),
+                    );
+                }
+            }
+        }
+        for batch in completed {
+            self.queue.observe_training_result(&batch);
+            // Metadata is ready before the accumulator decoder. Use every
+            // accepted packet's cost before feedback can open the next draw;
+            // completion counters and checkpoint cursors still follow merging.
+            if let Some(ms) = batch.total_eval_time_ms
+                && batch.batch_size > 0
+            {
+                self.window_state.eval_ms_per_batch.observe(ms);
                 self.window_state
                     .eval_ms_per_sample
-                    .observe_weighted(total_eval_time_ms / batch_samples as f64, batch_samples);
+                    .observe_weighted(ms / batch.batch_size as f64, batch.batch_size);
                 self.queue
-                    .observe_completed_eval_batch(batch_samples, total_eval_time_ms);
+                    .observe_completed_eval_batch(batch.batch_size, ms);
             }
-
-            if batch.requires_training_values {
-                let training_values = batch.result.feedback.as_ref().ok_or_else(|| {
-                    RunnerError::Engine(EngineError::engine(format!(
-                        "completed batch {} requires training but has no training values",
-                        batch.batch_id
-                    )))
-                })?;
-                if training_values.len() != batch_samples {
-                    return Err(RunnerError::Engine(EngineError::engine(format!(
-                        "completed batch {} training value count mismatch: expected {}, got {}",
-                        batch.batch_id,
-                        batch_samples,
-                        training_values.len()
-                    ))));
-                }
+            crate::utils::pipeline_trace::event(
+                "handoff",
+                batch.task_id,
+                batch.batch_id,
+                batch.batch_size,
+            );
+            if let Some(values) = &batch.feedback {
                 let assembled = {
                     let _compute = self.busy.compute();
-                    self.runtime_state
-                        .generation
-                        .accept_feedback(training_values)?
+                    self.runtime_state.generation.accept_feedback(values)?
                 };
                 if let Some(values) = assembled {
-                    let ingest_started = Instant::now();
+                    let started = Instant::now();
                     {
                         let _compute = self.busy.compute();
-                        self.sampler
-                            .feedback(&values)
-                            .map_err(RunnerError::Engine)?;
+                        let _trace = crate::utils::pipeline_trace::Span::new(
+                            "feedback",
+                            self.task.id,
+                            self.runtime_state.ingested_samples_total,
+                            values.len(),
+                        );
+                        self.sampler.feedback(&values)?;
                     }
-                    let ingest_time_ms = ingest_started.elapsed().as_secs_f64() * 1000.0;
-                    completed_training_ingest_ms += ingest_time_ms;
-                    completed_training_ingest_batches += 1;
-                    self.runtime_state.ingested_batches_total += 1;
-                    self.runtime_state.ingested_samples_total += values.len() as i64;
+                    let milliseconds = started.elapsed().as_secs_f64() * 1000.0;
+                    self.window_state
+                        .completed_training_ingest_ms
+                        .observe(milliseconds);
                     self.window_state
                         .training_ingest_ms_per_sample
-                        .observe_weighted(ingest_time_ms / values.len() as f64, values.len());
+                        .observe_weighted(milliseconds / values.len() as f64, values.len());
+                    self.runtime_state.ingested_batches_total += 1;
+                    self.runtime_state.ingested_samples_total += values.len() as i64;
+                    self.queue.feedback_arrived();
                 }
             }
-
-            let merge_started = Instant::now();
-            {
-                let _compute = self.busy.compute();
-                self.observable_state
-                    .merge(batch.result.accumulator.clone())
-                    .map_err(RunnerError::Engine)?;
-            }
-            completed_merge_ms += merge_started.elapsed().as_secs_f64() * 1000.0;
+            self.pending_accumulators.push_back(batch);
         }
+        Ok(())
+    }
 
-        self.nr_completed_samples += completed_samples_delta;
-        self.task.nr_completed_samples += completed_samples_delta;
-
-        self.pending_persisted_completed_batches = self
-            .pending_persisted_completed_batches
-            .saturating_add(completed.len() as i32);
-        if completed_samples_delta > 0 {
-            self.runtime_state.accumulator_checkpoint_state = AccumulatorCheckpointState::Ready;
-            if was_waiting_initial_round_trip {
+    async fn merge_ready_accumulators(
+        &mut self,
+        wait: bool,
+    ) -> Result<CompletedIngestStats, RunnerError> {
+        if let Some(error) = &self.pipeline_error {
+            return Err(EngineError::engine(error.clone()).into());
+        }
+        let mut stats = CompletedIngestStats {
+            completed_batches: 0,
+            completed_samples_delta: 0,
+        };
+        let mut merge_ms = 0.0;
+        while self
+            .pending_accumulators
+            .front()
+            .is_some_and(|b| wait || b.accumulator.is_finished())
+        {
+            let pending = self.pending_accumulators.pop_front().unwrap();
+            let batch = match pending.finish().await {
+                Ok(batch) => batch,
+                Err(error) => {
+                    self.pipeline_error = Some(error.to_string());
+                    return Err(error.into());
+                }
+            };
+            let started = Instant::now();
+            let outcome = {
+                let _compute = self.busy.compute();
+                let _trace = crate::utils::pipeline_trace::Span::new(
+                    "merge",
+                    self.task.id,
+                    batch.batch_id,
+                    batch.batch_size,
+                );
+                self.observable_state.merge(batch.result.accumulator)
+            };
+            if let Err(error) = outcome {
+                self.pipeline_error = Some(error.to_string());
+                return Err(error.into());
+            }
+            merge_ms += started.elapsed().as_secs_f64() * 1000.0;
+            self.nr_completed_samples += batch.batch_size as i64;
+            self.task.nr_completed_samples += batch.batch_size as i64;
+            self.pending_persisted_completed_batches += 1;
+            self.queue.mark_merged(batch.batch_id);
+            stats.completed_batches += 1;
+            stats.completed_samples_delta += batch.batch_size as i64;
+            if self.runtime_state.accumulator_checkpoint_state
+                == AccumulatorCheckpointState::WaitingForInitialRoundTrip
+            {
                 self.initial_round_trip_snapshot_pending = true;
             }
+            self.runtime_state.accumulator_checkpoint_state = AccumulatorCheckpointState::Ready;
         }
-        if completed_training_ingest_batches > 0 {
+        if stats.completed_batches > 0 {
             self.window_state
-                .completed_training_ingest_ms
-                .observe(completed_training_ingest_ms);
+                .completed_merge_ingest_ms
+                .observe(merge_ms);
         }
-        self.window_state
-            .completed_merge_ingest_ms
-            .observe(completed_merge_ms);
-        self.queue.mark_processed(&completed);
-        Ok(CompletedIngestStats {
-            completed_batches: completed.len(),
-            completed_samples_delta,
-        })
+        Ok(stats)
     }
 
     async fn produce(
@@ -1387,6 +1441,11 @@ where
         queue_before_produce: crate::core::BatchQueueCounts,
     ) -> Result<(usize, bool), RunnerError> {
         self.waiting_for_campaign_budget = false;
+        if self.pending_accumulators.len() >= self.params.queue.completed_batch_fetch_limit.max(1)
+            || self.runtime_state.generation.waiting_for_feedback()
+        {
+            return Ok((0, true));
+        }
         if self.runtime_state.accumulator_checkpoint_state
             == AccumulatorCheckpointState::WaitingForInitialRoundTrip
         {
@@ -1438,10 +1497,20 @@ where
                 .min(budget.unwrap_or(usize::MAX))
                 .min(campaign_remaining.unwrap_or(usize::MAX));
             let started = Instant::now();
+            let mut generate_trace = crate::utils::pipeline_trace::Span::new(
+                "generate",
+                self.task.id,
+                self.nr_produced_samples,
+                0,
+            );
             let generated = {
                 let _compute = self.busy.compute();
                 self.sampler.generate(max_samples)?
             };
+            if let Generation::Batch { ref batch, .. } = generated {
+                generate_trace.samples(batch.nr_samples);
+            }
+            drop(generate_trace);
             match generated {
                 Generation::Waiting => return Ok((0, false)),
                 Generation::Finished => {
@@ -1463,6 +1532,21 @@ where
                         .into());
                     }
                     let generated_samples = batch.nr_samples;
+                    let guided = self
+                        .queue
+                        .begin_training_draw(generated_samples, training_remaining);
+                    if let Some(remaining) = training_remaining {
+                        crate::utils::pipeline_trace::event(
+                            if guided {
+                                "schedule_guided"
+                            } else {
+                                "schedule_regular"
+                            },
+                            self.task.id,
+                            self.nr_produced_samples,
+                            remaining,
+                        );
+                    }
                     self.runtime_state
                         .generation
                         .buffer_draw(batch, training_remaining)?;
@@ -1493,12 +1577,34 @@ where
     }
 
     fn enqueue_generated(&mut self, slots: usize, chunk_size: usize) -> Result<usize, RunnerError> {
+        let _trace = crate::utils::pipeline_trace::Span::new(
+            "packetize",
+            self.task.id,
+            self.nr_produced_samples,
+            0,
+        );
         let _compute = self.busy.compute();
         let requires_feedback = self.runtime_state.generation.requires_feedback();
-        let batches = self
-            .runtime_state
-            .generation
-            .take_batches(slots, chunk_size)?;
+        let guided = requires_feedback
+            && self.queue.guided_training()
+            && self.runtime_state.accumulator_checkpoint_state == AccumulatorCheckpointState::Ready;
+        let batches = if guided {
+            let mut batches = Vec::new();
+            for _ in 0..slots {
+                if !self.runtime_state.generation.has_pending() {
+                    break;
+                }
+                let size = self
+                    .queue
+                    .production_batch_size(self.runtime_state.generation.training_remaining());
+                batches.extend(self.runtime_state.generation.take_batches(1, size)?);
+            }
+            batches
+        } else {
+            self.runtime_state
+                .generation
+                .take_batches(slots, chunk_size)?
+        };
         let count = batches.len();
         let accumulator = self.observable_state.config();
         let samples = batches
@@ -1515,6 +1621,7 @@ where
                 .map(|batch| {
                     let mut work = batch.for_evaluation(accumulator.clone());
                     work.stratification = self.evaluation_plan.clone();
+                    work.allow_prefetch = !guided;
                     work
                 })
                 .collect(),
@@ -1530,10 +1637,15 @@ where
     }
 
     fn aggregation_flush_due(&self, force: bool) -> bool {
+        let interval = Duration::from_millis(
+            self.params
+                .observable_sync_interval_ms
+                .unwrap_or(self.params.frontend_sync_interval_ms),
+        );
         force
             || self.initial_round_trip_snapshot_pending
-            || self.frontend_sync_interval.is_zero()
-            || self.last_frontend_sync_at.elapsed() >= self.frontend_sync_interval
+            || interval.is_zero()
+            || self.last_frontend_sync_at.elapsed() >= interval
     }
 
     fn performance_snapshot_due(&self, force: bool) -> bool {

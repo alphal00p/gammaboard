@@ -4,6 +4,7 @@ import copy
 import math
 import struct
 from dataclasses import dataclass
+from itertools import chain
 from typing import Any
 
 import numpy as np
@@ -222,6 +223,42 @@ def clear_schema(bundle):
     return schema
 
 
+def _matches_schema(schema, bundle):
+    """Compare immutable layout fields without copying and clearing sample data."""
+    def same_fields(left, right, numeric_or_nested):
+        return left.keys() == right.keys() and all(
+            value == right[key]
+            for key, value in left.items()
+            if key not in numeric_or_nested
+        )
+
+    if not same_fields(schema, bundle, {"histograms"}):
+        return False
+    if schema["histograms"].keys() != bundle["histograms"].keys():
+        return False
+    for name, layout in schema["histograms"].items():
+        histogram = bundle["histograms"][name]
+        if not same_fields(
+            layout, histogram,
+            {"sample_count", "statistics", "bins", "underflow_bin", "overflow_bin"},
+        ):
+            return False
+        if layout["statistics"].keys() != histogram["statistics"].keys():
+            return False
+        if len(layout["bins"]) != len(histogram["bins"]):
+            return False
+        for left, right in zip(
+            chain(layout["bins"], (layout["underflow_bin"], layout["overflow_bin"])),
+            chain(histogram["bins"], (histogram["underflow_bin"], histogram["overflow_bin"])),
+        ):
+            if not same_fields(
+                left, right,
+                {"entry_count", "sum_weights", "sum_weights_squared", "mitigated_fill_count"},
+            ):
+                return False
+    return True
+
+
 class EvaluationEncoder:
     def __init__(self):
         self.schema = None
@@ -246,10 +283,9 @@ class EvaluationEncoder:
             data.extend(np.asarray(row, dtype="<f8").tobytes())
             if request.observables:
                 bundle = result.observables[i]
-                schema = clear_schema(bundle)
                 if self.schema is None:
-                    self.schema = schema
-                elif schema != self.schema:
+                    self.schema = clear_schema(bundle)
+                elif not _matches_schema(self.schema, bundle):
                     raise ValueError("observable schema changed; use JSON transport")
                 for name in sorted(bundle["histograms"]):
                     h = bundle["histograms"][name]

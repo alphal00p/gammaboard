@@ -18,6 +18,8 @@ export GAMMABOARD_E2E_OUTPUT="${GAMMABOARD_E2E_OUTPUT:-$PWD/target/e2e}"
 if [[ "$mode" == core || "$mode" == recovery || "$mode" == all ]]; then
     "$GAMMABOARD_PROCESS_PYTHON" -m unittest discover -s tests/fixtures
 fi
+# The integration harness invokes both workspace binaries, including the gb client.
+cargo build --locked --profile "$profile" --workspace --bins
 # An explicitly supplied database is external to the managed local deployment.
 # E2Es create and migrate private databases on this server (CREATE DATABASE needed).
 if [[ -z "${GAMMABOARD_TEST_DATABASE_URL:-}" ]]; then
@@ -37,7 +39,6 @@ case "$mode" in
         exclusions=(--skip rust_apptainer)
         run_tests adapters:: ;;
     deployment)
-        cargo build --locked --profile "$profile" --workspace --bins
         cargo test --locked --profile "$profile" --test local_instance_cli -- --include-ignored --test-threads=1
         ;;
     container) run_tests adapters::full_stack_cli_rust_apptainer ;;

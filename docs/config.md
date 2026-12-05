@@ -49,7 +49,7 @@ and target bands in the dashboard.
 
 | Kind | Main settings |
 | --- | --- |
-| `unit` evaluator | `continuous_dims`, `discrete_dims`; installation/benchmark fixture |
+| `unit` evaluator | Dimensions, delay/CPU work, optional synthetic histograms; [benchmark fixture](../benchmarks/synthetic/README.md) |
 | `symbolica` evaluator | `args`, tagged `source` with expression/constants or compiled-library settings |
 | `gammaloop` evaluator | `state_folder`, integrand selection; dimensions inferred from state |
 | `process_evaluator` | `command`, `args`, optional `cwd`/`descriptor`; [process guide](../process_api/README.md) |
@@ -256,8 +256,13 @@ recovery; they are not issued a second time.
 ```toml
 [sampler_aggregator_runner_params]
 io_threads = 1
+# Optional: publish full observables less often than lightweight progress.
+frontend_sync_interval_ms = 2000
+observable_sync_interval_ms = 10000
 
 [sampler_aggregator_runner_params.queue]
+training_scheduling = "auto"
+min_training_batch_eval_ms = 2.0
 target_batch_eval_ms = 2000
 max_batch_size = 32768
 max_generation_size = 262144
@@ -265,16 +270,33 @@ max_generation_size = 262144
 
 | Setting | Effect |
 | --- | --- |
+| `training_scheduling` | Training-window batch policy: `auto`, `uniform`, or `guided`; `regular` remains an alias for `uniform` |
+| `min_training_batch_eval_ms` | Estimated useful-work floor for training batches, in ms; defaults to 2, zero disables it |
 | `target_batch_eval_ms` | Adaptive evaluator batch duration; larger values amortize overhead |
 | `max_batch_size` | Transport batch cap; larger batches can increase memory/database cost |
 | `max_generation_size` | Sampler draw cap, independent of evaluator splitting; not a total memory cap |
-| `fixed_batch_size` | Advanced override that bypasses timing adaptation |
+| `fixed_batch_size` | Evaluator batch size, capped only by `max_batch_size` and the remaining draw; bypasses adaptive training splitting |
 | `io_threads` | Sampler I/O threads per runner; requires allocated cores and a runner restart |
+| `observable_sync_interval_ms` | Full observable publication cadence; defaults to `frontend_sync_interval_ms`. Progress updates keep their own cadence. |
 
-The four queue size/time settings can be changed live through task `queue_tuning`
-or the dashboard. Generation changes apply to the next draw. Training windows
-remain sampler-owned and can span multiple draws; generation is split across
-evaluators automatically. Leave other queue settings at their defaults unless
+The six queue fields can be changed live through task `queue_tuning` or the
+dashboard. Omitted fields inherit run defaults. Scheduling and the useful-work
+floor live under **Queue tuning → Advanced**, also for campaign bulk edits. These
+two settings can be saved before a training window starts, and are ignored during
+inference or fixed batching. Generation changes apply to the next draw.
+
+Training windows remain sampler-owned and can span multiple draws. `auto` selects
+uniform sizing (approximately equal packets) or guided sizing (larger packets
+first, then smaller tail packets). Both use the configured useful-work floor,
+limited by the target evaluation time, draw and batch caps. The estimated minimum
+samples are `ceil(effective_floor_ms / observed_ms_per_sample)`; this is a sizing
+estimate, not a delay or guaranteed runtime. The initial probe and final remainder
+can be smaller. A short window may use fewer evaluators.
+Workers still claim work dynamically. Batch insertion and result preparation run
+independently; checkpoints wait for ordered accumulator merges before saving.
+See [the training pipeline comparison](training-pipeline.md) for draw/packet
+boundaries, execution details, recovery guarantees and the complete tuning table.
+Leave other queue settings at their defaults unless
 [benchmarks](benchmarking.md) justify a change. Threads do not allocate CPU cores.
 
 ## Replacements

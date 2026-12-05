@@ -105,6 +105,7 @@ class Session:
         shared_buffers=None,
         database_directory="/tmp",
         keep_instance=None,
+        worker_environments=None,
     ):
         self.binary, self.output, self.offset = binary, output, offset
         self.deadline = time.monotonic() + budget - 90  # Reserve graceful worker/database shutdown.
@@ -146,6 +147,7 @@ dashboard_dir={json.dumps(str(ROOT/"dashboard/build"))}
 ''')
         self.infrastructure_cpus = infrastructure_cpus
         self.workers = []
+        self.worker_environments = worker_environments or {}
 
     def argv(self, *args):
         if args[0] == "benchmark" or args[:2] == ("node","run"):
@@ -280,6 +282,7 @@ dashboard_dir={json.dumps(str(ROOT/"dashboard/build"))}
                         stdout=log,
                         stderr=subprocess.STDOUT,
                         start_new_session=True,
+                        env={**os.environ, **self.worker_environments.get(name, {})},
                     )
                 )
         deadline = min(self.deadline, time.monotonic() + 60)

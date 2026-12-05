@@ -423,14 +423,15 @@ async fn load_batch_stats_for_runs(
         r#"
         SELECT
             run_id,
-            total_batches,
-            total_samples,
-            pending_batches,
-            claimed_batches,
-            completed_batches,
-            failed_batches
-        FROM run_batch_queue_counters
+            count(*) AS total_batches,
+            COALESCE(sum(batch_size), 0) AS total_samples,
+            count(*) FILTER (WHERE status = 'pending') AS pending_batches,
+            count(*) FILTER (WHERE status = 'claimed') AS claimed_batches,
+            count(*) FILTER (WHERE status = 'completed') AS completed_batches,
+            count(*) FILTER (WHERE status = 'failed') AS failed_batches
+        FROM batches
         WHERE run_id = ANY($1)
+        GROUP BY run_id
         "#,
     )
     .bind(run_ids)
@@ -541,6 +542,25 @@ pub(crate) async fn search_runs_page(
     .fetch_all(pool)
     .await?;
     load_run_progress_for_targets(pool, &run_ids).await
+}
+
+pub(crate) async fn get_child_run_ids_for_task(
+    pool: &PgPool,
+    parent_run_id: i32,
+    parent_task_id: i64,
+    spawn_kind: &str,
+) -> Result<Vec<(String, i32)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT spawn_label, id FROM runs
+         WHERE parent_run_id=$1 AND parent_task_id=$2 AND spawn_kind=$3
+           AND spawn_label IS NOT NULL
+         ORDER BY started_at DESC, id DESC",
+    )
+    .bind(parent_run_id)
+    .bind(parent_task_id)
+    .bind(spawn_kind)
+    .fetch_all(pool)
+    .await
 }
 
 pub(crate) async fn get_child_runs_for_task(

@@ -391,6 +391,7 @@ mod tests {
             })
             .sum();
         for state in [&whole.accumulator, &merged] {
+            crate::evaluation::accumulator_payload::queue_roundtrip(state);
             let payload = crate::services::results::observable_payload(state).unwrap();
             let h = &payload["histograms"]["g"];
             assert_eq!(h["stratum_sample_counts"], serde_json::json!([48, 80]));

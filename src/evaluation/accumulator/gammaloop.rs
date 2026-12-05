@@ -420,6 +420,30 @@ mod tests {
     }
 
     #[test]
+    fn compact_payload_preserves_complete_observables_and_distinct_names() {
+        let mut original = state(4.0, 20.0, 2, 6.0, 20.0, 2);
+        original
+            .bundle
+            .histograms
+            .insert("pt_fine".into(), original.bundle.histograms["pt"].clone());
+        let original = crate::AccumulatorState::Gammaloop(original);
+        crate::evaluation::accumulator_payload::queue_roundtrip(&original);
+        let schema = crate::evaluation::accumulator_payload::encode_for_queue(&original)
+            .unwrap()
+            .schema
+            .unwrap();
+        assert!(
+            crate::evaluation::accumulator_payload::load_schema("wrong-hash", &schema.bytes)
+                .is_err()
+        );
+        let payload = crate::evaluation::accumulator_payload::encode(&original).unwrap();
+        let restored = crate::evaluation::accumulator_payload::AccumulatorPayload::Compact(payload)
+            .decode()
+            .unwrap();
+        assert_eq!(restored.to_json().unwrap(), original.to_json().unwrap());
+    }
+
+    #[test]
     fn cleared_bundle_preserves_layout_and_zeros_counts() {
         let original = state(4.0, 20.0, 2, 6.0, 20.0, 2).bundle;
 

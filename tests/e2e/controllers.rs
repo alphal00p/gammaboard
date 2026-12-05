@@ -47,11 +47,12 @@ run = '''{child}'''
             harness
                 .cli()
                 .args([
-                    "node",
+                    "worker",
                     "assign",
                     "cap-s2",
-                    "sampler_aggregator",
                     &parent.to_string(),
+                    "--role",
+                    "sampler_aggregator",
                 ])
                 .assert()
                 .success();

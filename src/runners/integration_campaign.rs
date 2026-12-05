@@ -56,11 +56,7 @@ where
             ));
         };
 
-        let mut by_label = load_controller_children(&self.store, self.run_id, &self.task)
-            .await?
-            .into_iter()
-            .map(|(label, run)| (label, run.run_id))
-            .collect::<BTreeMap<_, _>>();
+        let mut by_label = load_controller_children(&self.store, self.run_id, &self.task).await?;
         for child in children {
             if by_label.contains_key(&child.name) {
                 continue;

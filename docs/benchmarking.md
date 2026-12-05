@@ -19,6 +19,8 @@ worker interpreter. `CARGO_TARGET_DIR` is honored. `just benchmark` is shorthand
 
 ## Choose a measurement
 
+For a controlled workload without a physics state, use the [synthetic evaluator kit](../benchmarks/synthetic/README.md). It runs the same evaluator natively or through the process API, with configurable delay, CPU work, histogram size and occupancy.
+
 For a real GammaLoop workload, the [Rust process wrapper example](../process_api/examples/rust_gammaloop/README.md#compare-the-execution-paths)
 provides matched native/process run cards and numerical parity checks. Its
 values-only mode also runs on a GammaBoard host built without GammaLoop.

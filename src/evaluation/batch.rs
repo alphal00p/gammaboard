@@ -2,6 +2,7 @@
 
 use bincode::config::{Configuration, standard};
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use serde_json::Value as JsonValue;
 use std::{error::Error, fmt};
 
@@ -283,24 +284,25 @@ impl BatchResult {
         self.accumulator.validate_values()
     }
 
-    pub(crate) fn validate_json_safe(&self) -> Result<(), BatchError> {
-        self.validate_values()
-            .map_err(|err| BatchError::layout(err.to_string()))?;
-        let observable_json = self.accumulator.to_json().map_err(|err| {
-            BatchError::layout(format!(
-                "failed to serialize batch accumulator payload: {err}"
-            ))
-        })?;
-        AccumulatorState::from_json(&observable_json).map_err(|err| {
-            BatchError::layout(format!("batch accumulator is not JSON-safe: {err}"))
-        })?;
-        Ok(())
-    }
-
+    #[cfg(test)]
     pub(crate) fn feedback_from_bytes(
         values: Option<&[u8]>,
         accumulator: &JsonValue,
     ) -> Result<Self, BatchError> {
+        let parsed_values = Self::decode_feedback(values)?;
+        let parsed_observable = serde_json::from_value(accumulator.clone()).map_err(|err| {
+            BatchError::layout(format!("invalid batch accumulator payload: {err}"))
+        })?;
+        let result = Self::new(parsed_values, parsed_observable);
+        result
+            .validate_values()
+            .map_err(|err| BatchError::layout(err.to_string()))?;
+        Ok(result)
+    }
+
+    pub(crate) fn decode_feedback(
+        values: Option<&[u8]>,
+    ) -> Result<Option<crate::sampling::Feedback>, BatchError> {
         let parsed_values = match values {
             Some(values) => {
                 let (decoded, consumed): (crate::sampling::Feedback, usize) =
@@ -314,14 +316,7 @@ impl BatchResult {
             }
             None => None,
         };
-        let parsed_observable = serde_json::from_value(accumulator.clone()).map_err(|err| {
-            BatchError::layout(format!("invalid batch accumulator payload: {err}"))
-        })?;
-        let result = Self::new(parsed_values, parsed_observable);
-        result
-            .validate_values()
-            .map_err(|err| BatchError::layout(err.to_string()))?;
-        Ok(result)
+        Ok(parsed_values)
     }
 }
 
@@ -331,7 +326,7 @@ mod tests {
     use crate::evaluation::{AccumulatorState, FullVectorAccumulatorState};
 
     #[test]
-    fn validate_json_safe_rejects_non_finite_full_accumulator_values() {
+    fn validation_rejects_non_finite_full_accumulator_values() {
         let result = BatchResult::new(
             None,
             AccumulatorState::FullVector(FullVectorAccumulatorState {
@@ -341,7 +336,7 @@ mod tests {
         );
 
         let err = result
-            .validate_json_safe()
+            .validate_values()
             .expect_err("expected non-finite error");
         assert!(err.to_string().contains("non-finite contribution"));
     }
@@ -382,7 +377,7 @@ mod tests {
         );
 
         result
-            .validate_json_safe()
+            .validate_values()
             .expect_err("invalid feedback must not be persisted");
     }
     #[test]

@@ -156,7 +156,7 @@ where
                 continue;
             };
             let result =
-                load_child_task_result_reference(&self.store, child.run_id, &objective.source_task)
+                load_child_task_result_reference(&self.store, *child, &objective.source_task)
                     .await?;
             let mut observed = result.controller_output();
             let mut objective_estimator = None;
@@ -175,30 +175,20 @@ where
                             }
                             Err(reason) => {
                                 let reason = objective_failure_reason(
-                                    index,
-                                    child.run_id,
-                                    objective,
-                                    results,
-                                    &reason,
+                                    index, *child, objective, results, &reason,
                                 );
                                 observed.fail(reason);
                             }
                         }
                     }
                     Some(TaskMeasurementOutput::Failed { reason }) => {
-                        let reason = objective_measurement_failure_reason(
-                            index,
-                            child.run_id,
-                            objective,
-                            reason,
-                        );
+                        let reason =
+                            objective_measurement_failure_reason(index, *child, objective, reason);
                         observed.fail(reason);
                     }
                     None if observed.status == ControllerChildState::Completed => {
                         observed.fail(objective_missing_measurement_reason(
-                            index,
-                            child.run_id,
-                            objective,
+                            index, *child, objective,
                         ));
                     }
                     None => {}

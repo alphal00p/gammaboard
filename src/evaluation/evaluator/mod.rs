@@ -23,7 +23,7 @@ use self::unit::UnitEvaluator;
 pub use gammaloop::GammaLoopParams;
 pub use process::{ProcessEvaluatorParams, ProcessOutput};
 pub use symbolica_config::SymbolicaParams;
-pub use unit::UnitEvaluatorParams;
+pub use unit::{UnitEvaluatorParams, UnitObservablesParams};
 
 impl EvaluatorConfig {
     pub fn kind_str(&self) -> &'static str {
@@ -101,7 +101,10 @@ impl EvaluatorConfig {
                 d.diagnostics = true;
                 d
             }
-            Self::Unit { .. } => crate::EvaluatorDescriptor::values(domain, vec!["value".into()]),
+            Self::Unit { params } => {
+                params.validate()?;
+                params.descriptor(domain)
+            }
             Self::Symbolica { params } => crate::EvaluatorDescriptor::values(
                 domain,
                 match &params.source {

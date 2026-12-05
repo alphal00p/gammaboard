@@ -143,7 +143,7 @@ impl PgStore {
         scope: &str,
         patch: Value,
     ) -> Result<Value, StoreError> {
-        validate_patch(&patch)?;
+        let patch = validate_patch(&patch)?;
         if labels.is_empty() {
             return Err(StoreError::invalid_input("Select at least one child"));
         }
@@ -202,7 +202,7 @@ impl PgStore {
     }
 }
 
-fn validate_patch(patch: &Value) -> Result<(), StoreError> {
+fn validate_patch(patch: &Value) -> Result<Value, StoreError> {
     let Some(fields) = patch.as_object().filter(|fields| !fields.is_empty()) else {
         return Err(StoreError::invalid_input(
             "Change at least one queue setting",
@@ -210,13 +210,21 @@ fn validate_patch(patch: &Value) -> Result<(), StoreError> {
     };
     for (key, value) in fields {
         if ![
+            "training_scheduling",
+            "min_training_batch_eval_ms",
             "target_batch_eval_ms",
             "max_generation_size",
             "max_batch_size",
             "fixed_batch_size",
         ]
         .contains(&key.as_str())
-            || (value.is_null() && key != "fixed_batch_size")
+            || (value.is_null()
+                && ![
+                    "fixed_batch_size",
+                    "training_scheduling",
+                    "min_training_batch_eval_ms",
+                ]
+                .contains(&key.as_str()))
         {
             return Err(StoreError::invalid_input(format!(
                 "Invalid queue field {key}"
@@ -225,7 +233,16 @@ fn validate_patch(patch: &Value) -> Result<(), StoreError> {
     }
     let tuning: SamplerQueueTuning = serde_json::from_value(patch.clone())
         .map_err(|e| StoreError::invalid_input(e.to_string()))?;
-    tuning.validate().map_err(StoreError::invalid_input)
+    tuning.validate().map_err(StoreError::invalid_input)?;
+    // Persist canonical aliases while preserving the edited subset. Otherwise
+    // a legacy "regular" rule would differ from the saved "uniform" task forever.
+    let canonical = serde_json::to_value(tuning)?;
+    Ok(Value::Object(
+        fields
+            .keys()
+            .map(|key| (key.clone(), canonical[key].clone()))
+            .collect(),
+    ))
 }
 
 fn matches_scope(spec: &RunTaskSpec, name: &str, scope: &str) -> bool {

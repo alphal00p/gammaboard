@@ -1,6 +1,8 @@
 import DisclosureField from "../common/DisclosureField";
 import { Alert, Box, Button, Card, CardContent, Stack, TextField, Typography } from "@mui/material";
 import { useEffect, useRef, useState } from "react";
+import AdvancedQueueTuning from "./AdvancedQueueTuning";
+import { ADVANCED_QUEUE_DEFAULTS, normalizeTrainingScheduling, parseAdvancedQueueValue } from "../../utils/queueTuning";
 
 const QUEUE_TUNING_FIELDS = [
   { key: "target_batch_eval_ms", label: "Target Evaluation Time (ms)", kind: "float", help: "Adaptive evaluator batches aim for this evaluation duration. Queue and database waits are measured separately." },
@@ -10,8 +12,11 @@ const QUEUE_TUNING_FIELDS = [
 ];
 
 const valueText = (value) => (value == null ? "" : String(value));
-const queueForm = (defaults = {}, override = {}) => Object.fromEntries(QUEUE_TUNING_FIELDS
-  .map(({ key }) => [key, valueText(override?.[key] ?? defaults?.[key])]));
+const queueForm = (defaults = {}, override = {}) => ({
+  ...Object.fromEntries(QUEUE_TUNING_FIELDS.map(({ key }) => [key, valueText(override?.[key] ?? defaults?.[key])])),
+  training_scheduling: normalizeTrainingScheduling(override?.training_scheduling) ?? "",
+  min_training_batch_eval_ms: valueText(override?.min_training_batch_eval_ms),
+});
 
 const parseFieldValue = (value, kind) => {
   const text = String(value ?? "").trim();
@@ -62,6 +67,12 @@ const QueueTuningPanel = ({
       }
       payload[field.key] = parsed.value;
     }
+    try {
+      for (const key of Object.keys(ADVANCED_QUEUE_DEFAULTS)) {
+        const value = parseAdvancedQueueValue(key, form[key]);
+        if (value != null) payload[key] = value;
+      }
+    } catch (error) { setError(error.message); return false; }
     setError(null);
     if (await onSave(payload) === false) return false;
     dirty.current = false;
@@ -138,6 +149,12 @@ const QueueTuningPanel = ({
                     </DisclosureField>;
                   })}
                 </Box>
+                <AdvancedQueueTuning values={form} defaults={run?.queue_tuning_defaults} disabled={disabled}
+                  fixed={Number(form.fixed_batch_size || run?.queue_tuning_defaults?.fixed_batch_size) > 0 ? "all" : "none"}
+                  onChange={(key, value) => {
+                    dirty.current = true;
+                    setForm((prev) => ({ ...prev, [key]: value }));
+                  }} />
                 {error ? <Alert severity="error">{error}</Alert> : null}
                 <Stack direction={{ xs: "column", sm: "row" }} spacing={1}>
                   <Button

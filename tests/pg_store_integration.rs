@@ -11,6 +11,9 @@ use tokio::time::{Duration, sleep};
 
 static TEST_LOCK: Mutex<()> = Mutex::const_new(());
 
+#[path = "pg_store_integration/pipeline.rs"]
+mod pipeline;
+
 #[tokio::test]
 #[ignore = "requires an isolated postgres database with project migrations applied"]
 async fn offline_workers_start_saved_recipes_and_reject_live_or_pending_actions() {
@@ -495,9 +498,18 @@ async fn sampler_insert_lock_timeouts_retry_insert_copy_and_commit_without_dupli
         .connect(&std::env::var("GAMMABOARD_TEST_DATABASE_URL").unwrap())
         .await
         .unwrap();
-    // The counter trigger is deferred until COMMIT, so the final case exercises
-    // an explicit server rejection at commit, not just an early statement error.
-    for table in ["batches", "batch_inputs", "run_batch_queue_counters"] {
+    // Keep explicit COMMIT rejection coverage without a production counter
+    // trigger. This test-only deferred trigger waits on an advisory lock.
+    sqlx::raw_sql(
+        "CREATE FUNCTION test_queue_commit_lock() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN PERFORM pg_advisory_xact_lock(817234, NEW.run_id); RETURN NULL; END $$;
+        CREATE CONSTRAINT TRIGGER test_queue_commit_lock AFTER INSERT ON batches
+        DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION test_queue_commit_lock();",
+    )
+    .execute(store.pool())
+    .await
+    .unwrap();
+    for table in ["batches", "batch_inputs", "commit"] {
         let (run, task, _, _) = reliability_fixture(&store, 0).await;
         let config: SamplerQueueConfig = serde_json::from_value(serde_json::json!({
             "target_batch_eval_ms": 2000.0, "max_batch_size": 128,
@@ -525,10 +537,18 @@ async fn sampler_insert_lock_timeouts_retry_insert_copy_and_commit_without_dupli
             .map(|batch| batch.to_bytes().unwrap())
             .collect::<Vec<_>>();
         let mut blocker = store.pool().begin().await.unwrap();
-        sqlx::query(&format!("LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE"))
-            .execute(&mut *blocker)
-            .await
-            .unwrap();
+        if table == "commit" {
+            sqlx::query("SELECT pg_advisory_xact_lock(817234,$1)")
+                .bind(run)
+                .execute(&mut *blocker)
+                .await
+                .unwrap();
+        } else {
+            sqlx::query(&format!("LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE"))
+                .execute(&mut *blocker)
+                .await
+                .unwrap();
+        }
         queue.ingest(batches, true);
         let last_produced = queue.checkpoint().last_produced_batch_id;
         // Repeated failures must keep the retryable classification, not turn
@@ -569,9 +589,15 @@ async fn sampler_insert_lock_timeouts_retry_insert_copy_and_commit_without_dupli
             assert!(row.1);
             assert_eq!(row.2, bytes);
         }
-        let counters: (i64, i64, i64) = sqlx::query_as("SELECT total_batches,total_samples,pending_batches FROM run_batch_queue_counters WHERE run_id=$1")
-            .bind(run).fetch_one(store.pool()).await.unwrap();
-        assert_eq!(counters, (2, 2, 2));
+        let progress = store.get_run_progress(run).await.unwrap().unwrap();
+        assert_eq!(
+            (
+                progress.total_batches,
+                progress.total_samples,
+                progress.pending_batches
+            ),
+            (2, 2, 2)
+        );
         let progress: i64 =
             sqlx::query_scalar("SELECT nr_completed_samples FROM run_tasks WHERE id=$1")
                 .bind(task)
@@ -582,6 +608,12 @@ async fn sampler_insert_lock_timeouts_retry_insert_copy_and_commit_without_dupli
         drop(queue);
         store.remove_run(run).await.unwrap();
     }
+    sqlx::raw_sql(
+        "DROP TRIGGER test_queue_commit_lock ON batches; DROP FUNCTION test_queue_commit_lock();",
+    )
+    .execute(store.pool())
+    .await
+    .unwrap();
     pool.close().await;
 }
 
@@ -1044,11 +1076,11 @@ async fn copy_inputs_round_trip_mixed_payloads_and_row_lengths() {
 
 #[tokio::test]
 #[ignore = "requires postgres with project migrations applied"]
-async fn input_transaction_does_not_block_other_batches_and_counters_commit_atomically() {
+async fn input_transaction_does_not_block_other_batches_and_counts_follow_commits() {
     let (_test_guard, store) = locked_test_store().await;
     let run: i32 = sqlx::query_scalar(
         "INSERT INTO runs (name, integration_params, point_spec) VALUES
-         ('deferred-counters', '{}', '{\"continuous\":{\"dims\":1}}') RETURNING id",
+         ('queue-transaction-visibility', '{}', '{\"continuous\":{\"dims\":1}}') RETURNING id",
     )
     .fetch_one(store.pool())
     .await
@@ -1099,19 +1131,12 @@ async fn input_transaction_does_not_block_other_batches_and_counters_commit_atom
             .unwrap();
     })
     .await
-    .expect("payload writer must not hold the shared queue counter lock");
+    .expect("payload writer must not block unrelated queue transitions");
     writer.rollback().await.unwrap();
-    let counters_sql = "SELECT total_batches,pending_batches,claimed_batches,completed_batches
-                        FROM run_batch_queue_counters WHERE run_id=$1";
-    let counters: (i64, i64, i64, i64) = sqlx::query_as(counters_sql)
-        .bind(run)
-        .fetch_one(store.pool())
-        .await
-        .unwrap();
+    let counts = store.get_batch_queue_counts(run, None, None).await.unwrap();
     assert_eq!(
-        counters,
-        (1, 0, 0, 1),
-        "rollback must discard the pending counter change"
+        (counts.pending, counts.claimed, counts.completed),
+        (0, 0, 1)
     );
 
     let mut writer = store.pool().begin().await.unwrap();
@@ -1129,32 +1154,28 @@ async fn input_transaction_does_not_block_other_batches_and_counters_commit_atom
         .execute(&mut *writer)
         .await
         .unwrap();
-    let before: (i64, i64, i64, i64) = sqlx::query_as(counters_sql)
-        .bind(run)
-        .fetch_one(store.pool())
-        .await
-        .unwrap();
+    let before = store.get_batch_queue_counts(run, None, None).await.unwrap();
     assert_eq!(
-        before, counters,
-        "uncommitted inputs must not affect visible counters"
+        (before.pending, before.claimed, before.completed),
+        (0, 0, 1),
+        "uncommitted inputs must not affect visible counts"
     );
     writer.commit().await.unwrap();
-    let after: (i64, i64, i64, i64) = sqlx::query_as(counters_sql)
-        .bind(run)
-        .fetch_one(store.pool())
-        .await
-        .unwrap();
-    assert_eq!(after, (2, 1, 0, 1));
-    store.remove_run(run).await.unwrap();
-    let remaining: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM run_batch_queue_counters WHERE run_id=$1")
-            .bind(run)
-            .fetch_one(store.pool())
-            .await
-            .unwrap();
+    let after = store.get_run_progress(run).await.unwrap().unwrap();
     assert_eq!(
-        remaining, 0,
-        "deferred cleanup must not recreate a deleted run's counters"
+        (
+            after.total_batches,
+            after.pending_batches,
+            after.claimed_batches,
+            after.completed_batches
+        ),
+        (2, 1, 0, 1)
+    );
+    store.remove_run(run).await.unwrap();
+    let after = store.get_batch_queue_counts(run, None, None).await.unwrap();
+    assert_eq!(
+        (after.pending, after.claimed, after.completed, after.failed),
+        (0, 0, 0, 0)
     );
 }
 
@@ -4214,7 +4235,7 @@ async fn campaign_dashboard_edits_preserve_grants_and_apply_only_selected_fields
             parent_task,
             &["A".into(), "B".into(), "C".into()],
             "all",
-            json!({"max_batch_size":64}),
+            json!({"max_batch_size":64, "training_scheduling":"regular", "min_training_batch_eval_ms":0.0}),
         )
         .await
         .unwrap();
@@ -4258,6 +4279,41 @@ async fn campaign_dashboard_edits_preserve_grants_and_apply_only_selected_fields
         "editing a duration must preserve the later stage batch override"
     );
     assert_eq!(tuning.target_batch_eval_ms, Some(333.0));
+    assert_eq!(
+        tuning.training_scheduling,
+        Some(gammaboard::runners::TrainingScheduling::Regular)
+    );
+    assert_eq!(tuning.min_training_batch_eval_ms, Some(0.0));
+    let rule: String = sqlx::query_scalar("SELECT patch->>'training_scheduling' FROM campaign_queue_tuning_rules WHERE campaign_task_id=$1 AND child_label='A' AND field_name='training_scheduling'")
+        .bind(parent_task).fetch_one(store.pool()).await.unwrap();
+    assert_eq!(rule, "uniform");
+    assert!(tuned.task_toml.contains("uniform"));
+    for patch in [
+        json!({"training_scheduling":"invalid"}),
+        json!({"min_training_batch_eval_ms":-1}),
+    ] {
+        assert!(
+            store
+                .update_campaign_queue_tuning(parent, parent_task, &["A".into()], "all", patch)
+                .await
+                .is_err()
+        );
+    }
+    store
+        .update_campaign_queue_tuning(
+            parent,
+            parent_task,
+            &["A".into()],
+            "all",
+            json!({"training_scheduling":null,"min_training_batch_eval_ms":null}),
+        )
+        .await
+        .unwrap();
+    let restored = store.load_run_task(left_task).await.unwrap().unwrap();
+    let restored = restored.task.sample_queue_tuning().unwrap();
+    assert!(restored.training_scheduling.is_none());
+    assert!(restored.min_training_batch_eval_ms.is_none());
+    assert_eq!(restored.target_batch_eval_ms, Some(333.0));
     assert!(
         store
             .update_campaign_queue_tuning(
@@ -4317,6 +4373,13 @@ async fn campaign_dashboard_edits_preserve_grants_and_apply_only_selected_fields
     );
 
     // Once applied, a controller tick must not acquire child task-row locks.
+    let future_saved = store.load_run_task(future_task).await.unwrap().unwrap();
+    let future_tuning = future_saved.task.sample_queue_tuning().unwrap();
+    assert_eq!(
+        future_tuning.training_scheduling,
+        Some(gammaboard::runners::TrainingScheduling::Regular)
+    );
+    assert_eq!(future_tuning.min_training_batch_eval_ms, Some(0.0));
     let mut writer = store.pool().begin().await.unwrap();
     sqlx::query("SELECT id FROM run_tasks WHERE id=$1 FOR UPDATE")
         .bind(future_task)

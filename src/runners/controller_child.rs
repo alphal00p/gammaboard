@@ -92,12 +92,11 @@ pub async fn load_controller_children(
     store: &impl RunReadStore,
     run_id: i32,
     task: &crate::core::RunTask,
-) -> Result<BTreeMap<String, crate::stores::RunProgress>, StoreError> {
+) -> Result<BTreeMap<String, i32>, StoreError> {
     Ok(store
-        .get_child_runs_for_task(run_id, task.id, task.task.kind_str())
+        .get_child_run_ids_for_task(run_id, task.id, task.task.kind_str())
         .await?
         .into_iter()
-        .filter_map(|run| run.spawn_label.clone().map(|label| (label, run)))
         .collect())
 }
 

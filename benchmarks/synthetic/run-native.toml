@@ -1,0 +1,27 @@
+name = "synthetic-native"
+target = { kind = "vector", components = { real = 0.5, imag = 0.0 } }
+[evaluator]
+kind = "unit"
+continuous_dims = 6
+value_coordinate = 0
+cpu_iterations_per_sample = 0
+timing = { per_sample_seconds = 0.0001, overhead_seconds = 0.0 }
+observables = { histograms = 16, bins = 128, filled_bins_per_sample = 1, vary_weights = false, seed = 42 }
+
+[[task_queue]]
+name = "training"
+kind = "sample"
+stop_condition = { max_samples = 20000 }
+accumulator = { config = { kind = "gammaloop" } }
+[task_queue.sampler.config]
+kind = "naive_monte_carlo"
+seed = 1234
+training_window_samples = 1000
+update_timing = { overhead_seconds = 0.01 }
+
+[[task_queue]]
+name = "inference"
+kind = "sample"
+stop_condition = { max_samples = 20000 }
+accumulator = { config = { kind = "gammaloop" } }
+sampler = { config = { kind = "naive_monte_carlo", seed = 1234 } }

@@ -135,6 +135,13 @@ impl PanelProvider<SamplerAggregatorPanelContext<'_>> for SamplingConfig {
                     ctx.runner_params.frontend_sync_interval_ms,
                 ),
                 key_value("db_pool_size", "Effective DB Pool Size", db_pool_size),
+                key_value(
+                    "observable_sync_interval_ms",
+                    "Observable Snapshot Interval (ms)",
+                    ctx.runner_params
+                        .observable_sync_interval_ms
+                        .unwrap_or(ctx.runner_params.frontend_sync_interval_ms),
+                ),
             ],
         )];
         let config_payload = json!({
@@ -144,6 +151,7 @@ impl PanelProvider<SamplerAggregatorPanelContext<'_>> for SamplingConfig {
                 "min_tick_time_ms": ctx.runner_params.min_tick_time_ms,
                 "io_threads": ctx.runner_params.io_threads,
                 "frontend_sync_interval_ms": ctx.runner_params.frontend_sync_interval_ms,
+                "observable_sync_interval_ms": ctx.runner_params.observable_sync_interval_ms.unwrap_or(ctx.runner_params.frontend_sync_interval_ms),
                 "db_pool_size": db_pool_size,
                 "queue": ctx.runner_params.queue,
             },

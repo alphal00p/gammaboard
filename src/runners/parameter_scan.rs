@@ -68,13 +68,9 @@ where
             })?;
 
             let mut observed = if let Some(child) = child {
-                load_child_task_result_reference(
-                    &self.store,
-                    child.run_id,
-                    &measurement.source_task,
-                )
-                .await?
-                .controller_output()
+                load_child_task_result_reference(&self.store, *child, &measurement.source_task)
+                    .await?
+                    .controller_output()
             } else {
                 ControllerChildOutput::planned()
             };

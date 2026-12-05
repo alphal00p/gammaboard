@@ -1,6 +1,6 @@
 //! Diagnostic decomposition of the current process observable wire path.
 //! This deliberately mirrors its copies; it is not an optimized replacement.
-#[path = "../../process_api/examples/rust_gammaloop/batch.rs"]
+#[path = "../../process_api/examples/common/batch.rs"]
 mod worker_batch;
 
 use anyhow::{Result, ensure};

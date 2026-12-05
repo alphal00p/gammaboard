@@ -207,6 +207,7 @@ impl LatentBatch {
         accumulator: crate::core::AccumulatorConfig,
     ) -> crate::core::EvaluationBatch {
         crate::core::EvaluationBatch {
+            allow_prefetch: true,
             stratification: None,
             samples: self,
             accumulator,

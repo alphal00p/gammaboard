@@ -43,3 +43,29 @@ test("finished campaigns cannot be edited",()=>{
  expect(screen.getByRole("button",{name:"Apply scheduling"})).toBeDisabled();
  expect(screen.getByText("Completed or failed campaigns are read-only.")).toBeVisible();
 });
+
+test("campaign advanced tuning patches only edited fields and can restore child defaults",async()=>{
+ render(<CampaignQueueTuning runId={1} taskId="2" resource={resource} />);
+ fireEvent.click(screen.getByRole("button",{name:"Advanced"}));
+ fireEvent.mouseDown(screen.getByRole("combobox",{name:"Batch scheduling"}));
+ fireEvent.click(screen.getByRole("option",{name:"Guided"}));
+ fireEvent.change(screen.getByRole("spinbutton",{name:"Minimum useful batch time (ms)"}),{target:{value:"0"}});
+ fireEvent.click(screen.getByRole("button",{name:"Apply to selected children"}));
+ await waitFor(()=>expect(updateCampaignTuning).toHaveBeenCalledWith(1,"2",{children:["A","B"],scope:"all",patch:{training_scheduling:"guided",min_training_batch_eval_ms:0}}));
+ await waitFor(()=>expect(screen.getByRole("combobox",{name:"Batch scheduling"})).toHaveTextContent("Unchanged"));
+ fireEvent.mouseDown(screen.getByRole("combobox",{name:"Batch scheduling"}));
+ fireEvent.click(screen.getByRole("option",{name:"Child run default"}));
+ fireEvent.change(screen.getByRole("spinbutton",{name:"Minimum useful batch time (ms)"}),{target:{value:"5"}});
+ fireEvent.change(screen.getByRole("spinbutton",{name:"Minimum useful batch time (ms)"}),{target:{value:""}});
+ fireEvent.click(screen.getByRole("button",{name:"Apply to selected children"}));
+ await waitFor(()=>expect(updateCampaignTuning).toHaveBeenLastCalledWith(1,"2",{children:["A","B"],scope:"all",patch:{training_scheduling:null,min_training_batch_eval_ms:null}}));
+});
+
+test("mixed fixed-size campaign tasks keep advanced controls available for the others",()=>{
+ resource.data.children[0].tasks[0].queue_tuning={fixed_batch_size:32};
+ resource.data.children[1].tasks[0].state="active";
+ render(<CampaignQueueTuning runId={1} taskId="2" resource={resource} />);
+ fireEvent.click(screen.getByRole("button",{name:"Advanced"}));
+ expect(screen.getByText(/Tasks with a fixed evaluator batch size ignore/)).toBeVisible();
+ expect(screen.getByRole("spinbutton",{name:"Minimum useful batch time (ms)"})).toBeEnabled();
+});

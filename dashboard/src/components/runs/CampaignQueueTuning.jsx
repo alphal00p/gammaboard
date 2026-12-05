@@ -5,6 +5,8 @@ import { useAuth } from "../../auth/AuthProvider";
 import { updateCampaignTuning } from "../../services/api";
 import LoadingStatus from "../common/LoadingStatus";
 import DisclosureField from "../common/DisclosureField";
+import AdvancedQueueTuning from "./AdvancedQueueTuning";
+import { ADVANCED_QUEUE_DEFAULTS, isAdvancedQueueField, normalizeTrainingScheduling, parseAdvancedQueueValue } from "../../utils/queueTuning";
 
 const fields = [
   ["target_batch_eval_ms", "Target evaluation time (ms)", "Adaptive evaluator batches aim for this duration."],
@@ -28,12 +30,20 @@ export default function CampaignQueueTuning({ runId, taskId, resource }) {
   const planned = selected.filter((child) => child.run_id == null).length;
   const editable = authenticated && ["pending","active"].includes(data?.state);
   const preview = (key) => {
-    const values = eligible.map(({child,task}) => task.queue_tuning?.[key] ?? child.defaults?.[key] ?? null);
+    const values = eligible.map(({child,task}) => {
+      const value = task.queue_tuning?.[key] ?? child.defaults?.[key] ?? ADVANCED_QUEUE_DEFAULTS[key] ?? null;
+      return key === "training_scheduling" ? normalizeTrainingScheduling(value) : value;
+    });
     return values.length && values.every((v) => v === values[0]) ? String(values[0] ?? "Run default") : "Mixed / unavailable";
   };
   const save = async () => {
     const values = {};
     for (const [key,raw] of Object.entries(patch)) {
+      if (isAdvancedQueueField(key)) {
+        try { values[key] = parseAdvancedQueueValue(key, raw); }
+        catch (error) { setMessage({severity:"error",text:error.message}); return; }
+        continue;
+      }
       if (!raw.trim() && key === "fixed_batch_size") { values[key] = null; continue; }
       const value = Number(raw);
       if (!Number.isFinite(value) || value <= 0 || (key !== "target_batch_eval_ms" && !Number.isSafeInteger(value))) {setMessage({severity:"error",text:`Invalid ${fields.find(([k])=>k===key)[1].toLowerCase()}.`});return;}
@@ -47,6 +57,11 @@ export default function CampaignQueueTuning({ runId, taskId, resource }) {
     } catch (error) {setMessage({severity:"error",text:error.message});}
     finally {setBusy(false);}
   };
+  const fixedTasks = eligible.filter(({ child, task }) => Number(
+    "fixed_batch_size" in patch
+      ? patch.fixed_batch_size.trim() || child.defaults?.fixed_batch_size
+      : task.queue_tuning?.fixed_batch_size ?? child.defaults?.fixed_batch_size
+  ) > 0).length;
   return <Stack spacing={2}>
     <LoadingStatus loading={resource.isFetching || busy} label={busy ? "Applying queue tuning…" : "Loading child settings…"} />
     {resource.error && <Alert severity="error">{resource.error.message}</Alert>}
@@ -73,6 +88,15 @@ export default function CampaignQueueTuning({ runId, taskId, resource }) {
           onChange={(e)=>setPatch((old)=>({...old,[key]:e.target.value}))} />
       </Box>)}
     </Box>
+    <AdvancedQueueTuning bulk values={patch} disabled={!editable || busy}
+      fixed={fixedTasks && fixedTasks === eligible.length && !planned ? "all" : fixedTasks ? "some" : "none"}
+      previews={Object.fromEntries(Object.keys(ADVANCED_QUEUE_DEFAULTS).map((key) => [key, preview(key)]))}
+      onChange={(key, value) => setPatch((old) => {
+        const next = { ...old };
+        if (value === undefined) delete next[key];
+        else next[key] = value;
+        return next;
+      })} />
     <Typography variant="body2" color="text.secondary">Only edited fields are applied. Overrides persist for the selected child names and task scope, including children created later. Existing batches finish with their original sizes.</Typography>
     <Stack direction="row" spacing={1}><Button variant="contained" disabled={!editable || busy || !selected.length || !Object.keys(patch).length || (!eligible.length && !planned)} onClick={save}>Apply to selected children</Button>
       <Button disabled={busy} onClick={()=>{setPatch({});setMessage(null);}}>Discard edits</Button></Stack>

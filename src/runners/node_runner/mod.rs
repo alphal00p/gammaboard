@@ -601,6 +601,18 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
                                 .map(|runner| runner.runner.min_tick_time())
                                 .unwrap_or_default();
                             if elapsed < min_tick_time {
+                                let wake = self
+                                    .active_runner
+                                    .as_ref()
+                                    .and_then(|runner| runner.runner.wake_notification());
+                                let completion = async {
+                                    if let Some(wake) = wake {
+                                        wake.notified().await;
+                                    } else {
+                                        std::future::pending::<()>().await;
+                                    }
+                                };
+                                tokio::pin!(completion);
                                 #[cfg(unix)]
                                 tokio::select! {
                                     _ = &mut shutdown => {
@@ -612,6 +624,7 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
                                         break;
                                     }
                                     _ = sleep(min_tick_time - elapsed) => {}
+                                    _ = &mut completion => {}
                                 }
                                 #[cfg(not(unix))]
                                 tokio::select! {
@@ -620,6 +633,7 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
                                         break;
                                     }
                                     _ = sleep(min_tick_time - elapsed) => {}
+                                    _ = &mut completion => {}
                                 }
                                 continue;
                             }

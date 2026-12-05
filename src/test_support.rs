@@ -44,6 +44,8 @@ pub(crate) struct RecordingStore {
     pub(crate) inserted: Arc<Notify>,
     pub(crate) fetch_completed_calls: Arc<Mutex<usize>>,
     pub(crate) completed_ids: Arc<Mutex<Vec<i64>>>,
+    pub(crate) cleanup_sizes: Arc<Mutex<std::collections::VecDeque<u64>>>,
+    pub(crate) queue_count_errors: Arc<Mutex<std::collections::VecDeque<StoreError>>>,
     pub(crate) work_notifications: Arc<Mutex<usize>>,
     pub(crate) tasks: Arc<Vec<RunTask>>,
     pub(crate) current_accumulator: Option<JsonValue>,
@@ -140,6 +142,9 @@ impl WorkQueueStore for RecordingStore {
         _completed_after_batch_id: Option<i64>,
     ) -> Result<BatchQueueCounts, StoreError> {
         self.record_checkpoint_step("counts");
+        if let Some(error) = self.queue_count_errors.lock().unwrap().pop_front() {
+            return Err(error);
+        }
         Ok(BatchQueueCounts::default())
     }
 
@@ -231,6 +236,7 @@ impl WorkQueueStore for RecordingStore {
             .iter()
             .copied()
             .filter(|id| *id > _after_batch_id.unwrap_or(0))
+            .take(_limit)
             .map(|batch_id| CompletedBatch {
                 batch_id,
                 task_id: 1,
@@ -242,6 +248,7 @@ impl WorkQueueStore for RecordingStore {
                 ),
                 completed_at: None,
                 total_eval_time_ms: None,
+                worker_uuid: None,
             })
             .collect())
     }
@@ -253,7 +260,7 @@ impl WorkQueueStore for RecordingStore {
         _limit: usize,
     ) -> Result<u64, StoreError> {
         self.record_checkpoint_step("cleanup");
-        Ok(0)
+        Ok(self.cleanup_sizes.lock().unwrap().pop_front().unwrap_or(0))
     }
 
     async fn reclaim_abandoned_batches(&self, _run_id: i32) -> Result<u64, StoreError> {
@@ -631,6 +638,14 @@ impl ControlPlaneStore for RecordingStore {
 
 #[async_trait]
 impl RunReadStore for RecordingStore {
+    async fn get_child_run_ids_for_task(
+        &self,
+        _parent_run_id: i32,
+        _parent_task_id: i64,
+        _spawn_kind: &str,
+    ) -> Result<Vec<(String, i32)>, StoreError> {
+        unreachable!("unused in test")
+    }
     async fn health_check(&self) -> Result<(), StoreError> {
         unreachable!("unused in test")
     }

@@ -763,6 +763,8 @@ impl SampleStopCondition {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct SamplerQueueTuning {
+    pub training_scheduling: Option<crate::runners::TrainingScheduling>,
+    pub min_training_batch_eval_ms: Option<f64>,
     pub fixed_batch_size: Option<usize>,
     pub target_batch_eval_ms: Option<f64>,
     pub max_batch_size: Option<usize>,
@@ -771,6 +773,12 @@ pub struct SamplerQueueTuning {
 
 impl SamplerQueueTuning {
     pub fn validate(&self) -> Result<(), String> {
+        if self
+            .min_training_batch_eval_ms
+            .is_some_and(|value| !value.is_finite() || value < 0.0)
+        {
+            return Err("min_training_batch_eval_ms must be finite and nonnegative".into());
+        }
         if self
             .target_batch_eval_ms
             .is_some_and(|value| !value.is_finite() || value <= 0.0)

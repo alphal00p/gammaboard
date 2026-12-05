@@ -35,9 +35,16 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
-      - run: cargo check --locked
-      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
-      - run: cargo test --locked
+      - run: cargo check --locked --workspace
+      - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      # Integration tests invoke both the service and the separate gb client.
+      - run: cargo build --locked --workspace --bins
+      - name: Check synthetic evaluator parity across native and process paths
+        run: |
+          cargo build --locked --example synthetic_evaluator
+          target/debug/examples/synthetic_evaluator --check benchmarks/synthetic/args.json --samples 16 --repetitions 1
+          target/debug/examples/synthetic_evaluator --check benchmarks/synthetic/args.json --format json --samples 16 --repetitions 1
+      - run: cargo test --locked --workspace
       - name: Run PostgreSQL store integration tests
         run: |
           for migration in migrations/*.sql; do
@@ -101,8 +108,11 @@ jobs:
           client_dependencies=$(cargo tree -p gammaboard-client --edges normal --prefix none)
           ! rg '^(gammaboard v|sqlx|symbolica|gammaloop)' <<< "$client_dependencies"
           cargo clippy -p gammaboard-client --all-targets -- -D warnings
+          cargo build --workspace "${flags[@]}" --bins
           cargo test --workspace "${flags[@]}"
           cargo test "${flags[@]}" --test process_api -- --ignored
+          cargo build "${flags[@]}" --example synthetic_evaluator
+          target/debug/examples/synthetic_evaluator --check benchmarks/synthetic/values.json --samples 16 --repetitions 1
 
   frontend:
     runs-on: ubuntu-latest

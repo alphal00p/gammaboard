@@ -23,11 +23,26 @@ use crate::utils::domain::Domain;
 use serde_json::Value as JsonValue;
 use sqlx::PgPool;
 
+type SchemaCache = std::sync::Arc<
+    tokio::sync::Mutex<
+        std::collections::HashMap<
+            (i64, String),
+            std::sync::Arc<crate::evaluation::accumulator_payload::AccumulatorSchema>,
+        >,
+    >,
+>;
+type RegisteredSchemas = std::sync::Arc<std::sync::Mutex<std::collections::HashSet<(i64, String)>>>;
+
 #[derive(Clone)]
 pub struct PgStore {
     pool: PgPool,
     creation_request: Option<(String, JsonValue)>,
     batch_listener: Option<std::sync::Arc<tokio::sync::Mutex<BatchListener>>>,
+    result_listener: Option<std::sync::Arc<tokio::sync::Mutex<BatchListener>>>,
+    schemas: SchemaCache,
+    registered_schemas: RegisteredSchemas,
+    queue_encoder:
+        std::sync::Arc<std::sync::Mutex<crate::evaluation::accumulator_payload::QueueEncoder>>,
 }
 
 /// Claims and wakeups share one connection. PgListener only repairs connections
@@ -64,6 +79,10 @@ impl PgStore {
             pool,
             creation_request: None,
             batch_listener: None,
+            result_listener: None,
+            schemas: Default::default(),
+            registered_schemas: Default::default(),
+            queue_encoder: Default::default(),
         }
     }
 
@@ -83,6 +102,71 @@ impl PgStore {
         listener.connection(&self.pool).await.map_err(map_sqlx)?;
         self.batch_listener = Some(std::sync::Arc::new(tokio::sync::Mutex::new(listener)));
         Ok(self)
+    }
+
+    pub async fn listen_for_results(mut self, run_id: i32) -> Result<Self, StoreError> {
+        if self.pool.options().get_max_connections() < 2 {
+            return Ok(self);
+        }
+        let mut listener = BatchListener {
+            channel: format!("gammaboard_results_{run_id}"),
+            connection: None,
+        };
+        listener.connection(&self.pool).await.map_err(map_sqlx)?;
+        self.result_listener = Some(std::sync::Arc::new(tokio::sync::Mutex::new(listener)));
+        Ok(self)
+    }
+
+    async fn load_accumulator_schemas(
+        &self,
+        task: i64,
+        ids: Vec<String>,
+    ) -> Result<
+        std::collections::HashMap<
+            String,
+            std::sync::Arc<crate::evaluation::accumulator_payload::AccumulatorSchema>,
+        >,
+        StoreError,
+    > {
+        let mut ready = std::collections::HashMap::new();
+        let mut missing = std::collections::BTreeSet::new();
+        {
+            let cache = self.schemas.lock().await;
+            for id in ids {
+                if let Some(schema) = cache.get(&(task, id.clone())) {
+                    ready.insert(id, schema.clone());
+                } else {
+                    missing.insert(id);
+                }
+            }
+        }
+        if !missing.is_empty() {
+            let ids: Vec<_> = missing.into_iter().collect();
+            let rows:Vec<(String,Vec<u8>)>=sqlx::query_as("SELECT schema_id,payload FROM batch_accumulator_schemas WHERE task_id=$1 AND schema_id=ANY($2)")
+                .bind(task).bind(&ids).fetch_all(&self.pool).await?;
+            if rows.len() != ids.len() {
+                return Err(store_err("batch accumulator schema is missing"));
+            }
+            let decoded = tokio::task::spawn_blocking(move || {
+                rows.into_iter()
+                    .map(|(id, bytes)| {
+                        crate::evaluation::accumulator_payload::load_schema(&id, &bytes)
+                            .map(|schema| (id, std::sync::Arc::new(schema)))
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .await
+            .map_err(|e| store_err(format!("schema decoder: {e}")))??;
+            let mut cache = self.schemas.lock().await;
+            for (id, schema) in decoded {
+                if cache.len() >= 64 {
+                    cache.clear();
+                }
+                cache.insert((task, id.clone()), schema.clone());
+                ready.insert(id, schema);
+            }
+        }
+        Ok(ready)
     }
 
     pub async fn checkpoint_status(&self, run_id: i32) -> Result<JsonValue, StoreError> {
@@ -858,6 +942,22 @@ impl WorkQueueStore for PgStore {
         }
     }
 
+    async fn wait_for_completed(&self, _run_id: i32) -> Result<(), StoreError> {
+        if let Some(listener) = &self.result_listener {
+            let mut listener = listener.lock().await;
+            let result = listener
+                .connection(&self.pool)
+                .await
+                .map_err(map_sqlx)?
+                .try_recv()
+                .await;
+            listener.finish(result).map_err(map_sqlx)?;
+            Ok(())
+        } else {
+            std::future::pending().await
+        }
+    }
+
     async fn insert_batches(
         &self,
         run_id: i32,
@@ -928,6 +1028,7 @@ impl WorkQueueStore for PgStore {
         node_uuid: &str,
         claim_token: &str,
     ) -> Result<Option<BatchClaim>, StoreError> {
+        let _trace = crate::utils::pipeline_trace::Span::new("claim", 0, 0, 0);
         let claimed = if let Some(listener) = &self.batch_listener {
             let mut listener = listener.lock().await;
             let connection = listener.connection(&self.pool).await.map_err(map_sqlx)?;
@@ -941,12 +1042,16 @@ impl WorkQueueStore for PgStore {
         }
         .map_err(map_sqlx)?;
 
+        if let Some((id, task, _, batch)) = &claimed {
+            crate::utils::pipeline_trace::event("claimed", *task, *id, batch.samples.nr_samples);
+        }
         Ok(claimed.map(
             |(batch_id, task_id, requires_training_values, latent_batch)| BatchClaim {
                 batch_id,
                 claim_token: claim_token.to_owned(),
                 task_id,
                 requires_training_values,
+                allow_prefetch: latent_batch.allow_prefetch,
                 stratification: latent_batch.stratification,
                 accumulator: latent_batch.accumulator,
                 latent_batch: latent_batch.samples,
@@ -983,12 +1088,50 @@ impl WorkQueueStore for PgStore {
         result: &BatchResult,
         eval_time_ms: f64,
     ) -> Result<(), StoreError> {
+        self.submit_shared_batch_results(
+            batch_id,
+            node_uuid,
+            claim_token,
+            std::sync::Arc::new(result.clone()),
+            eval_time_ms,
+        )
+        .await
+    }
+
+    async fn submit_shared_batch_results(
+        &self,
+        batch_id: i64,
+        node_uuid: &str,
+        claim_token: &str,
+        result: std::sync::Arc<BatchResult>,
+        eval_time_ms: f64,
+    ) -> Result<(), StoreError> {
+        let encoder = self.queue_encoder.clone();
+        let encoded = tokio::task::spawn_blocking(move || {
+            let _trace = crate::utils::pipeline_trace::Span::new("result_encode", 0, batch_id, 0);
+            // Scientific validity is checked directly. Queue transport is binary;
+            // a full JSON encode/decode here would rebuild the histogram tree.
+            result
+                .validate_values()
+                .map_err(|e| store_err(e.to_string()))?;
+            let values = result
+                .feedback_to_bytes()
+                .map_err(|e| store_err(e.to_string()))?;
+            let accumulator = encoder.lock().unwrap().encode(&result.accumulator)?;
+            Ok::<_, StoreError>(queries::EncodedBatchResult {
+                values,
+                accumulator,
+            })
+        })
+        .await
+        .map_err(|e| store_err(format!("batch encoding worker: {e}")))??;
         queries::submit_batch_results(
             &self.pool,
             batch_id,
             node_uuid,
             claim_token,
-            result,
+            encoded,
+            &self.registered_schemas,
             eval_time_ms,
         )
         .await
@@ -1049,30 +1192,96 @@ impl WorkQueueStore for PgStore {
         )
         .await
         .map_err(map_sqlx)?;
-        let mut out = Vec::with_capacity(rows.len());
-        for row in rows {
-            let result =
-                BatchResult::feedback_from_bytes(row.values.as_deref(), &row.batch_observable)
-                    .map_err(|err| {
-                        store_err(format!(
-                            "failed to deserialize batch result payload for batch_id={}: {err}",
-                            row.batch_id
-                        ))
-                    })?;
-
-            out.push(CompletedBatch {
-                batch_id: row.batch_id,
-                task_id: row.task_id,
-                requires_training_values: row.requires_training_values,
-                batch_size: row.batch_size as usize,
-                result,
-                completed_at: row.completed_at,
-                total_eval_time_ms: row.total_eval_time_ms,
-            });
-        }
-
-        Ok(out)
+        let schemas = self
+            .load_accumulator_schemas(
+                task_id,
+                rows.iter()
+                    .filter_map(|r| r.accumulator.schema_id().map(str::to_owned))
+                    .collect(),
+            )
+            .await?;
+        let rows = rows
+            .into_iter()
+            .map(|mut row| {
+                if let Some(id) = row.accumulator.schema_id() {
+                    let schema = schemas[id].clone();
+                    row.accumulator.attach_schema(schema);
+                }
+                row
+            })
+            .collect::<Vec<_>>();
+        tokio::task::spawn_blocking(move || {
+            rows.into_iter()
+                .map(|row| {
+                    let feedback = BatchResult::decode_feedback(row.values.as_deref())
+                        .map_err(|e| store_err(e.to_string()))?;
+                    let result = BatchResult::new(feedback, row.accumulator.decode()?);
+                    result
+                        .validate_values()
+                        .map_err(|e| store_err(e.to_string()))?;
+                    Ok(CompletedBatch {
+                        batch_id: row.batch_id,
+                        task_id: row.task_id,
+                        requires_training_values: row.requires_training_values,
+                        batch_size: row.batch_size as usize,
+                        result,
+                        completed_at: row.completed_at,
+                        total_eval_time_ms: row.total_eval_time_ms,
+                        worker_uuid: row.worker_uuid,
+                    })
+                })
+                .collect()
+        })
+        .await
+        .map_err(|e| store_err(format!("batch decoding worker: {e}")))?
     }
+
+    async fn fetch_completed_window(
+        &self,
+        run_id: i32,
+        task_id: i64,
+        limit: usize,
+        after_batch_id: Option<i64>,
+        before_batch_id: i64,
+        cached_ids: &[i64],
+    ) -> Result<crate::core::CompletedWindow, StoreError> {
+        let mut window = queries::fetch_completed_window(
+            &self.pool,
+            run_id,
+            task_id,
+            limit,
+            after_batch_id,
+            before_batch_id,
+            cached_ids,
+        )
+        .await?;
+        let schemas = self
+            .load_accumulator_schemas(
+                task_id,
+                window
+                    .completed
+                    .iter()
+                    .filter_map(|r| r.accumulator.schema_id().map(str::to_owned))
+                    .collect(),
+            )
+            .await?;
+        for row in &mut window.completed {
+            if let Some(id) = row.accumulator.schema_id() {
+                let schema = schemas[id].clone();
+                row.accumulator.attach_schema(schema);
+            }
+        }
+        for row in &window.completed {
+            crate::utils::pipeline_trace::event(
+                "fetched",
+                row.task_id,
+                row.batch_id,
+                row.batch_size,
+            );
+        }
+        Ok(window)
+    }
+
     async fn cleanup_consumed_completed_batches(
         &self,
         run_id: i32,

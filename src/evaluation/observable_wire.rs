@@ -1,6 +1,8 @@
 //! Negotiated, lossless per-sample observable transport. Static layout is sent
 //! once; numerical rows remain unweighted until the host reducer consumes them.
-use crate::evaluation::observables::{HistogramBinSnapshot, ObservableSnapshotBundle};
+use crate::evaluation::observables::{
+    HistogramBinSnapshot, HistogramSnapshot, ObservableSnapshotBundle,
+};
 use crate::{EngineError, GammaLoopAccumulatorState, SampleOutput};
 use serde::{Deserialize, Serialize};
 
@@ -53,51 +55,120 @@ impl Encoder {
         if bundle.histograms.values().any(|h| h.sample_count != 1) {
             return Err(fail("observable bundle must describe exactly one sample"));
         }
-        let schema = GammaLoopAccumulatorState::cleared_bundle(bundle);
         match &self.schema {
-            Some(previous) if previous != &schema => {
+            Some(previous) if !same_layout(previous, bundle) => {
                 return Err(fail(
                     "observable schema changed; use JSON output for changing layouts",
                 ));
             }
-            None => self.schema = Some(schema),
+            None => self.schema = Some(GammaLoopAccumulatorState::cleared_bundle(bundle)),
             _ => {}
         }
-        for histogram in bundle.histograms.values() {
-            for count in [
-                histogram.statistics.in_range_entry_count,
-                histogram.statistics.nan_value_count,
-                histogram.statistics.mitigated_pair_count,
-            ] {
-                bytes.extend((count as u64).to_le_bytes());
+        append_statistics(bundle, bytes)
+    }
+}
+
+/// Compare the immutable fields without cloning and clearing every bin.
+pub(crate) fn same_layout(a: &ObservableSnapshotBundle, b: &ObservableSnapshotBundle) -> bool {
+    a.histograms.len() == b.histograms.len()
+        && a.histograms
+            .iter()
+            .zip(&b.histograms)
+            .all(|((name, a), (other, b))| name == other && same_histogram_layout(a, b))
+}
+
+fn same_bin_layout(a: &HistogramBinSnapshot, b: &HistogramBinSnapshot) -> bool {
+    let HistogramBinSnapshot {
+        x_min,
+        x_max,
+        bin_id,
+        label,
+        entry_count: _,
+        sum_weights: _,
+        sum_weights_squared: _,
+        mitigated_fill_count: _,
+    } = a;
+    x_min == &b.x_min && x_max == &b.x_max && bin_id == &b.bin_id && label == &b.label
+}
+
+fn same_histogram_layout(a: &HistogramSnapshot, b: &HistogramSnapshot) -> bool {
+    // Exhaustive destructuring makes upstream additions require an explicit decision.
+    let HistogramSnapshot {
+        kind,
+        title,
+        type_description,
+        phase,
+        value_transform,
+        supports_misbinning_mitigation,
+        x_min,
+        x_max,
+        sample_count: _,
+        log_x_axis,
+        log_y_axis,
+        discrete_min_bin_id,
+        discrete_ordering,
+        bins,
+        underflow_bin,
+        overflow_bin,
+        statistics: _,
+    } = a;
+    kind == &b.kind
+        && title == &b.title
+        && type_description == &b.type_description
+        && phase == &b.phase
+        && value_transform == &b.value_transform
+        && supports_misbinning_mitigation == &b.supports_misbinning_mitigation
+        && x_min == &b.x_min
+        && x_max == &b.x_max
+        && log_x_axis == &b.log_x_axis
+        && log_y_axis == &b.log_y_axis
+        && discrete_min_bin_id == &b.discrete_min_bin_id
+        && discrete_ordering == &b.discrete_ordering
+        && bins.len() == b.bins.len()
+        && bins.iter().zip(&b.bins).all(|(a, b)| same_bin_layout(a, b))
+        && same_bin_layout(underflow_bin, &b.underflow_bin)
+        && same_bin_layout(overflow_bin, &b.overflow_bin)
+}
+
+/// The queue codec stores sample counts separately; per-sample transport checks them above.
+pub(crate) fn append_statistics(
+    bundle: &ObservableSnapshotBundle,
+    bytes: &mut Vec<u8>,
+) -> Result<(), EngineError> {
+    for histogram in bundle.histograms.values() {
+        for count in [
+            histogram.statistics.in_range_entry_count,
+            histogram.statistics.nan_value_count,
+            histogram.statistics.mitigated_pair_count,
+        ] {
+            bytes.extend((count as u64).to_le_bytes());
+        }
+        let bins = histogram
+            .bins
+            .iter()
+            .chain([&histogram.underflow_bin, &histogram.overflow_bin]);
+        let populated_count = bins.clone().filter(|bin| populated(bin)).count();
+        bytes.extend(
+            u32::try_from(populated_count)
+                .map_err(|_| fail("too many observable bins"))?
+                .to_le_bytes(),
+        );
+        for (index, bin) in bins.enumerate().filter(|(_, bin)| populated(bin)) {
+            if !bin.sum_weights.is_finite() || !bin.sum_weights_squared.is_finite() {
+                return Err(fail("non-finite observable bin"));
             }
-            let bins = histogram
-                .bins
-                .iter()
-                .chain([&histogram.underflow_bin, &histogram.overflow_bin]);
-            let populated_count = bins.clone().filter(|bin| populated(bin)).count();
             bytes.extend(
-                u32::try_from(populated_count)
-                    .map_err(|_| fail("too many observable bins"))?
+                u32::try_from(index)
+                    .map_err(|_| fail("observable bin index overflow"))?
                     .to_le_bytes(),
             );
-            for (index, bin) in bins.enumerate().filter(|(_, bin)| populated(bin)) {
-                if !bin.sum_weights.is_finite() || !bin.sum_weights_squared.is_finite() {
-                    return Err(fail("non-finite observable bin"));
-                }
-                bytes.extend(
-                    u32::try_from(index)
-                        .map_err(|_| fail("observable bin index overflow"))?
-                        .to_le_bytes(),
-                );
-                bytes.extend((bin.entry_count as u64).to_le_bytes());
-                bytes.extend(bin.sum_weights.to_le_bytes());
-                bytes.extend(bin.sum_weights_squared.to_le_bytes());
-                bytes.extend((bin.mitigated_fill_count as u64).to_le_bytes());
-            }
+            bytes.extend((bin.entry_count as u64).to_le_bytes());
+            bytes.extend(bin.sum_weights.to_le_bytes());
+            bytes.extend(bin.sum_weights_squared.to_le_bytes());
+            bytes.extend((bin.mitigated_fill_count as u64).to_le_bytes());
         }
-        Ok(())
     }
+    Ok(())
 }
 
 fn populated(bin: &HistogramBinSnapshot) -> bool {
@@ -109,10 +180,16 @@ fn populated(bin: &HistogramBinSnapshot) -> bool {
 
 #[derive(Default)]
 pub struct Decoder {
-    schema: Option<ObservableSnapshotBundle>,
+    schema: Option<std::sync::Arc<ObservableSnapshotBundle>>,
 }
 
 impl Decoder {
+    /// The queue codec validates and caches immutable schemas once per task.
+    pub(crate) fn with_cached_schema(schema: std::sync::Arc<ObservableSnapshotBundle>) -> Self {
+        Self {
+            schema: Some(schema),
+        }
+    }
     pub fn decode(
         &mut self,
         response: ObservableResponse,
@@ -158,7 +235,7 @@ impl Decoder {
                     "observable schema must have zero counters and moments",
                 ));
             }
-            self.schema = Some(schema);
+            self.schema = Some(std::sync::Arc::new(schema));
         }
         Ok(())
     }
@@ -170,7 +247,7 @@ impl Decoder {
             .schema
             .as_ref()
             .ok_or_else(|| fail("missing observable schema"))?;
-        let mut bundle = schema.clone();
+        let mut bundle = schema.as_ref().clone();
         for histogram in bundle.histograms.values_mut() {
             histogram.sample_count = 1;
             histogram.statistics.in_range_entry_count = input.count()?;

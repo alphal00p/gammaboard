@@ -2,10 +2,12 @@
 use serde::{Deserialize, Deserializer};
 
 /// Fresh database schema; checkpoint and queue formats have independent versions.
-pub const DATABASE_MODEL_VERSION: u32 = 8;
+pub const DATABASE_MODEL_VERSION: u32 = 11;
 
 pub const MODEL_VERSION: u32 = 6;
 pub const PERFORMANCE_SCHEMA_VERSION: u32 = 2;
+/// Existing packets retain their original format and prefetch behaviour.
+pub(crate) const GUIDED_QUEUE_MAGIC: &[u8; 4] = b"GBQ\x05";
 pub(crate) const QUEUE_MAGIC: &[u8; 4] = b"GBQ\x04";
 
 pub(crate) fn deserialize_model_version<'de, D: Deserializer<'de>>(
@@ -37,6 +39,29 @@ mod tests {
         assert!(crate::core::EvaluationBatch::from_bytes(&bytes[QUEUE_MAGIC.len()..]).is_err());
         bytes[3] = 99;
         assert!(crate::core::EvaluationBatch::from_bytes(&bytes).is_err());
+    }
+
+    #[test]
+    fn guided_queue_packets_preserve_the_no_prefetch_flag_and_read_old_packets() {
+        use crate::{Batch, LatentBatch, Point};
+        let mut work =
+            LatentBatch::from_batch(&Batch::from_iter([Point::new(vec![0.5], vec![], 1.0)]))
+                .for_evaluation(crate::AccumulatorConfig::scalar());
+        let regular = work.to_bytes().unwrap();
+        assert!(regular.starts_with(QUEUE_MAGIC));
+        assert!(
+            crate::core::EvaluationBatch::from_bytes(&regular)
+                .unwrap()
+                .allow_prefetch
+        );
+        work.allow_prefetch = false;
+        let guided = work.to_bytes().unwrap();
+        assert!(guided.starts_with(GUIDED_QUEUE_MAGIC));
+        assert_eq!(
+            crate::core::EvaluationBatch::from_bytes(&guided).unwrap(),
+            work
+        );
+        assert_eq!(&guided[4..], &regular[4..]);
     }
 
     #[test]

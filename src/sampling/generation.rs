@@ -9,6 +9,8 @@ use std::collections::VecDeque;
 pub(crate) struct GenerationBuffer {
     pending: Option<BufferedDraw>,
     training_groups: VecDeque<TrainingGroup>,
+    #[serde(default)]
+    window_exhausted: bool,
     pub finished: bool,
 }
 
@@ -118,6 +120,9 @@ struct TrainingGroup {
 }
 
 impl GenerationBuffer {
+    pub fn waiting_for_feedback(&self) -> bool {
+        self.window_exhausted && !self.training_groups.is_empty() && !self.has_pending()
+    }
     pub fn has_pending(&self) -> bool {
         self.pending.is_some()
     }
@@ -146,6 +151,7 @@ impl GenerationBuffer {
         batch
             .validate_nr_samples()
             .map_err(|err| EngineError::engine(err.to_string()))?;
+        self.window_exhausted = training_remaining == Some(batch.nr_samples);
         self.pending = Some(BufferedDraw {
             batch,
             next_sample: 0,
@@ -249,7 +255,11 @@ impl GenerationBuffer {
         }
         group.feedback.append(values)?;
         if group.feedback.len() == group.samples {
-            Ok(Some(self.training_groups.pop_front().unwrap().feedback))
+            let feedback = self.training_groups.pop_front().unwrap().feedback;
+            if self.training_groups.is_empty() {
+                self.window_exhausted = false;
+            }
+            Ok(Some(feedback))
         } else {
             Ok(None)
         }

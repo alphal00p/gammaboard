@@ -91,6 +91,8 @@ pub struct NodeLaunchRequest {
 /// Runtime-owned work: a sample slice plus its resolved accumulator configuration.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EvaluationBatch {
+    /// Guided training packets must not reserve another packet while evaluating.
+    pub allow_prefetch: bool,
     pub stratification: Option<super::StratificationPlan>,
     pub samples: LatentBatch,
     pub accumulator: super::AccumulatorConfig,
@@ -108,7 +110,11 @@ impl EvaluationBatch {
         bytes: &mut Vec<u8>,
     ) -> Result<usize, crate::evaluation::BatchError> {
         let start = bytes.len();
-        bytes.extend_from_slice(crate::compatibility::QUEUE_MAGIC);
+        bytes.extend_from_slice(if self.allow_prefetch {
+            crate::compatibility::QUEUE_MAGIC
+        } else {
+            crate::compatibility::GUIDED_QUEUE_MAGIC
+        });
         bincode::serde::encode_into_std_write(
             &self.accumulator,
             bytes,
@@ -127,8 +133,10 @@ impl EvaluationBatch {
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, crate::evaluation::BatchError> {
+        let allow_prefetch = bytes.starts_with(crate::compatibility::QUEUE_MAGIC);
         let bytes = bytes
             .strip_prefix(crate::compatibility::QUEUE_MAGIC)
+            .or_else(|| bytes.strip_prefix(crate::compatibility::GUIDED_QUEUE_MAGIC))
             .ok_or_else(|| {
                 crate::evaluation::BatchError::layout(
                     "unsupported evaluation queue format; recreate the run with matching workers",
@@ -143,6 +151,7 @@ impl EvaluationBatch {
         let stratification = serde_json::from_str(&plan)
             .map_err(|e| crate::evaluation::BatchError::layout(e.to_string()))?;
         Ok(Self {
+            allow_prefetch,
             stratification,
             accumulator,
             samples: LatentBatch::from_bytes(&bytes[consumed + plan_bytes..])?,
@@ -152,6 +161,7 @@ impl EvaluationBatch {
 
 #[derive(Debug, Clone)]
 pub struct BatchClaim {
+    pub allow_prefetch: bool,
     pub stratification: Option<super::StratificationPlan>,
     pub batch_id: i64,
     pub claim_token: String,
@@ -170,6 +180,46 @@ pub struct CompletedBatch {
     pub result: BatchResult,
     pub completed_at: Option<DateTime<Utc>>,
     pub total_eval_time_ms: Option<f64>,
+    pub worker_uuid: Option<String>,
+}
+
+/// Feedback can be delivered before the accumulator has been decoded/merged.
+#[derive(Debug, Clone)]
+pub struct FetchedBatch {
+    pub batch_id: i64,
+    pub task_id: i64,
+    pub requires_training_values: bool,
+    pub batch_size: usize,
+    pub feedback: Option<crate::sampling::Feedback>,
+    pub accumulator: crate::evaluation::accumulator_payload::AccumulatorPayload,
+    pub completed_at: Option<DateTime<Utc>>,
+    pub total_eval_time_ms: Option<f64>,
+    pub worker_uuid: Option<String>,
+}
+
+impl From<CompletedBatch> for FetchedBatch {
+    fn from(batch: CompletedBatch) -> Self {
+        Self {
+            batch_id: batch.batch_id,
+            task_id: batch.task_id,
+            requires_training_values: batch.requires_training_values,
+            batch_size: batch.batch_size,
+            feedback: batch.result.feedback,
+            accumulator: crate::evaluation::accumulator_payload::AccumulatorPayload::Decoded(
+                Box::new(batch.result.accumulator),
+            ),
+            completed_at: batch.completed_at,
+            total_eval_time_ms: batch.total_eval_time_ms,
+            worker_uuid: batch.worker_uuid,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct CompletedWindow {
+    /// All IDs in the bounded queue window, including unfinished batches.
+    pub batch_ids: Vec<i64>,
+    pub completed: Vec<FetchedBatch>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default)]
@@ -437,8 +487,13 @@ pub struct SamplerQueueRuntimeMetrics {
     pub db_completed_batches: Option<i64>,
     pub local_pending_batches: usize,
     pub local_inflight_insert_tasks: usize,
+    /// Jobs may wait for a permit; this is the number holding transaction slots.
+    #[serde(default)]
+    pub active_insert_tasks: usize,
     pub local_inflight_insert_batches: usize,
     pub local_ready_processed_batches: usize,
+    #[serde(default)]
+    pub prefetched_completed_batches: usize,
     pub rolling: SamplerQueueRollingAverages,
 }
 
@@ -450,6 +505,8 @@ pub struct SamplerPerformanceMetrics {
     pub queue_config: crate::runners::SamplerQueueConfig,
     pub target_pending_batches: Option<usize>,
     pub buffered_generated_samples: usize,
+    #[serde(default)]
+    pub pending_accumulator_batches: usize,
     pub(crate) checkpoint_state: super::checkpoint::AccumulatorCheckpointState,
     pub produced_batches_total: i64,
     pub produced_samples_total: i64,

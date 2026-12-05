@@ -1,0 +1,6 @@
+{
+  "continuous_dims": 6,
+  "value_coordinate": 0,
+  "timing": {"per_sample_seconds": 0.0001},
+  "cpu_iterations_per_sample": 0
+}

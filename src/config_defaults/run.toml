@@ -16,6 +16,8 @@ io_threads = 1
 db_pool_size = 6
 
 [sampler_aggregator_runner_params.queue]
+training_scheduling = "auto"
+min_training_batch_eval_ms = 2.0
 # Amortize per-batch setup while keeping interactive training responsive.
 target_batch_eval_ms = 2000.0
 max_batch_size = 32_768

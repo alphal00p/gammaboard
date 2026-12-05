@@ -86,6 +86,10 @@ select integration/plot outputs through the task accumulator. Explicit descripto
 avoid starting a probe on the service host. See the [selected-output contract](protocol.md#selected-output-evaluator-contract)
 for validation, binary encoding, sidecar fields and discovery deployment constraints.
 
+Negotiated binary observable output reuses a layout and sends sparse per-sample
+updates. Completed-batch compression in the database is a separate step; see the
+[pipeline comparison](../docs/training-pipeline.md#5-evaluator-results-and-the-two-observable-encodings).
+
 Legacy classes implementing only `eval(xs_discrete, xs_continuous)` remain supported
 with explicit `domain` and `output`. `ObservableBatch` is a compatibility alias for
 `EvaluationBatch`. The preferred interface has one evaluation hook for every output.

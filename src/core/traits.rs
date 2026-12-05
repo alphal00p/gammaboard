@@ -191,6 +191,11 @@ pub trait WorkQueueStore: Send + Sync {
         std::future::pending().await
     }
 
+    /// Optional completion hints; bounded polling remains the recovery fallback.
+    async fn wait_for_completed(&self, _run_id: i32) -> Result<(), StoreError> {
+        std::future::pending().await
+    }
+
     async fn insert_batches(
         &self,
         run_id: i32,
@@ -236,6 +241,18 @@ pub trait WorkQueueStore: Send + Sync {
         result: &BatchResult,
         eval_time_ms: f64,
     ) -> Result<(), StoreError>;
+    /// Keep the evaluator's retry payload shared while preparing it off-thread.
+    async fn submit_shared_batch_results(
+        &self,
+        batch_id: i64,
+        node_uuid: &str,
+        claim_token: &str,
+        result: std::sync::Arc<BatchResult>,
+        eval_time_ms: f64,
+    ) -> Result<(), StoreError> {
+        self.submit_batch_results(batch_id, node_uuid, claim_token, &result, eval_time_ms)
+            .await
+    }
     async fn record_evaluator_performance_snapshot(
         &self,
         snapshot: &EvaluatorPerformanceSnapshot,
@@ -260,6 +277,34 @@ pub trait WorkQueueStore: Send + Sync {
         strict_ordering: bool,
         after_batch_id: Option<i64>,
     ) -> Result<Vec<CompletedBatch>, StoreError>;
+    /// Prefetch completed payloads beyond unfinished rows, retaining the ordered
+    /// IDs needed to advance a contiguous recovery cursor. Cached IDs must not
+    /// be transferred again. Stores without this optimization use the ordered path.
+    async fn fetch_completed_window(
+        &self,
+        run_id: i32,
+        task_id: i64,
+        limit: usize,
+        after_batch_id: Option<i64>,
+        before_batch_id: i64,
+        cached_ids: &[i64],
+    ) -> Result<super::CompletedWindow, StoreError> {
+        let batches = self
+            .fetch_completed_batches(run_id, task_id, limit, true, after_batch_id)
+            .await?;
+        let batches: Vec<_> = batches
+            .into_iter()
+            .take_while(|b| b.batch_id < before_batch_id)
+            .collect();
+        Ok(super::CompletedWindow {
+            batch_ids: batches.iter().map(|b| b.batch_id).collect(),
+            completed: batches
+                .into_iter()
+                .filter(|b| !cached_ids.contains(&b.batch_id))
+                .map(Into::into)
+                .collect(),
+        })
+    }
     async fn cleanup_consumed_completed_batches(
         &self,
         run_id: i32,
@@ -483,7 +528,7 @@ pub trait RuntimeLogStore: Send + Sync {
     async fn insert_runtime_log(&self, event: &RuntimeLogEvent) -> Result<(), StoreError>;
 }
 
-/// Read-only dashboard access.
+/// Read-only run, controller and dashboard access.
 #[async_trait]
 pub trait RunReadStore: Send + Sync {
     async fn health_check(&self) -> Result<(), StoreError>;
@@ -537,6 +582,13 @@ pub trait RunReadStore: Send + Sync {
             })
             .collect())
     }
+    /// Controller discovery needs identities, not dashboard summaries or queue counts.
+    async fn get_child_run_ids_for_task(
+        &self,
+        parent_run_id: i32,
+        parent_task_id: i64,
+        spawn_kind: &str,
+    ) -> Result<Vec<(String, i32)>, StoreError>;
     async fn get_task_output_snapshots(
         &self,
         run_id: i32,

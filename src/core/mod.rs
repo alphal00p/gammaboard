@@ -14,13 +14,14 @@ pub use batch_ids::next_batch_ids;
 pub use errors::{EngineError, EngineResultExt, StoreError, StoreResultExt};
 pub use models::{
     AssignmentTarget, BatchClaim, BatchFailOutcome, BatchQueueCounts, BatchStatus, CompletedBatch,
-    DerivedResultSnapshot, EstimateKind, EvaluationBatch, EvaluatorPerformanceMetrics,
-    EvaluatorPerformanceSnapshot, InsertBatchesMetrics, InsertBatchesOutcome, MeanEstimate,
-    MeasurementResult, NodeAssignmentUpdate, NodeCapabilities, NodeLaunchRequest, QueueBlocker,
-    RegisteredNode, ResultSourceRef, RollingMetricSnapshot, RunSampleProgress, RunStageSnapshot,
-    RuntimeLogEvent, SamplerAggregatorPerformanceSnapshot, SamplerPerformanceMetrics,
-    SamplerQueueRollingAverages, SamplerQueueRuntimeMetrics, SamplerWorkRollingAverages,
-    WorkerBusyMetrics, WorkerPerformanceSnapshot, WorkerReportContext, WorkerRole,
+    CompletedWindow, DerivedResultSnapshot, EstimateKind, EvaluationBatch,
+    EvaluatorPerformanceMetrics, EvaluatorPerformanceSnapshot, FetchedBatch, InsertBatchesMetrics,
+    InsertBatchesOutcome, MeanEstimate, MeasurementResult, NodeAssignmentUpdate, NodeCapabilities,
+    NodeLaunchRequest, QueueBlocker, RegisteredNode, ResultSourceRef, RollingMetricSnapshot,
+    RunSampleProgress, RunStageSnapshot, RuntimeLogEvent, SamplerAggregatorPerformanceSnapshot,
+    SamplerPerformanceMetrics, SamplerQueueRollingAverages, SamplerQueueRuntimeMetrics,
+    SamplerWorkRollingAverages, WorkerBusyMetrics, WorkerPerformanceSnapshot, WorkerReportContext,
+    WorkerRole,
 };
 pub use run_spec::{
     AccumulatorConfig, AccumulatorMomentConfig, BatchTransformConfig, CapabilityRequirements,

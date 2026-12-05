@@ -63,6 +63,21 @@ impl RunReadStore for PgStore {
         )
     }
 
+    async fn get_child_run_ids_for_task(
+        &self,
+        parent_run_id: i32,
+        parent_task_id: i64,
+        spawn_kind: &str,
+    ) -> Result<Vec<(String, i32)>, StoreError> {
+        Ok(queries::get_child_run_ids_for_task(
+            &self.pool,
+            parent_run_id,
+            parent_task_id,
+            spawn_kind,
+        )
+        .await?)
+    }
+
     async fn get_task_output_snapshots(
         &self,
         run_id: i32,

@@ -1,4 +1,5 @@
 pub mod accumulator;
+pub mod accumulator_payload;
 pub mod contract;
 #[cfg(feature = "gammaloop")]
 pub mod observables;
@@ -24,6 +25,7 @@ pub use batch::{
 pub use evaluator::gammaloop::TrainingProjection as ObservableTrainingProjection;
 pub use evaluator::{
     GammaLoopParams, ProcessEvaluatorParams, ProcessOutput, SymbolicaParams, UnitEvaluatorParams,
+    UnitObservablesParams,
 };
 mod reduction;
 pub use reduction::SampleOutput;

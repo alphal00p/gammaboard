@@ -154,7 +154,7 @@ where
             }
         }
         let claimed = self.ready_batch.take();
-        if claimed.is_some() {
+        if claimed.as_ref().is_some_and(|batch| batch.allow_prefetch) {
             self.maybe_start_prefetch(store, draining);
         }
         Ok(PopOutcome {
@@ -198,6 +198,11 @@ where
                     tokio::time::timeout(deadline, store.wait_for_work(run_id)).await
                 {
                     result?;
+                    // A hint should refill the background slot directly, even
+                    // while the node is busy publishing telemetry or finishing
+                    // its previous result. Keep the same idempotent claim token.
+                    let _io = busy.io();
+                    return store.claim_batch(run_id, &node_uuid, &token).await;
                 }
             }
             Ok(claimed)
@@ -255,7 +260,7 @@ struct Submission {
     batch_id: i64,
     task_id: i64,
     claim_token: String,
-    result: BatchResult,
+    result: Arc<BatchResult>,
     outcome: SubmitOutcome,
 }
 
@@ -325,11 +330,11 @@ where
             let _io = busy.io();
             let started = Instant::now();
             store
-                .submit_batch_results(
+                .submit_shared_batch_results(
                     submission.batch_id,
                     &node_uuid,
                     &submission.claim_token,
-                    &submission.result,
+                    submission.result.clone(),
                     submission.outcome.total_time_ms,
                 )
                 .await?;
@@ -750,7 +755,7 @@ where
             batch_id: active.claim.batch_id,
             task_id: active.claim.task_id,
             claim_token: active.claim.claim_token,
-            result: evaluated.result,
+            result: Arc::new(evaluated.result),
             outcome: SubmitOutcome {
                 processed_samples: evaluated.processed_samples,
                 total_time_ms: evaluated.total_time_ms,
@@ -766,10 +771,22 @@ where
     }
 
     fn evaluate_claim(&mut self, claimed: &BatchClaim) -> Result<EvaluatedBatch, FailedEvaluation> {
+        let _trace = crate::utils::pipeline_trace::Span::new(
+            "evaluate_claim",
+            claimed.task_id,
+            claimed.batch_id,
+            claimed.latent_batch.nr_samples,
+        );
         let _compute = self.busy.compute();
         let compute_started = Instant::now();
         let result = (|| -> Result<EvaluatedBatch, EvaluatorRunnerError> {
             crate::runners::activity::set("materializing");
+            let materialize_trace = crate::utils::pipeline_trace::Span::new(
+                "materialize",
+                claimed.task_id,
+                claimed.batch_id,
+                claimed.latent_batch.nr_samples,
+            );
             let materializer = self.materializer.as_mut().ok_or_else(|| {
                 StoreError::store(format!(
                     "evaluator task {} has no materializer",
@@ -806,6 +823,13 @@ where
                 ))
             })?;
             let materialization_time_ms = compute_started.elapsed().as_secs_f64() * 1000.0;
+            drop(materialize_trace);
+            let evaluate_trace = crate::utils::pipeline_trace::Span::new(
+                "evaluate",
+                claimed.task_id,
+                claimed.batch_id,
+                batch.len(),
+            );
             crate::runners::activity::set("evaluating");
             let started = Instant::now();
             let result = Self::call_with_panic_guard("evaluator.eval_batch", || {
@@ -821,6 +845,7 @@ where
                     .map_err(EvaluatorRunnerError::Engine)
             })?;
             let eval_time_ms = started.elapsed().as_secs_f64() * 1000.0;
+            drop(evaluate_trace);
             result.validate_for_batch(batch.len(), claimed.requires_training_values)?;
             Ok(EvaluatedBatch {
                 result,

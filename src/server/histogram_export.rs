@@ -41,7 +41,7 @@ pub(super) async fn export_campaign(
             continue;
         };
         let (published, _, _) =
-            crate::runners::controller_child::load_published_child_result(&state.store, run.run_id)
+            crate::runners::controller_child::load_published_child_result(&state.store, *run)
                 .await?;
         if request.include_children
             && let Some(bundle) = published

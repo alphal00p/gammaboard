@@ -9,6 +9,7 @@ pub mod parameter_grid;
 pub mod parameter_scan;
 pub(crate) mod process_memory;
 pub mod queue;
+mod ready_task;
 pub(crate) mod rolling_metric;
 pub mod sampler_aggregator;
 mod sampler_io;
@@ -36,3 +37,6 @@ pub(crate) fn role_db_pool_size(role: crate::core::WorkerRole, requested: u32) -
         },
     )
 }
+
+mod training_schedule;
+pub use training_schedule::TrainingScheduling;

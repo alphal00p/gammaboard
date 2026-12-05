@@ -101,7 +101,7 @@ performance_snapshot_interval_ms = 20
 [sampler_aggregator_runner_params.queue]
 fixed_batch_size = 17
 max_batch_size = 63
-max_generation_size = 1021
+max_generation_size = 8191
 max_batches_per_tick = 1
 completed_batch_fetch_limit = 2
 [[task_queue]]
@@ -114,7 +114,7 @@ accumulator = {{ config = "full_vector" }}
 kind = "process_sampler"
 command = [{python:?}, "-u", {fixture:?}]
 
-args = {{ training = {training}, window = 2047, offset = {offset} }}
+args = {{ training = {training}, window = 8191, offset = {offset} }}
 "#
         );
         std::fs::write(harness.artifacts.join("run.toml"), &config)?;
@@ -304,8 +304,9 @@ args = {{ training = {training}, window = 2047, offset = {offset} }}
             }
             Action::RestartFleet => {
                 // No orderly checkpoint: all new processes recover using the existing DB.
-                self.harness.stop_children().await;
                 for node in ["s", "e0", "e1"] {
+                    // Keep the control API alive; the CLI now uses it for resume.
+                    self.harness.kill_child(node).await?;
                     self.harness.expire_node(node).await?;
                 }
                 self.harness.start_nodes(&["s", "e0", "e1"]).await?;

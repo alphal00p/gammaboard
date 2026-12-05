@@ -40,11 +40,11 @@ async fn worker_lifecycle() -> anyhow::Result<()> {
         .get_output()
         .stdout
         .clone();
-    let nodes: Vec<gammaboard::core::RegisteredNode> = serde_json::from_slice(&listed)?;
+    let nodes: Vec<JsonValue> = serde_json::from_slice(&listed)?;
     assert_eq!(nodes.len(), 2);
-    assert!(nodes.iter().all(|node| node.pool_assignment.is_none()
-        && node.desired_assignment.is_none()
-        && node.current_assignment.is_none()));
+    assert!(nodes.iter().all(|node| node["pool_run_id"].is_null()
+        && node["desired_run_id"].is_null()
+        && node["current_run_id"].is_null()));
     harness
         .cli()
         .arg("run")

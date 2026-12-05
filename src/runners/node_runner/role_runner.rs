@@ -9,6 +9,9 @@ pub(super) trait RoleRunner {
     async fn tick(&mut self) -> Result<bool, StoreError>;
     async fn stop(&mut self) -> Result<(), StoreError>;
     fn min_tick_time(&self) -> Duration;
+    fn wake_notification(&self) -> Option<std::sync::Arc<tokio::sync::Notify>> {
+        None
+    }
 }
 
 #[async_trait(?Send)]
@@ -79,5 +82,9 @@ impl<S: crate::core::SamplerWorkerStore + Clone + Send + Sync + 'static> RoleRun
 
     fn min_tick_time(&self) -> Duration {
         Duration::from_millis(self.params().min_tick_time_ms)
+    }
+
+    fn wake_notification(&self) -> Option<std::sync::Arc<tokio::sync::Notify>> {
+        Some(SamplerAggregatorRunner::wake_notification(self))
     }
 }

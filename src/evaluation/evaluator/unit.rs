@@ -8,15 +8,24 @@ use crate::utils::synthetic_timing::{TimingModel, TimingStats};
 use crate::{AccumulatorConfig, EvalBatchOptions};
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "gammaloop")]
+#[path = "unit_observables.rs"]
+mod observables;
+
 /// Synthetic evaluator returning one, or a selected continuous coordinate.
 pub struct UnitEvaluator {
     domain: Domain,
     value_coordinate: Option<usize>,
     fail_on_batch_nrs: Vec<usize>,
     timing: TimingModel,
+    sample_cost: UnitSampleCost,
     cpu_iterations_per_sample: u64,
     eval_batches_total: usize,
     timing_stats: TimingStats,
+    observables: Option<UnitObservablesParams>,
+    observable_samples: u64,
+    #[cfg(feature = "gammaloop")]
+    observable_template: Option<crate::evaluation::observables::ObservableSnapshotBundle>,
 }
 
 impl UnitEvaluator {
@@ -26,22 +35,19 @@ impl UnitEvaluator {
             value_coordinate: None,
             fail_on_batch_nrs,
             timing,
+            sample_cost: UnitSampleCost::default(),
             cpu_iterations_per_sample: 0,
             eval_batches_total: 0,
             timing_stats: TimingStats::default(),
+            observables: None,
+            observable_samples: 0,
+            #[cfg(feature = "gammaloop")]
+            observable_template: None,
         }
     }
 
     pub fn from_params(params: UnitEvaluatorParams) -> Result<Self, EngineError> {
-        params.timing.validate()?;
-        if params
-            .value_coordinate
-            .is_some_and(|i| i >= params.continuous_dims)
-        {
-            return Err(EngineError::invalid_input(
-                "unit value_coordinate must be smaller than continuous_dims",
-            ));
-        }
+        params.validate()?;
         if params.fail_on_build {
             return Err(EngineError::build("unit evaluator injected build failure"));
         }
@@ -52,6 +58,8 @@ impl UnitEvaluator {
         );
         evaluator.cpu_iterations_per_sample = params.cpu_iterations_per_sample;
         evaluator.value_coordinate = params.value_coordinate;
+        evaluator.sample_cost = params.sample_cost;
+        evaluator.observables = params.observables;
         Ok(evaluator)
     }
 
@@ -76,8 +84,134 @@ pub struct UnitEvaluatorParams {
     pub fail_on_build: bool,
     #[serde(default)]
     pub timing: TimingModel,
+    /// Additional sample-keyed delay, invariant under batch splitting and assignment.
+    pub sample_cost: UnitSampleCost,
     /// Fixed arithmetic work, independent of clocks and worker count.
     pub cpu_iterations_per_sample: u64,
+    /// Synthetic histogram layout and per-sample occupancy. Requires gammaloop.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observables: Option<UnitObservablesParams>,
+}
+
+/// Reproducible stragglers keyed by sample coordinates, never batch number.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct UnitSampleCost {
+    pub slow_fraction: f64,
+    pub slow_seconds: f64,
+    pub seed: u64,
+}
+impl UnitSampleCost {
+    fn validate(&self) -> Result<(), EngineError> {
+        if !self.slow_fraction.is_finite()
+            || !(0.0..=1.0).contains(&self.slow_fraction)
+            || !self.slow_seconds.is_finite()
+            || !(0.0..=60.0).contains(&self.slow_seconds)
+        {
+            return Err(EngineError::invalid_input(
+                "sample_cost requires fraction in [0,1] and seconds in [0,60]",
+            ));
+        }
+        Ok(())
+    }
+    fn duration(&self, batch: &Batch) -> std::time::Duration {
+        if self.slow_fraction == 0.0 || self.slow_seconds == 0.0 {
+            return std::time::Duration::ZERO;
+        }
+        let count = batch
+            .points()
+            .iter()
+            .filter(|p| {
+                let mut key = self.seed ^ 0x9e3779b97f4a7c15u64;
+                for bits in p
+                    .continuous
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .chain(p.discrete.iter().map(|v| *v as u64))
+                {
+                    key ^= bits;
+                    key = (key ^ (key >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+                    key = (key ^ (key >> 27)).wrapping_mul(0x94d049bb133111eb);
+                    key ^= key >> 31;
+                }
+                ((key >> 11) as f64) / ((1u64 << 53) as f64) < self.slow_fraction
+            })
+            .count();
+        std::time::Duration::from_secs_f64(self.slow_seconds) * count as u32
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct UnitObservablesParams {
+    pub histograms: usize,
+    pub bins: usize,
+    pub filled_bins_per_sample: usize,
+    /// Vary the relative contributions to exercise less compressible payloads.
+    pub vary_weights: bool,
+    pub seed: u64,
+}
+
+impl Default for UnitObservablesParams {
+    fn default() -> Self {
+        Self {
+            histograms: 1,
+            bins: 64,
+            filled_bins_per_sample: 1,
+            vary_weights: false,
+            seed: 0,
+        }
+    }
+}
+
+impl UnitEvaluatorParams {
+    pub(crate) fn validate(&self) -> Result<(), EngineError> {
+        self.timing.validate()?;
+        self.sample_cost.validate()?;
+        if self
+            .value_coordinate
+            .is_some_and(|i| i >= self.continuous_dims)
+        {
+            return Err(EngineError::invalid_input(
+                "unit value_coordinate must be smaller than continuous_dims",
+            ));
+        }
+        if let Some(config) = &self.observables {
+            if config.histograms == 0
+                || config.bins == 0
+                || config.filled_bins_per_sample == 0
+                || config.filled_bins_per_sample > config.bins
+                || config
+                    .histograms
+                    .checked_mul(config.bins)
+                    .is_none_or(|n| n > 1_000_000)
+            {
+                return Err(EngineError::invalid_input(
+                    "unit observables require positive histogram/bin counts, 1 <= filled_bins_per_sample <= bins, and at most 1,000,000 total bins",
+                ));
+            }
+            #[cfg(not(feature = "gammaloop"))]
+            return Err(EngineError::build(
+                "unit observables require the gammaloop feature",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn descriptor(&self, domain: Domain) -> crate::EvaluatorDescriptor {
+        descriptor(domain, self.observables.is_some())
+    }
+}
+
+fn descriptor(domain: Domain, observables: bool) -> crate::EvaluatorDescriptor {
+    let components = if observables {
+        vec!["value".into(), "real".into(), "imag".into()]
+    } else {
+        vec!["value".into()]
+    };
+    let mut descriptor = crate::EvaluatorDescriptor::values(domain, components);
+    descriptor.observables = observables;
+    descriptor
 }
 
 impl Default for UnitEvaluatorParams {
@@ -89,22 +223,24 @@ impl Default for UnitEvaluatorParams {
             fail_on_batch_nrs: Vec::new(),
             fail_on_build: false,
             timing: TimingModel::default(),
+            sample_cost: UnitSampleCost::default(),
             cpu_iterations_per_sample: 0,
+            observables: None,
         }
     }
 }
 
 impl Evaluator for UnitEvaluator {
     fn metadata(&self) -> serde_json::Value {
-        serde_json::json!({"synthetic":true,"kind":"unit","timing":self.timing,"cpu_iterations_per_sample":self.cpu_iterations_per_sample,"value_coordinate":self.value_coordinate})
+        serde_json::json!({"synthetic":true,"kind":"unit","timing":self.timing,"sample_cost":self.sample_cost,"cpu_iterations_per_sample":self.cpu_iterations_per_sample,"value_coordinate":self.value_coordinate,"observables":self.observables})
     }
 
     fn diagnostics(&mut self) -> serde_json::Value {
-        serde_json::json!({"synthetic":true,"timing":self.timing_stats})
+        serde_json::json!({"synthetic":true,"timing":self.timing_stats,"observable_samples":self.observable_samples})
     }
 
     fn descriptor(&self) -> crate::EvaluatorDescriptor {
-        crate::EvaluatorDescriptor::values(self.domain.clone(), vec!["value".into()])
+        descriptor(self.domain.clone(), self.observables.is_some())
     }
 
     fn evaluate(
@@ -114,24 +250,38 @@ impl Evaluator for UnitEvaluator {
         emit: &mut dyn FnMut(crate::SampleOutput) -> Result<(), EngineError>,
     ) -> Result<(), EngineError> {
         request.validate(&self.descriptor())?;
-        for value in self.calculate_values(batch, &request.components)? {
-            emit(crate::SampleOutput::values(vec![value]))?;
+        #[cfg(feature = "gammaloop")]
+        if request.observables && self.observable_template.is_none() {
+            self.observable_template =
+                Some(observables::template(self.observables.as_ref().unwrap()));
+        }
+        for (_point, value) in batch.points().iter().zip(self.calculate_values(batch)?) {
+            #[allow(unused_mut)]
+            let mut output = crate::SampleOutput::values(
+                request
+                    .components
+                    .iter()
+                    .map(|component| if component == "imag" { 0.0 } else { value })
+                    .collect(),
+            );
+            #[cfg(feature = "gammaloop")]
+            if request.observables {
+                output.observables = Some(observables::sample(
+                    self.observable_template.as_ref().unwrap(),
+                    self.observables.as_ref().unwrap(),
+                    _point,
+                    value,
+                ));
+                self.observable_samples += 1;
+            }
+            emit(output)?;
         }
         Ok(())
     }
 }
 
 impl UnitEvaluator {
-    fn calculate_values(
-        &mut self,
-        batch: &Batch,
-        components: &[String],
-    ) -> Result<Vec<f64>, EngineError> {
-        if components != ["value".to_string()] {
-            return Err(EngineError::invalid_input(
-                "unit evaluator requires value component",
-            ));
-        }
+    fn calculate_values(&mut self, batch: &Batch) -> Result<Vec<f64>, EngineError> {
         self.eval_batches_total = self.eval_batches_total.saturating_add(1);
         if self.should_fail_on_batch(self.eval_batches_total) {
             return Err(EngineError::eval(format!(
@@ -157,6 +307,13 @@ impl UnitEvaluator {
             }
         }
         self.timing.wait(batch.len(), key, &mut self.timing_stats)?;
+        let extra = self.sample_cost.duration(batch);
+        if !extra.is_zero() {
+            let start = std::time::Instant::now();
+            std::thread::sleep(extra);
+            self.timing_stats.requested_seconds += extra.as_secs_f64();
+            self.timing_stats.actual_seconds += start.elapsed().as_secs_f64();
+        }
         cpu_work(self.cpu_iterations_per_sample, batch.len());
         let values = match self.value_coordinate {
             None => vec![1.0; batch.len()],
@@ -193,6 +350,165 @@ mod tests {
     use super::*;
     use crate::evaluation::EvaluatorBatch;
     use crate::evaluation::{Batch, Point};
+
+    #[test]
+    fn sample_cost_is_invariant_under_packetization() {
+        let cost = UnitSampleCost {
+            slow_fraction: 0.1,
+            slow_seconds: 0.001,
+            seed: 42,
+        };
+        let points: Vec<_> = (0..1000)
+            .map(|i| Point::new(vec![i as f64 / 1000.0], vec![], 1.0))
+            .collect();
+        let whole = cost.duration(&Batch::from_iter(points.clone()));
+        let split: std::time::Duration = points
+            .chunks(37)
+            .map(|p| cost.duration(&Batch::from_iter(p.to_vec())))
+            .sum();
+        assert_eq!(whole, split);
+        assert!(whole.as_millis() > 70 && whole.as_millis() < 130);
+        assert!(
+            UnitSampleCost {
+                slow_fraction: f64::NAN,
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn invalid_observable_workloads_are_rejected_during_discovery() {
+        for (histograms, bins, filled_bins_per_sample) in [
+            (0, 8, 1),
+            (1, 0, 1),
+            (1, 8, 0),
+            (1, 8, 9),
+            (1_000_001, 1, 1),
+        ] {
+            let config = crate::EvaluatorConfig::Unit {
+                params: UnitEvaluatorParams {
+                    observables: Some(UnitObservablesParams {
+                        histograms,
+                        bins,
+                        filled_bins_per_sample,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            };
+            assert!(config.resolve_descriptor().is_err());
+            assert!(config.build().is_err());
+        }
+        #[cfg(not(feature = "gammaloop"))]
+        assert!(
+            UnitEvaluator::from_params(UnitEvaluatorParams {
+                observables: Some(Default::default()),
+                ..Default::default()
+            })
+            .is_err()
+        );
+    }
+
+    #[cfg(feature = "gammaloop")]
+    #[test]
+    fn synthetic_observables_preserve_totals_occupancy_and_sample_identity() {
+        let batch = Batch::from_iter([
+            Point::new(vec![0.25], vec![], 2.0),
+            Point::new(vec![0.75], vec![], 3.0),
+        ]);
+        for vary_weights in [false, true] {
+            let config = UnitEvaluatorParams {
+                value_coordinate: Some(0),
+                observables: Some(UnitObservablesParams {
+                    histograms: 3,
+                    bins: 16,
+                    filled_bins_per_sample: 4,
+                    vary_weights,
+                    seed: 42,
+                }),
+                ..Default::default()
+            };
+            let mut evaluator = UnitEvaluator::from_params(config.clone()).unwrap();
+            let values = crate::EvaluationRequest::values(vec!["value".into()]);
+            evaluator
+                .evaluate(&batch, &values, &mut |sample| {
+                    assert!(sample.observables.is_none());
+                    Ok(())
+                })
+                .unwrap();
+            assert!(
+                evaluator.observable_template.is_none(),
+                "values-only must not construct histograms"
+            );
+            assert_eq!(evaluator.observable_samples, 0);
+            let request = evaluator
+                .descriptor()
+                .plan(&AccumulatorConfig::Gammaloop)
+                .unwrap();
+            let mut all = Vec::new();
+            evaluator
+                .evaluate(&batch, &request, &mut |sample| {
+                    for histogram in sample.observables.as_ref().unwrap().histograms.values() {
+                        assert_eq!(histogram.bins.len(), 16);
+                        assert_eq!(
+                            histogram.bins.iter().filter(|b| b.entry_count > 0).count(),
+                            4
+                        );
+                        assert_eq!(histogram.sample_count, 1);
+                        assert!(
+                            (histogram.bins.iter().map(|b| b.sum_weights).sum::<f64>()
+                                - sample.values[0])
+                                .abs()
+                                < 1e-14
+                        );
+                        for bin in &histogram.bins {
+                            assert_eq!(bin.sum_weights_squared, bin.sum_weights.powi(2));
+                        }
+                    }
+                    all.push(serde_json::to_value(sample).unwrap());
+                    Ok(())
+                })
+                .unwrap();
+            let mut split = Vec::new();
+            for point in batch.points().iter().rev() {
+                let mut fresh = UnitEvaluator::from_params(config.clone()).unwrap();
+                fresh
+                    .evaluate(&Batch::new(vec![point.clone()]), &request, &mut |sample| {
+                        split.push(serde_json::to_value(sample).unwrap());
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+            split.reverse();
+            assert_eq!(
+                all, split,
+                "histograms must be independent of batching and worker assignment"
+            );
+            let result = evaluator
+                .eval_batch(
+                    &batch,
+                    &AccumulatorConfig::Gammaloop,
+                    EvalBatchOptions {
+                        require_training_values: true,
+                        stratification: None,
+                    },
+                )
+                .unwrap();
+            assert_eq!(result.feedback.unwrap().values().as_ref(), &[0.5, 2.25]);
+            let AccumulatorState::Gammaloop(state) = result.accumulator else {
+                panic!()
+            };
+            for histogram in state.bundle.histograms.values() {
+                assert_eq!(histogram.sample_count, 2);
+                assert!(
+                    (histogram.bins.iter().map(|b| b.sum_weights).sum::<f64>() - 2.75).abs()
+                        < 1e-14
+                );
+            }
+        }
+    }
 
     #[test]
     fn coordinate_values_are_weighted_once_with_optional_feedback() {

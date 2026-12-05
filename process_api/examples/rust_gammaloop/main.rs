@@ -1,4 +1,5 @@
 //! A process boundary around the same evaluator used by the native backend.
+#[path = "../common/batch.rs"]
 mod batch;
 #[path = "../common/wire.rs"]
 mod wire;

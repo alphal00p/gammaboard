@@ -389,6 +389,8 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
                     .sampler_aggregator_runner_params
                     .db_pool_size,
             )
+            .await?
+            .listen_for_results(target.run_id)
             .await?;
         let worker = ActiveWorker::new(
             self.store.clone(),
