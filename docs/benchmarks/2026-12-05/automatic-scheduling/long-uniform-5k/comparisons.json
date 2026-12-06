@@ -1,0 +1,26 @@
+[
+  {
+    "case": "uniform-values-100us-w5000-native-update0",
+    "n": {
+      "automatic": 3,
+      "main": 3,
+      "regular": 3
+    },
+    "main_speedup": 1.554840091776843,
+    "main_time_change_pct": -35.684704472907036,
+    "main_paired_changes_pct": [
+      -35.20595683505087,
+      -36.13829793406552,
+      -35.70763857255896
+    ],
+    "main_window_change_pct": -35.996939550399766,
+    "regular_speedup": 0.9915184161586099,
+    "regular_time_change_pct": 0.8554136467025852,
+    "regular_paired_changes_pct": [
+      2.049271888613635,
+      1.186044632819283,
+      -0.6379133565540873
+    ],
+    "regular_window_change_pct": 0.7191425326304568
+  }
+]

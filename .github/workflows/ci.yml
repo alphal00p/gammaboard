@@ -59,6 +59,7 @@ jobs:
           cargo test --locked --lib server::resources::tests::bounded_task_history_preserves_totals_windows_and_checkpoint_recovery -- --ignored --exact
           cargo test --locked --lib stores::plot_history::tests::compact_history_covers_both_ends_and_resets_after_recovery -- --ignored --exact
           cargo test --locked --lib server::campaign::tests::campaign_views_read_existing_live_and_saved_children_without_new_snapshots -- --ignored --exact
+          cargo test --locked --lib stores::campaign_resources::tests::publications_during_cold_reduction_survive_acknowledgement -- --ignored --exact
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"

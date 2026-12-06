@@ -16,3 +16,5 @@ mod recovery;
 mod worker_resume;
 
 pub(crate) mod performance;
+
+pub(crate) mod campaign_resources;

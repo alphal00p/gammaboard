@@ -21,6 +21,7 @@ pub struct IntegrationCampaignRunner<S> {
     store: S,
     run_id: i32,
     task: RunTask,
+    cached_result: Option<crate::core::CampaignResultView>,
 }
 
 impl<S> IntegrationCampaignRunner<S> {
@@ -29,6 +30,7 @@ impl<S> IntegrationCampaignRunner<S> {
             store,
             run_id,
             task,
+            cached_result: None,
         }
     }
 }
@@ -91,12 +93,64 @@ where
             .map(|output| output.selected_child_run_ids.clone())
             .unwrap_or_default();
 
+        self.cached_result = self
+            .store
+            .campaign_result_view(self.run_id, self.task.id)
+            .await?;
+        let cached_children = self.cached_result.as_ref().map(|v| {
+            v.children
+                .iter()
+                .map(|c| (c.run_id, c))
+                .collect::<BTreeMap<_, _>>()
+        });
+        if let Some(cached) = &self.cached_result
+            && (cached.measurement != *measurement
+                || cached.children.len() != children.len()
+                || children.iter().any(|child| {
+                    by_label
+                        .get(&child.name)
+                        .and_then(|id| cached_children.as_ref().and_then(|rows| rows.get(id)))
+                        .is_none_or(|p| p.name != child.name || p.coefficient != child.coefficient)
+                }))
+        {
+            // Retry with the edited task before publishing mixed definitions.
+            return Ok(false);
+        }
         let mut states = Vec::with_capacity(children.len());
         let mut failure: Option<String> = None;
         for child in children {
             let run_id = *by_label
                 .get(&child.name)
                 .ok_or_else(|| StoreError::store("created campaign child is missing"))?;
+            if let Some(cache) = &cached_children {
+                let child = cache.get(&run_id).ok_or_else(|| {
+                    StoreError::store("campaign membership changed during publication")
+                })?;
+                states.push(ChildState {
+                    final_stage_ready: child.final_stage_ready,
+                    work_samples: child.work_samples,
+                    name: child.name.clone(),
+                    coefficient: child.coefficient,
+                    run_id,
+                    status: child.state.into(),
+                    task_state: child.state,
+                    result_source: child.result_source.clone().ok_or_else(|| {
+                        StoreError::store("campaign child has no publishing sample task")
+                    })?,
+                    accumulator: None,
+                    absolute_results: child.absolute_results.clone(),
+                    completed_samples_per_second: child.completed_samples_per_second,
+                    measurement: child
+                        .results
+                        .clone()
+                        .map(|results| TaskMeasurementOutput::Completed { results }),
+                    failure_reason: child
+                        .failure_reason
+                        .as_ref()
+                        .map(|s| format!("campaign child '{}' failed: {s}", child.name)),
+                });
+                continue;
+            }
             let (mut persisted, final_stage_ready, work_samples) =
                 load_published_child_result(&self.store, run_id).await?;
             let completed_samples_per_second =
@@ -135,6 +189,7 @@ where
                 task_state: persisted.task_state,
                 result_source: persisted.source,
                 accumulator: persisted.accumulator,
+                absolute_results: None,
                 completed_samples_per_second,
                 measurement: observed.measurement,
                 failure_reason: child_failure_reason,
@@ -193,7 +248,11 @@ where
         });
 
         let complete = states.iter().all(|child| child.results().is_some());
-        let combined_results = combine_measurements(&states);
+        let combined_results = self
+            .cached_result
+            .as_ref()
+            .map(|v| v.results.clone())
+            .unwrap_or_else(|| combine_measurements(&states));
         let combined_measurement = combined_results
             .clone()
             .map(|results| TaskMeasurementOutput::Completed { results });
@@ -439,6 +498,7 @@ where
 
     async fn persist_output(&self, output: &IntegrationCampaignOutput) -> Result<(), StoreError> {
         let mut output = output.clone();
+        output.result_resource_revision = self.cached_result.as_ref().map(|v| v.revision.clone());
         if let RunTaskSpec::IntegrationCampaign {
             allocation,
             stop_condition,
@@ -463,20 +523,27 @@ where
         previous: Option<&IntegrationCampaignOutput>,
     ) -> Result<Option<String>, StoreError> {
         let previous_id = previous.and_then(|output| output.result_snapshot_id.clone());
-        let unchanged = previous_id.is_some()
-            && previous.is_some_and(|output| {
-                output.children.len() == states.len()
-                    && output.children.iter().zip(states).all(|(old, new)| {
-                        old.child.result_source.as_ref() == Some(&new.result_source)
-                    })
-                    && match (output.combined_measurement.as_ref(), metrics) {
-                        (Some(TaskMeasurementOutput::Completed { results }), Some(metrics)) => {
-                            results == metrics
+        let unchanged = if let Some(cached) = &self.cached_result {
+            previous_id.is_some()
+                && previous.is_some_and(|p| {
+                    p.result_resource_revision.as_deref() == Some(&cached.revision)
+                })
+        } else {
+            previous_id.is_some()
+                && previous.is_some_and(|output| {
+                    output.children.len() == states.len()
+                        && output.children.iter().zip(states).all(|(old, new)| {
+                            old.child.result_source.as_ref() == Some(&new.result_source)
+                        })
+                        && match (output.combined_measurement.as_ref(), metrics) {
+                            (Some(TaskMeasurementOutput::Completed { results }), Some(metrics)) => {
+                                results == metrics
+                            }
+                            (None, None) => true,
+                            _ => false,
                         }
-                        (None, None) => true,
-                        _ => false,
-                    }
-            });
+                })
+        };
         if unchanged {
             return Ok(previous_id);
         }
@@ -490,7 +557,11 @@ where
                 )
             })
             .collect::<Vec<_>>();
-        let observables = combine_independent_observables(&observable_inputs);
+        let observables = self
+            .cached_result
+            .as_ref()
+            .map(|v| v.observables.clone())
+            .unwrap_or_else(|| combine_independent_observables(&observable_inputs));
         if metrics.is_none() && observables.is_none() {
             return Ok(None);
         }
@@ -547,6 +618,7 @@ struct ChildState {
     task_state: RunTaskState,
     result_source: crate::core::ResultSourceRef,
     accumulator: Option<crate::evaluation::AccumulatorState>,
+    absolute_results: Option<Vec<MeasurementResult>>,
     completed_samples_per_second: Option<f64>,
     measurement: Option<TaskMeasurementOutput>,
     failure_reason: Option<String>,
@@ -749,6 +821,7 @@ fn build_output(
 ) -> IntegrationCampaignOutput {
     let selected = selected.iter().copied().collect::<BTreeSet<_>>();
     IntegrationCampaignOutput {
+        result_resource_revision: None,
         contributing_children: states
             .iter()
             .filter(|child| child.results().is_some())
@@ -789,11 +862,13 @@ fn build_output(
                 score: child
                     .score(allocation.algorithm)
                     .filter(|score| score.is_finite()),
-                absolute_results: child.accumulator.as_ref().map(|accumulator| {
-                    crate::services::measurement::absolute_component_results(
-                        accumulator,
-                        child.results().unwrap_or_default(),
-                    )
+                absolute_results: child.absolute_results.clone().or_else(|| {
+                    child.accumulator.as_ref().map(|accumulator| {
+                        crate::services::measurement::absolute_component_results(
+                            accumulator,
+                            child.results().unwrap_or_default(),
+                        )
+                    })
                 }),
             })
             .collect(),
@@ -827,6 +902,7 @@ mod tests {
                 sample_count: samples,
             },
             accumulator: None,
+            absolute_results: None,
             completed_samples_per_second: Some(10.0),
             measurement: Some(TaskMeasurementOutput::Completed {
                 results: vec![MeasurementResult {

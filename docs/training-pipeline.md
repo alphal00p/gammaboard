@@ -1,8 +1,12 @@
-# Training pipeline: main versus the current branch
+# Training pipeline
 
 The branch reduces the work and waiting between a sampler draw and its feedback. It overlaps queue operations and accumulator preparation, sends compact results through PostgreSQL, and chooses evaluator packets that suit the cost of the integrand. Sampler state mutation remains serialized. Feedback, accumulated statistics and recovery checkpoints retain explicit ordering boundaries.
 
-This comparison uses `origin/main` at `36bd97a9`, fetched on 3 December 2026, and `codex/training-pipeline-performance`, including `aa7b0af2` and the subsequent working-tree changes. The relevant pipeline code on that main revision is identical to `f7f9328a`, where the branch started. Main's intervening FastSecDec reference integration does not change these paths.
+This is the current implementation reference. Comparisons labeled “Main” refer to
+the fixed baseline `36bd97a9`, before the changes consolidated in `9300922d`.
+They do not refer to a moving remote branch. Use the [packet source map](sampler-to-evaluator-pipeline.md)
+for the route through the code and [dashboard resources](dashboard-resources.md)
+for task performance, result publication and campaign caching.
 
 ## 1. What was already in main
 
@@ -46,7 +50,7 @@ flowchart LR
     G --> P[Evaluator packets]
     P --> I[Concurrent insert jobs]
     I --> Q[(PostgreSQL work queue)]
-    Q --> E[Evaluator claim and prefetch]
+    Q --> E[Evaluator claim; prefetch when allowed]
     E --> R[Materialize, transform, evaluate, reduce]
     R --> B[Encode and submit batch result]
     B --> Q
@@ -359,13 +363,13 @@ These are useful diagnostics: active versus waiting insertion jobs, prefetched c
 
 | Format | Main | Branch |
 |---|---|---|
-| Database model | 8 | 11, through sequential migrations |
+| Database model | 8 | 14, through sequential migrations |
 | Queue accumulator payload | JSON | JSON remains readable; new results use `GBAC` v1 |
 | Sampler/checkpoint envelope | 6 | 6 |
 | Sampler/evaluator process protocol | `gammaboard-jsonrpc-v10` | unchanged |
 | Selected-output evaluation binary | `gammaboard-evaluation-binary-v1` | unchanged |
 | Legacy observable binary | `gammaboard-observables-binary-v1` | unchanged |
-| Evaluator input queue envelope | `GBQ` v4 | unchanged |
+| Evaluator input queue envelope | `GBQ` v4 | v4 for normal packets; v5 disables input prefetch on guided packets |
 
 Histogram payloads still require the GammaLoop feature in the Rust host; scalar/vector paths retain minimal-build support. The migration files are preserved rather than rewritten, so previously recorded migration checksums remain meaningful. Format compatibility does not mean that mixed old/new workers should be used against a newly migrated database; the service and workers should use the same revision.
 
@@ -386,22 +390,28 @@ The public queue result accessor is retained as a thin wrapper around the normal
 
 The new malformed-frame regression first reproduced an accepted truncated zlib trailer, then passed with strict stream-end validation. The Python regression verifies both data round trips and that unchanged layouts are not deep-copied again. Historical benchmark instrumentation and fixed-worker routing remain in their separate artifacts, not in production or ordinary correctness tests.
 
-Validation of this consolidation on 3 December 2026: full, minimal and Symbolica-only builds pass Clippy and their workspace tests (467, 420 and 441 library tests respectively). All 69 PostgreSQL store tests, six cluster-store tests, two database-backed read-model tests, four full-feature process API tests and 44 end-to-end workflows pass. Recovery uses seeds 17, 41, 73 and 113 in training and inference. The Python SDK passes all 85 tests, including the nine new observable-cache cases. See the [full Rust log](../artifacts/validation/training-pipeline-consolidation-20261203/full-rust.log), [feature-matrix log](../artifacts/validation/training-pipeline-consolidation-20261203/features.log) and [Python log](../artifacts/validation/training-pipeline-consolidation-20261203/python.log).
+The [current validation record](validation/2026-12-06-branch-consolidation.md)
+records the CI rerun. Earlier results retain their dates and exact inputs in the
+[benchmark archive](benchmarks/README.md).
 
 ## 13. What the performance evidence establishes
 
-The [implementation and benchmark report](benchmarks/training-pipeline.md) records the initial run-82 diagnosis, the first implementation, follow-up changes, rejected prototypes and validation. The later [32-case automatic-batching comparison](../artifacts/benchmarks/training-matrix-auto-20261203-105119/comparison.md) covers both samplers, four workloads, inference and three training windows.
+The [automatic-scheduling comparison](benchmarks/automatic-scheduling-20261205.md)
+is the latest fixed-work evaluation of the packet policy. It compares frozen main,
+preceding-performance and automatic-selector builds using summed-function-map NLO
+replays, gg → HHH, Symbolica and synthetic controls. Inference and declared training
+windows are measured separately. Fixed inputs isolate the protocol; they do not
+measure adaptive neural-model or Havana optimization quality.
 
-The largest gains are in cheap work and short training windows. Native Symbolica training improved by 3.16–13.06× over the historical best; inference improved by 7.29× in the matching short case, with a longer run confirming the high rate. Those historical ratios are not all attributable to protocol changes: evaluator and sampler-callback timings also changed on the shared host.
+Results include regressions, longer controls and variability on the shared host.
+A timing ratio from one study cannot be attributed entirely to scheduling or
+combined with another study's ratio: baselines, integrands and host costs differ.
+Process-evaluator transport and process-sampler training are also distinct paths.
+Codec correctness does not establish a particular end-to-end compression speedup.
 
-A back-to-back full-output NLO Havana control on the same cores measured 615 → 740 samples/s for a 1,000-sample training window, with busy time rising from 76.2% to 94.4%. Its inference control measured 805 → 728 samples/s while evaluation time per sample rose by 12.2%. The latter is not evidence of an inference speedup. The reports retain both results and the earlier slower candidates.
-
-The matrix used native evaluators and an eager process **sampler**. It is not a benchmark of evaluator subprocess compression. Process-evaluator formats are covered by their codec and interoperability tests; the Python layout-cache consolidation has not been assigned an end-to-end speedup from that matrix.
-
-The throughput measurements predate this consolidation pass. The packet policy and valid wire representations are unchanged by the pass; its additions are layout reuse in Python, stricter malformed-frame rejection, test organization and a single normal result-handoff path. Correctness checks are rerun for the consolidated source rather than treating the old benchmark runs as tests of every subsequent edit.
-
-The subsequent counter-removal checks and database timings are recorded in [queue counts on demand](benchmarks/queue-counts-on-demand.md). The [synthetic evaluator kit](../benchmarks/synthetic/README.md) provides controlled latency, CPU work and histogram payloads for further isolation.
-
-The [focused follow-up](benchmarks/pipeline-iteration-20261204.md) records cap-aware partitioning, result-handoff timing, database submission and evaluator-wakeup comparisons, including rejected candidates.
-
-The [regression-fix follow-up](benchmarks/regression-fixes-20261204.md) compares the retained allocation rule directly with main, including the NLO cases that previously regressed.
+Use the [consolidated suite](../benchmarks/synthetic/README.md#consolidated-fixed-work-comparison)
+for new measurements and the [benchmark index](benchmarks/README.md) for the initial
+run-82 investigation, counter removal and rejected scheduling experiments. Task
+performance storage and campaign loading have their own
+[dashboard comparisons](../benchmarks/dashboard/README.md); those are request and
+controller measurements, not sampler/evaluator throughput results.

@@ -1,10 +1,13 @@
 # Task performance: bounded storage and loading measurements
 
+Historical model-13 measurement; campaign aggregation has since changed. See
+[campaign scaling](campaign-incremental-resources.md) and the current
+[resource guide](dashboard-resources.md).
+
 Measured on 2026-12-05. **Only the new implementation was rerun.** Main numbers
 come from the [previous matched comparison](dashboard-loading-measurements.md),
 using `origin/main` at `36bd97a9`. The new build uses
-`codex/training-pipeline-performance` at `9300922d` plus the current uncommitted
-implementation. Binary/source hashes and all 72 new responses are recorded under
+`codex/training-pipeline-performance` at `9300922d` plus the then-uncommitted implementation later included in `11d4b2a2`. Binary/source hashes and all 72 new responses are recorded under
 `artifacts/benchmarks/task-performance-20261205/`.
 
 ## Findings

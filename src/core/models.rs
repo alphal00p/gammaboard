@@ -336,6 +336,32 @@ pub struct ResultSourceRef {
     pub sample_count: i64,
 }
 
+/// Small per-child publication metadata retained for campaign scheduling and
+/// provenance. Large accumulators and histograms stay in the resource leaves.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CampaignPublication {
+    pub run_id: i32,
+    pub name: String,
+    pub coefficient: f64,
+    pub state: crate::core::RunTaskState,
+    pub failure_reason: Option<String>,
+    pub final_stage_ready: bool,
+    pub work_samples: i64,
+    pub result_source: Option<ResultSourceRef>,
+    pub results: Option<Vec<MeasurementResult>>,
+    pub absolute_results: Option<Vec<MeasurementResult>>,
+    pub completed_samples_per_second: Option<f64>,
+    pub observable_names: Vec<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CampaignResultView {
+    pub measurement: crate::core::TaskMeasurementSpec,
+    pub children: Vec<CampaignPublication>,
+    pub results: Option<Vec<MeasurementResult>>,
+    pub observables: Option<JsonValue>,
+    pub revision: String,
+}
+
 /// Scientific result materialized above accumulator state. Metrics remain
 /// small selector projections; observables contain normalized, directly
 /// composable values and uncertainties.

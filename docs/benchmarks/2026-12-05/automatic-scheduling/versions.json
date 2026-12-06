@@ -1,0 +1,17 @@
+{
+  "main": {
+    "commit": "9725cc337b98775b6e4596da35f82bd0f054d65a",
+    "binary_sha256": "11db76a5e850b3e96c0cfe3ec36dab51f205c1cb983f6a72cbb8fa765ca31984",
+    "manifest_sha256": "116e37d42e6ef9053e36190bada38d10ff366f5daf8a243551d64dabb5c8533a"
+  },
+  "regular": {
+    "commit": "cf423e10a66b5db9c89228debb116f998643cc52",
+    "binary_sha256": "29d15a61f9d2e179e5585882e3d8e9311e4a3e8f06171a01291b3992547ee0d3",
+    "manifest_sha256": "fc4b689c7f8c6e182ec55b5f5886a725c2641b37e5a0526e0f8677d0cd910419"
+  },
+  "automatic": {
+    "commit": "faf8dc73ae177d167854b24247238be328e535cf",
+    "binary_sha256": "0aee72199919f5a486066797435037e55b3a011de97dc7748ea2a4e8a8caf2af",
+    "manifest_sha256": "26b36be4f7ceee847437e87409833269bb66c57db468c932bd37732e1f889bd5"
+  }
+}

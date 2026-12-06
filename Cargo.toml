@@ -154,3 +154,12 @@ required-features = ["symbolica"]
 [[example]]
 name = "task_performance"
 path = "benchmarks/task_performance.rs"
+
+[[example]]
+name = "campaign_tick"
+path = "benchmarks/campaign_tick.rs"
+
+[[example]]
+name = "campaign_fixture"
+path = "benchmarks/campaign_fixture.rs"
+required-features = ["gammaloop"]

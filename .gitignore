@@ -164,3 +164,6 @@ vite.config.ts.timestamp-*
 
 /ops/slurm/local.toml
 /ops/slurm/slurm.toml
+
+# Local benchmark/validation runs; curated evidence lives in docs/benchmarks.
+/artifacts/

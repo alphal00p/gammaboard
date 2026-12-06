@@ -1,4 +1,7 @@
-"""HTTP dashboard read benchmark; only explicit, private target databases are mutated.
+"""Historical raw-report dashboard benchmark (source database model <= 12).
+
+For current synthetic fixtures use campaign_scaling.py. Only explicit, private
+target databases are mutated.
 
 The fixture export is a read-only repeatable-read snapshot of selected runs. Raw
 telemetry is retained; older result rows need only their compact plot payload.
@@ -25,6 +28,9 @@ def quoted(value):
 
 
 def export(args):
+    model = int(sql(args.source, "SELECT model_version FROM gammaboard_compatibility WHERE singleton=true").strip())
+    if model >= 13:
+        raise ValueError("this historical exporter requires retained raw reports (database model <= 12); model 13+ task performance cannot be reconstructed from those tables; use the current campaign_scaling.py fixture")
     root = args.output.resolve()
     root.mkdir(parents=True, exist_ok=True)
     children = json.loads(sql(args.source, f"SELECT json_agg(id ORDER BY id) FROM runs WHERE parent_run_id={args.campaign}"))

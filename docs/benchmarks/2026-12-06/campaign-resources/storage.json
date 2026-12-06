@@ -1,0 +1,26 @@
+{
+  "payload_by_kind": [
+    [
+      "diagnostics",
+      2395,
+      2434867
+    ],
+    [
+      "performance",
+      2395,
+      3719103
+    ],
+    [
+      "result",
+      2395,
+      14361023
+    ]
+  ],
+  "relation_bytes": {
+    "campaign_resource_settings": 32768,
+    "campaign_resource_definitions": 253952,
+    "campaign_resource_dirty": 2686976,
+    "campaign_resource_nodes": 25509888,
+    "campaign_resource_heads": 32768
+  }
+}

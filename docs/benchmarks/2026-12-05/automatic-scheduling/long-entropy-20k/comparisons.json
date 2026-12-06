@@ -1,0 +1,26 @@
+[
+  {
+    "case": "entropy-dense-100us-w20000-native-update0",
+    "n": {
+      "automatic": 3,
+      "main": 3,
+      "regular": 3
+    },
+    "main_speedup": 1.1880171694230406,
+    "main_time_change_pct": -15.82613233732565,
+    "main_paired_changes_pct": [
+      -15.280127422222911,
+      -15.848754989760415,
+      -16.349452705513745
+    ],
+    "main_window_change_pct": -16.024921670717507,
+    "regular_speedup": 0.9956826963402969,
+    "regular_time_change_pct": 0.43360235902176747,
+    "regular_paired_changes_pct": [
+      1.060965494120114,
+      0.5974882789004932,
+      -0.3562300573343169
+    ],
+    "regular_window_change_pct": 0.15359408735067248
+  }
+]

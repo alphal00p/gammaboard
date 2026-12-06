@@ -44,6 +44,14 @@ pub(super) async fn get(
     }
     let range = query.range();
     range.validate()?;
+    if query.section == "overview" {
+        return json_response(overview::load(&state.store, run, task, &range).await?);
+    }
+    if query.section == "diagnostics" {
+        return json_response(
+            diagnostics::load_resource(&state.store, run, task, query.group.as_deref()).await?,
+        );
+    }
     let task = load_run_task(&state.store, run, task).await?;
     if !matches!(task.task, RunTaskSpec::IntegrationCampaign { .. }) {
         return Err(ApiError::BadRequest(
@@ -58,17 +66,7 @@ pub(super) async fn get(
     if query.section == "settings" {
         return json_response(metadata(&state.store, run, &task).await?);
     }
-    let mut result = metadata(&state.store, run, &task).await?;
-    let response = if query.section == "diagnostics" {
-        diagnostics::load(&state.store, run, &task, query.group.as_deref()).await?
-    } else {
-        overview::load(&state.store, run, task.id, &range).await?
-    };
-    result
-        .as_object_mut()
-        .unwrap()
-        .extend(response.as_object().unwrap().clone());
-    json_response(result)
+    unreachable!("all campaign sections handled")
 }
 
 async fn metadata(store: &PgStore, run: i32, task: &RunTask) -> Result<Value, ApiError> {
@@ -352,16 +350,13 @@ mod tests {
                 .unwrap()["value"],
             6
         );
-        let before: Vec<(i32,chrono::DateTime<chrono::Utc>)> = sqlx::query_as("SELECT run_id,computed_at FROM dashboard_resources WHERE kind='diagnostic_child' AND run_id IN(SELECT id FROM runs WHERE parent_run_id=$1) ORDER BY run_id").bind(parent).fetch_all(store.pool()).await.unwrap();
+        assert_eq!(data["resource"]["refreshed_children"], 2);
         let cached = diagnostics::load(&store, parent, &task, None)
             .await
             .unwrap();
         assert_eq!(cached["updates"], data["updates"]);
-        let after: Vec<(i32,chrono::DateTime<chrono::Utc>)> = sqlx::query_as("SELECT run_id,computed_at FROM dashboard_resources WHERE kind='diagnostic_child' AND run_id IN(SELECT id FROM runs WHERE parent_run_id=$1) ORDER BY run_id").bind(parent).fetch_all(store.pool()).await.unwrap();
-        assert_eq!(
-            before, after,
-            "unchanged children must reuse their persisted numerical resources"
-        );
+        assert_eq!(cached["resource"]["revision"], data["resource"]["revision"]);
+        assert_eq!(cached["resource"]["refreshed_children"], 0);
         // Older tasks may omit default fields and retain only a bare persistent
         // observable snapshot. The view must still work without a controller rerun.
         sqlx::query("UPDATE run_tasks SET task=task-'publish_result' WHERE state='completed' AND run_id IN (SELECT id FROM runs WHERE parent_run_id=$1)").bind(parent).execute(store.pool()).await.unwrap();
@@ -394,6 +389,8 @@ mod tests {
             overview.iter().find(|e| e["key"] == "samples").unwrap()["value"],
             6
         );
+        assert!(overview.iter().any(|e| e["key"] == "memory_coverage"
+            && e["value"].as_str().is_some_and(|v| v.starts_with("0 / "))));
         let meta = metadata(&store, parent, &task).await.unwrap();
         assert_eq!(meta["children"].as_array().unwrap().len(), 2);
         assert_eq!(meta["children"][0]["tasks"][0]["name"], "infer");
@@ -403,6 +400,257 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(failed["updates"], legacy["updates"]);
+        // The scientific cache shares normalized inactive contributions while
+        // preserving coefficients, failed children, and exact sample counts.
+        sqlx::query("UPDATE runs SET current_observable=jsonb_set(current_observable,'{bundle,histograms}','{}') WHERE parent_run_id=$1 AND current_observable IS NOT NULL").bind(parent).execute(store.pool()).await.unwrap();
+        sqlx::query("UPDATE persisted_observable_snapshots s SET persisted_observable=jsonb_set(persisted_observable || '{\"kind\":\"gammaloop\"}','{bundle,histograms}','{}') FROM runs r WHERE r.id=s.run_id AND r.parent_run_id=$1").bind(parent).execute(store.pool()).await.unwrap();
+        let view = crate::stores::campaign_resources::results::view(store.pool(), parent, task.id)
+            .await
+            .unwrap();
+        assert_eq!(view.results.as_ref().unwrap()[0].value, 4.);
+        // A telemetry/state-only invalidation can update scheduling metadata,
+        // but must not manufacture another scientific result publication.
+        sqlx::query("UPDATE run_tasks SET state=state WHERE run_id IN (SELECT id FROM runs WHERE parent_run_id=$1)")
+            .bind(parent).execute(store.pool()).await.unwrap();
+        let same_science =
+            crate::stores::campaign_resources::results::view(store.pool(), parent, task.id)
+                .await
+                .unwrap();
+        assert_eq!(view.revision, same_science.revision);
+        assert_eq!(
+            view.children
+                .iter()
+                .filter(|c| c.state == crate::core::RunTaskState::Failed)
+                .count(),
+            1
+        );
+        let warm = crate::stores::campaign_resources::results::view(store.pool(), parent, task.id)
+            .await
+            .unwrap();
+        assert_eq!(view.revision, warm.revision);
+        diagnostics::load(&store, parent, &task, None)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE run_tasks SET task=jsonb_set(task,'{children,0,coefficient}','3') WHERE id=$1",
+        )
+        .bind(task.id)
+        .execute(store.pool())
+        .await
+        .unwrap();
+        let changed = diagnostics::load(&store, parent, &task, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            changed["resource"]["refreshed_children"], 1,
+            "a coefficient edit must not rebuild other children"
+        );
+        let view = crate::stores::campaign_resources::results::view(store.pool(), parent, task.id)
+            .await
+            .unwrap();
+        assert_eq!(view.results.as_ref().unwrap()[0].value, 7.);
+        let a: i32 =
+            sqlx::query_scalar("SELECT id FROM runs WHERE parent_run_id=$1 AND spawn_label='A'")
+                .bind(parent)
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        let a_task: i64 = sqlx::query_scalar("SELECT id FROM run_tasks WHERE run_id=$1")
+            .bind(a)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        let settings = crate::stores::campaign_resources::settings(store.pool(), parent, task.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let initial = super::super::resources::performance::campaign_mirror(
+            &store,
+            &settings,
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(initial.selected["rate"], 6.);
+        let mut tx = store.pool().begin().await.unwrap();
+        let saved = crate::stores::performance::checkpoint(&mut tx, a_task)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let mut metrics: Value = sqlx::query_scalar(
+            "SELECT state->'previous'->'metrics' FROM task_performance_workers WHERE task_id=$1",
+        )
+        .bind(a_task)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        metrics["completed_samples_total"] = json!(40);
+        metrics["busy"] = json!({"elapsed_seconds":20.,"compute_seconds":4.,"io_seconds":0.});
+        let report = crate::core::WorkerPerformanceSnapshot {
+            run_id: a,
+            node_name: "reused-worker".into(),
+            metrics: metrics.clone(),
+            rss_bytes: None,
+        };
+        crate::stores::performance::record_at(
+            store.pool(),
+            "sampler_aggregator",
+            &report,
+            chrono::DateTime::from_timestamp(120, 0),
+        )
+        .await
+        .unwrap();
+        let advanced = super::super::resources::performance::campaign_mirror(
+            &store,
+            &settings,
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(advanced.refreshed, 1);
+        assert_eq!(advanced.selected["rate"], 4.);
+        sqlx::query("INSERT INTO task_worker_cpu_time VALUES($1,'independent-cost',100)")
+            .bind(a_task)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let mut tx = store.pool().begin().await.unwrap();
+        crate::stores::performance::lock(&mut tx, a_task, true)
+            .await
+            .unwrap();
+        crate::stores::performance::restore(&mut tx, a_task, Some(saved))
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let restored = super::super::resources::performance::campaign_mirror(
+            &store,
+            &settings,
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(restored.selected["rate"], 6.);
+        assert_eq!(restored.totals.cpu_seconds, 100.);
+        crate::stores::performance::record_at(
+            store.pool(),
+            "sampler_aggregator",
+            &report,
+            chrono::DateTime::from_timestamp(130, 0),
+        )
+        .await
+        .unwrap();
+        let stale = super::super::resources::performance::campaign_mirror(
+            &store,
+            &settings,
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(stale.refreshed, 0);
+        assert_eq!(stale.revision, restored.revision);
+        // A newly reporting child moves the common window; the stopped child's
+        // frozen tail must disappear from recent activity but remain in All.
+        metrics["task_generation"] = json!(1);
+        metrics["epoch"] = json!("resumed");
+        metrics["busy"] = json!({"elapsed_seconds":0.,"compute_seconds":0.,"io_seconds":0.});
+        let mut resumed = crate::core::WorkerPerformanceSnapshot {
+            run_id: a,
+            node_name: "reused-worker".into(),
+            metrics,
+            rss_bytes: None,
+        };
+        crate::stores::performance::record_at(
+            store.pool(),
+            "sampler_aggregator",
+            &resumed,
+            chrono::DateTime::from_timestamp(990, 0),
+        )
+        .await
+        .unwrap();
+        resumed.metrics["completed_samples_total"] = json!(80);
+        resumed.metrics["busy"] =
+            json!({"elapsed_seconds":10.,"compute_seconds":2.,"io_seconds":0.});
+        crate::stores::performance::record_at(
+            store.pool(),
+            "sampler_aggregator",
+            &resumed,
+            chrono::DateTime::from_timestamp(1000, 0),
+        )
+        .await
+        .unwrap();
+        let range = performance_panels::history::RangeQuery {
+            window_seconds: Some(30.),
+            ..Default::default()
+        };
+        let recent =
+            super::super::resources::performance::campaign_mirror(&store, &settings, &range)
+                .await
+                .unwrap();
+        assert_eq!(recent.selected["reporting_children"], 1);
+        let ids: Vec<i32> =
+            sqlx::query_scalar("SELECT id FROM runs WHERE parent_run_id=$1 ORDER BY id")
+                .bind(parent)
+                .fetch_all(store.pool())
+                .await
+                .unwrap();
+        let reference = super::super::resources::performance::campaign_view(&store, &ids, &range)
+            .await
+            .unwrap()
+            .0
+            .campaign_measurements();
+        assert_eq!(recent.selected, reference);
+        let past_range = performance_panels::history::RangeQuery {
+            start_ms: Some(990_000),
+            end_ms: Some(995_000),
+            ..Default::default()
+        };
+        let past =
+            super::super::resources::performance::campaign_mirror(&store, &settings, &past_range)
+                .await
+                .unwrap();
+        let reference =
+            super::super::resources::performance::campaign_view(&store, &ids, &past_range)
+                .await
+                .unwrap()
+                .0
+                .campaign_measurements();
+        assert_eq!(past.selected, reference);
+        // Membership edits replace one leaf without leaving a duplicate behind.
+        sqlx::query("UPDATE run_tasks SET task=jsonb_set(task,'{children}',task->'children' || '[{\"name\":\"C\",\"coefficient\":0.5,\"run\":\"name=\\\"c\\\"\"}]') WHERE id=$1").bind(task.id).execute(store.pool()).await.unwrap();
+        let c:i32=sqlx::query_scalar("INSERT INTO runs(name,point_spec,integration_params,parent_run_id,parent_task_id,spawn_kind,spawn_label,nr_produced_samples,nr_completed_samples) VALUES('C','{}','{}',$1,$2,'integration_campaign','C',2,2) RETURNING id").bind(parent).bind(task.id).fetch_one(store.pool()).await.unwrap();
+        let sample = store.load_run_task(a_task).await.unwrap().unwrap().task;
+        let c_task = store
+            .append_run_tasks(
+                c,
+                &[RunTaskInput {
+                    name: Some("infer".into()),
+                    task: sample,
+                }],
+            )
+            .await
+            .unwrap()[0]
+            .id;
+        sqlx::query("UPDATE run_tasks SET state='completed',nr_produced_samples=2,nr_completed_samples=2 WHERE id=$1")
+            .bind(c_task)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO run_stage_snapshots(run_id,task_id,name,sequence_nr,queue_empty,observable_state,batch_transforms) SELECT $1,$2,'infer',0,true,current_observable,'[]' FROM runs WHERE id=$3").bind(c).bind(c_task).bind(a).execute(store.pool()).await.unwrap();
+        let view = crate::stores::campaign_resources::results::view(store.pool(), parent, task.id)
+            .await
+            .unwrap();
+        assert_eq!(view.results.as_ref().unwrap()[0].value, 8.5);
+        sqlx::query("UPDATE run_tasks SET task=jsonb_set(task,'{children}',(task->'children')-2) WHERE id=$1").bind(task.id).execute(store.pool()).await.unwrap();
+        sqlx::query("DELETE FROM runs WHERE id=$1")
+            .bind(c)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let view = crate::stores::campaign_resources::results::view(store.pool(), parent, task.id)
+            .await
+            .unwrap();
+        assert_eq!(view.results.as_ref().unwrap()[0].value, 7.);
+        assert_eq!(view.children.len(), 2);
         store.remove_run(parent).await.unwrap();
         sqlx::query("DELETE FROM nodes WHERE name='reused-worker'")
             .execute(store.pool())

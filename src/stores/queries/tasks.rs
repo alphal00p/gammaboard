@@ -169,6 +169,20 @@ async fn append_tasks_in_transaction(
     Ok(inserted)
 }
 
+/// Direct task rows for a campaign resource's repeatable-read snapshot.
+pub(crate) async fn list_leaf_tasks(
+    connection: &mut PgConnection,
+    run_id: i32,
+) -> Result<Vec<RunTask>, sqlx::Error> {
+    let rows = sqlx::query_as::<_, RunTaskRow>(&format!(
+        "SELECT {RUN_TASK_COLUMNS} FROM run_tasks WHERE run_id=$1 ORDER BY sequence_nr,id"
+    ))
+    .bind(run_id)
+    .fetch_all(connection)
+    .await?;
+    rows.into_iter().map(decode_task_row).collect()
+}
+
 pub(crate) async fn list_run_tasks(
     pool: &PgPool,
     run_id: i32,

@@ -44,8 +44,8 @@ window, NLO vector windows averaged **1,331.6 → 1,342.2 ms** and full-output
 windows **1,528.8 → 1,489.0 ms**. Startup alone therefore does not explain the
 final vector regression.
 
-Raw reports: [counterbalanced NLO pairs](/shared/codex-2/nfink/gammaboard/artifacts/benchmarks/guided-scheduling-20261204/balanced/report.md),
-[synthetic and inference guards](/shared/codex-2/nfink/gammaboard/artifacts/benchmarks/guided-scheduling-20261204/controls/report.md).
+Raw reports: [counterbalanced NLO pairs](../../artifacts/benchmarks/guided-scheduling-20261204/balanced/report.md),
+[synthetic and inference guards](../../artifacts/benchmarks/guided-scheduling-20261204/controls/report.md).
 
 ## What improved, despite the mixed task times
 
@@ -143,10 +143,10 @@ sizing are unchanged. There is no database schema or process API change.
 Environment switches select the experimental policies only in the frozen test
 executable; they are not production settings.
 
-- [Experimental Rust patch](/shared/codex-2/nfink/gammaboard/benchmarks/synthetic/guided-experiment.patch)
-- [Comparison runner](/shared/codex-2/nfink/gammaboard/benchmarks/synthetic/guided.py)
-- [Runner-order regression tests](/shared/codex-2/nfink/gammaboard/benchmarks/tests/test_guided.py)
-- [Current pipeline explanation](/shared/codex-2/nfink/gammaboard/docs/sampler-to-evaluator-pipeline.md)
+- [Experimental Rust patch](../../benchmarks/synthetic/guided-experiment.patch)
+- [Comparison runner](../../benchmarks/synthetic/guided.py)
+- [Runner-order regression tests](../../benchmarks/tests/test_guided.py)
+- [Current pipeline explanation](../sampler-to-evaluator-pipeline.md)
 
 ## Screening and the ordering correction
 
@@ -175,9 +175,9 @@ corrected ordering. No completed trial was discarded as an outlier. The original
 driver is preserved with the frozen executable; the corrected driver and its
 hashes are recorded separately.
 
-Evidence: [screen](/shared/codex-2/nfink/gammaboard/artifacts/benchmarks/guided-scheduling-20261204/screen/report.md),
-[four-arm confirmation](/shared/codex-2/nfink/gammaboard/artifacts/benchmarks/guided-scheduling-20261204/confirmation/report.md),
-[aggregated measurements](/shared/codex-2/nfink/gammaboard/artifacts/benchmarks/guided-scheduling-20261204/analysis.json).
+Evidence: [screen](../../artifacts/benchmarks/guided-scheduling-20261204/screen/report.md),
+[four-arm confirmation](../../artifacts/benchmarks/guided-scheduling-20261204/confirmation/report.md),
+[aggregated measurements](../../artifacts/benchmarks/guided-scheduling-20261204/analysis.json).
 
 ## Scope and validation
 
@@ -209,9 +209,9 @@ Validation passed:
 All private instances stopped. The live 8081/5401 instance remained running.
 Nothing was pushed or deployed.
 
-[Combined verification](/shared/codex-2/nfink/gammaboard/artifacts/benchmarks/guided-scheduling-20261204/verification.json),
-[input integrity](/shared/codex-2/nfink/gammaboard/artifacts/benchmarks/guided-scheduling-20261204/integrity.json),
-[frozen build manifest](/shared/codex-2/nfink/gammaboard/artifacts/benchmarks/guided-scheduling-20261204/inputs/experiment/manifest.json).
+[Combined verification](../../artifacts/benchmarks/guided-scheduling-20261204/verification.json),
+[input integrity](../../artifacts/benchmarks/guided-scheduling-20261204/integrity.json),
+[frozen build manifest](../../artifacts/benchmarks/guided-scheduling-20261204/inputs/experiment/manifest.json).
 
 ## Recommendation
 
@@ -227,6 +227,6 @@ current 2 ms useful-work floor is sufficient. Gating would avoid the cheap-case
 regressions; it would not by itself resolve the NLO vector regression. A focused
 comparison is needed before replacing the retained implementation.
 
-The [5% window-relative floor follow-up](/shared/codex-2/nfink/gammaboard/docs/benchmarks/guided-floor-20261204.md)
+The [5% window-relative floor follow-up](guided-floor-20261204.md)
 tests a minimum based on a worker's share of the full training window. It removes
 the single-sample tail but does not improve NLO task time in those comparisons.

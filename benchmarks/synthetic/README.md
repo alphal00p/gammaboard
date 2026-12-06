@@ -121,6 +121,63 @@ worker. Network fault injection and complete before/after-codec byte accounting
 remain separate work. Host-monotonic trace times can be compared within these
 single-host trials; do not subtract unsynchronized clocks across remote workers.
 
+## Consolidated fixed-work comparison
+
+`consolidated` combines the real-integrand replays, synthetic protocol controls,
+and automatic-selector tests. It runs inference and declared feedback windows
+without sampler adaptation. Native unit cases retain their deterministic sampler;
+real integrands and changing-cost cases use `fixed_sampler.py`, which can repeat
+a frozen stream and restore partial draws without changing point order or weights.
+
+Prepare fixtures with `prepare_consolidated --help`. Supply an existing NLO
+capture, a gg → HHH run card, the `capture_replay` executable and the process SDK's
+Python interpreter. NLO uses `SummedFunctionMap`; the generated libraries must
+already exist. The capture example accepts `--uniform` and `--components` for
+untrained proposals. Prepare from an unrestricted shell or pass 22 physical CPUs
+explicitly. The fixture manifest hashes states, streams and external scripts.
+
+Build each desired revision with identical release/features/compiler settings.
+`freeze_versions ROOT --version NAME REPOSITORY RELEASE_DIRECTORY` copies the
+executable, client, process evaluator, migrations and source archive. Repeat
+`--version` for `main`, `regular` and `automatic`. It rejects dirty tracked sources
+and executable revision mismatches. Set `GAMMABOARD_GIT_REVISION` to the verified
+source commit when building detached worktrees if their Git metadata is not
+observed by Cargo's build-script cache.
+
+```sh
+python -m benchmarks.synthetic.consolidated OUTPUT --plan-only
+python -m benchmarks.synthetic.consolidated OUTPUT --name comparison --repeats 3
+```
+
+`--group core|regression|selector` and `--filter TEXT` select subsets. Use a fresh
+cohort name when inputs change. Three repetitions rotate version positions for
+each case. Forced-policy controls use
+`--arms automatic:regular,automatic:guided,automatic` on a selected subset.
+`--sample-multiplier N` extends the fixed sample budget for longer controls while
+preserving windows, packet caps, seeds and inputs; give these a separate cohort name.
+
+After a complete cohort, validate and summarize its saved measurements without
+running the workloads again:
+
+```sh
+python -m benchmarks.synthetic.analyze OUTPUT/comparison
+python -m benchmarks.synthetic.report_tables OUTPUT
+```
+
+`analyze --partial` reports incomplete work explicitly; use the default for a final
+comparison. `report_tables` expects the complete primary `comparison` cohort and
+also includes any saved `forced-*` and known longer controls. For a filtered cohort,
+use its own `report.md` and `analysis.json`. The helpers are tracked modules; they
+no longer need scripts copied from an old artifacts directory.
+
+Every trial owns a fresh private instance. Results include task and true training
+window timing, packet traces, policy decisions and worker/process-tree CPU with
+coverage. Partial draws are grouped into complete training windows. Validation
+checks exact counts, component moments, normal/underflow/overflow histogram
+moments, mitigation counters, frozen references and feedback completion. Repeated
+input streams are a protocol fixture, not independent samples for convergence
+studies. Actual adaptive Havana/neural training is outside this suite.
+
 ## Earlier full-pipeline matrix
 
 Use the consolidated suite below for new scheduling comparisons. These older
@@ -190,46 +247,3 @@ comparison; `--workers`, `--windows`, `--name` and `--trace` select a separate
 cohort. The runner freezes the replay script and checks the input hash. Vector
 output keeps its default two moments; full output keeps four. Shared moments are
 compared across modes and the real sum is checked against the capture.
-
-## Consolidated fixed-work comparison
-
-`consolidated` combines the real-integrand replays, synthetic protocol controls,
-and automatic-selector tests. It runs inference and declared feedback windows
-without sampler adaptation. Native unit cases retain their deterministic sampler;
-real integrands and changing-cost cases use `fixed_sampler.py`, which can repeat
-a frozen stream and restore partial draws without changing point order or weights.
-
-Prepare fixtures with `prepare_consolidated --help`. Supply an existing NLO
-capture, a gg → HHH run card, the `capture_replay` executable and the process SDK's
-Python interpreter. NLO uses `SummedFunctionMap`; the generated libraries must
-already exist. The capture example accepts `--uniform` and `--components` for
-untrained proposals. Prepare from an unrestricted shell or pass 22 physical CPUs
-explicitly. The fixture manifest hashes states, streams and external scripts.
-
-Build each desired revision with identical release/features/compiler settings.
-`freeze_versions ROOT --version NAME REPOSITORY RELEASE_DIRECTORY` copies the
-executable, client, process evaluator, migrations and source archive. Repeat
-`--version` for `main`, `regular` and `automatic`. It rejects dirty tracked sources
-and executable revision mismatches. Set `GAMMABOARD_GIT_REVISION` to the verified
-source commit when building detached worktrees if their Git metadata is not
-observed by Cargo's build-script cache.
-
-```sh
-python -m benchmarks.synthetic.consolidated OUTPUT --plan-only
-python -m benchmarks.synthetic.consolidated OUTPUT --name comparison --repeats 3
-```
-
-`--group core|regression|selector` and `--filter TEXT` select subsets. Use a fresh
-cohort name when inputs change. Three repetitions rotate version positions for
-each case. Forced-policy controls use
-`--arms automatic:regular,automatic:guided,automatic` on a selected subset.
-`--sample-multiplier N` extends the fixed sample budget for longer controls while
-preserving windows, packet caps, seeds and inputs; give these a separate cohort name.
-
-Every trial owns a fresh private instance. Results include task and true training
-window timing, packet traces, policy decisions and worker/process-tree CPU with
-coverage. Partial draws are grouped into complete training windows. Validation
-checks exact counts, component moments, normal/underflow/overflow histogram
-moments, mitigation counters, frozen references and feedback completion. Repeated
-input streams are a protocol fixture, not independent samples for convergence
-studies. Actual adaptive Havana/neural training is outside this suite.

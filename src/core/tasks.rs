@@ -1809,6 +1809,8 @@ pub struct IntegrationCampaignChildOutput {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IntegrationCampaignOutput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_resource_revision: Option<String>,
     #[serde(default)]
     pub contributing_children: usize,
     /// Settings used for the last successful assignment check. A changed value

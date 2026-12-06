@@ -1,7 +1,9 @@
 # Dashboard loading: main versus persistent resources
 
 Historical comparison retained as the baseline. See the subsequent
-[task-performance measurements](task-performance-measurements.md) for the current implementation.
+[task-performance measurements](task-performance-measurements.md) and
+[campaign scaling measurements](campaign-incremental-resources.md) for subsequent changes.
+The [resource guide](dashboard-resources.md) describes current behavior.
 
 Measured on 2026-12-05. The comparison uses `origin/main` at `36bd97a9` and
 `codex/training-pipeline-performance` at `9300922d` with the uncommitted dashboard

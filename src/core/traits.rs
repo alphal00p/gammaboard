@@ -412,6 +412,16 @@ pub enum TaskQueueChange {
 
 #[async_trait]
 pub trait RunTaskStore: Send + Sync {
+    /// Optional durable, incremental campaign publication reduction. The default
+    /// keeps non-database store implementations on the direct reference path.
+    async fn campaign_result_view(
+        &self,
+        _run: i32,
+        _task: i64,
+    ) -> Result<Option<crate::core::CampaignResultView>, StoreError> {
+        Ok(None)
+    }
+
     async fn maintain_campaign_controls(&self) -> Result<(), StoreError> {
         Ok(())
     }

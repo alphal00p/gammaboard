@@ -1,0 +1,24 @@
+[
+  {
+    "case": "symbolica-values-0us-inference-native-update0",
+    "n": {
+      "automatic": 3,
+      "main": 3,
+      "regular": 3
+    },
+    "main_speedup": 0.8807450713556373,
+    "main_time_change_pct": 13.540232301363474,
+    "main_paired_changes_pct": [
+      -12.930533164297199,
+      51.557317747874755,
+      10.503927415145874
+    ],
+    "regular_speedup": 0.8592948019303275,
+    "regular_time_change_pct": 16.37449659343815,
+    "regular_paired_changes_pct": [
+      -8.041965597231648,
+      39.297023808601786,
+      22.31451039473964
+    ]
+  }
+]

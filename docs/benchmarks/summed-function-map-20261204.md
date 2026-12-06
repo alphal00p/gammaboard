@@ -160,8 +160,8 @@ the mitigation path; it does not establish its underlying bug. No GammaLoop
 tracing or code modification was performed. The main timing cohort retains the
 original mitigation settings.
 
-[Original bin differences](/shared/codex-2/nfink/gammaboard/artifacts/benchmarks/guided-floor-20261204/evaluator-methods/histogram-mismatches.json),
-[mitigation-disabled check](/shared/codex-2/nfink/gammaboard/artifacts/benchmarks/guided-floor-20261204/misbinning-diagnostic/verification.json).
+[Original bin differences](../../artifacts/benchmarks/guided-floor-20261204/evaluator-methods/histogram-mismatches.json),
+[mitigation-disabled check](../../artifacts/benchmarks/guided-floor-20261204/misbinning-diagnostic/verification.json).
 
 ## Validation and artifacts
 
@@ -194,10 +194,10 @@ The same frozen experimental executable was already built and validated in the
 [5% floor study](guided-floor-20261204.md). This pass changed the comparison
 harness and documentation, not production defaults or deployment cards.
 
-[Detailed measurements](/shared/codex-2/nfink/gammaboard/artifacts/benchmarks/guided-floor-20261204/evaluator-methods/report.md),
-[aggregated timing data](/shared/codex-2/nfink/gammaboard/artifacts/benchmarks/guided-floor-20261204/evaluator-methods/analysis.json),
-[validation results](/shared/codex-2/nfink/gammaboard/artifacts/benchmarks/guided-floor-20261204/evaluator-methods/verification.json),
-[input integrity and cleanup](/shared/codex-2/nfink/gammaboard/artifacts/benchmarks/guided-floor-20261204/evaluator-methods-integrity.json).
+[Detailed measurements](../../artifacts/benchmarks/guided-floor-20261204/evaluator-methods/report.md),
+[aggregated timing data](../../artifacts/benchmarks/guided-floor-20261204/evaluator-methods/analysis.json),
+[validation results](../../artifacts/benchmarks/guided-floor-20261204/evaluator-methods/verification.json),
+[input integrity and cleanup](../../artifacts/benchmarks/guided-floor-20261204/evaluator-methods-integrity.json).
 
 For another cohort with the same frozen inputs and environment:
 

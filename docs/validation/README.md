@@ -19,6 +19,8 @@ Numerical results and historical method/field names are preserved as recorded.
 
 ## Deployment, controllers and example validation
 
+- [Current branch consolidation — 2026-12-06](2026-12-06-branch-consolidation.md)
+
 - [Consolidation validation and risk assessment — 2026-10-15](2026-10-15-consolidation.md)
 - [Ops consolidation validation — 2026-10-15](2026-10-15-ops.md)
 - [Campaign concurrency — 2026-10-29](2026-10-29-campaign-concurrency.md)
@@ -28,5 +30,5 @@ Numerical results and historical method/field names are preserved as recorded.
 ## Benchmark records
 
 - [Stratification A/B experiments](../../benchmarks/stratification/README.md)
-- [Recorded throughput and overhead measurements](../benchmarks/)
+- [Recorded throughput and overhead measurements](../benchmarks/README.md)
 - [Running current benchmarks](../benchmarking.md)

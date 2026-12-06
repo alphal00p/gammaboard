@@ -316,8 +316,10 @@ Raw artifacts live under
 `versions.json`, `fixture-manifest.json`, each cohort's `inputs.json`,
 `expected-cohort.json`, `report.md`, `analysis.json`, `verification.json`, and each
 trial's measurement, results, process-usage, traces and cleanup record. The source
-and binaries are retained under `inputs/versions/`. `analyze.py` and
-`report_tables.py` reproduce the derived tables. Earlier findings remain in the
+and binaries are retained under `inputs/versions/`. The tracked `benchmarks.synthetic.analyze` and
+`benchmarks.synthetic.report_tables` modules reproduce the derived tables.
+Compact summaries are retained in
+[`2026-12-05/automatic-scheduling`](2026-12-05/automatic-scheduling/README.md). Earlier findings remain in the
 [regression report](regression-fixes-20261204.md) and
 [guided-scheduling study](guided-scheduling-20261204.md).
 

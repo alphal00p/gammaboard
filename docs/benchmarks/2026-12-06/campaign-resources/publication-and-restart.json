@@ -1,0 +1,5 @@
+{
+  "scientific_snapshots_before": 4,
+  "scientific_snapshots_after_telemetry_only_invalidation": 4,
+  "refreshed_children_after_server_restart": 0
+}

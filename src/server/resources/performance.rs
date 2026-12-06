@@ -90,6 +90,7 @@ struct ViewOptions {
 }
 
 /// Selected and lifetime campaign measurements share one source snapshot.
+#[cfg(test)]
 pub(in crate::server) async fn campaign_view(
     store: &PgStore,
     ids: &[i32],
@@ -468,4 +469,119 @@ pub(in crate::server) async fn graph_view(
     } else {
         detail.response()
     }
+}
+
+pub(in crate::server) struct CampaignMirror {
+    pub settings: crate::stores::campaign_resources::Settings,
+    pub totals: crate::stores::campaign_resources::performance::Performance,
+    pub selected: Value,
+    pub selection: Option<[i64; 2]>,
+    pub revision: String,
+    pub resolution: Option<i64>,
+    pub refreshed: usize,
+}
+
+pub(in crate::server) async fn campaign_mirror(
+    store: &PgStore,
+    settings: &crate::stores::campaign_resources::Settings,
+    range: &RangeQuery,
+) -> Result<CampaignMirror, ApiError> {
+    range.validate()?;
+    for attempt in 0..4 {
+        match campaign_mirror_once(store, settings, range).await {
+            Err(ref e)
+                if attempt < 3
+                    && matches!(
+                        e.as_database_error().and_then(|e| e.code()).as_deref(),
+                        Some("40001" | "40P01")
+                    ) =>
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10 * (attempt + 1))).await;
+            }
+            result => return result.map_err(db),
+        }
+    }
+    unreachable!()
+}
+async fn campaign_mirror_once(
+    store: &PgStore,
+    settings: &crate::stores::campaign_resources::Settings,
+    range: &RangeQuery,
+) -> Result<CampaignMirror, sqlx::Error> {
+    use crate::stores::campaign_resources::{self, performance::Performance};
+    let mut tx = store.pool().begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        .execute(&mut *tx)
+        .await?;
+    let reduced = campaign_resources::load_in::<Performance>(&mut tx, settings).await?;
+    let totals = &reduced.value;
+    let bounds = totals
+        .first
+        .zip(totals.last)
+        .map(|(a, b)| [a, b.max(a + 1)]);
+    let mut selection = None;
+    let mut resolution = None;
+    let mut selected = totals.measurement(bounds);
+    if let Some([first, last]) = bounds {
+        let end = range.end_ms.unwrap_or(last).min(last);
+        let start = range
+            .start_ms
+            .unwrap_or_else(|| {
+                range
+                    .window_seconds
+                    .map_or(first, |s| end - (s * 1000.).round().max(1.) as i64)
+            })
+            .max(first);
+        if start < end {
+            selection = Some([start, end]);
+            if [start, end] != [first, last] {
+                if range.start_ms.is_none() && end == last && start >= last - WINDOW_MS {
+                    selected = totals.recent.summary(start, end);
+                } else {
+                    let sources:Vec<Source>=sqlx::query_as("SELECT w.task_id,w.run_id,w.role,w.worker_id,w.revision,w.first_at,w.last_at,t.performance_generation AS generation FROM task_performance_workers w JOIN run_tasks t ON t.id=w.task_id WHERE w.campaign_task_id=$1 AND w.last_at>=$2 AND w.first_at<=$3 ORDER BY w.task_id,w.role,w.worker_id")
+                        .bind(settings.task_id).bind(DateTime::from_timestamp_millis(start)).bind(DateTime::from_timestamp_millis(end)).fetch_all(&mut *tx).await?;
+                    let ids: Vec<i64> = sources
+                        .iter()
+                        .map(|s| s.task_id)
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .collect();
+                    let rows:Vec<(i64,String,String,Value)>=sqlx::query_as("SELECT task_id,role,worker_id,state-'previous' FROM task_performance_workers WHERE task_id=ANY($1)").bind(ids).fetch_all(&mut *tx).await?;
+                    let states: BTreeMap<StateKey, ViewState> = rows
+                        .into_iter()
+                        .map(|(task, role, worker, value)| {
+                            Ok(((task, role, worker), campaign_resources::decode(value)?))
+                        })
+                        .collect::<Result<_, sqlx::Error>>()?;
+                    let (graphs, step) =
+                        read(&mut tx, &sources, &states, [start, end], false, true)
+                            .await
+                            .map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
+                    let history = History {
+                        bounds: Some([first, last]),
+                        selection,
+                        graphs,
+                        resource: None,
+                        not_modified: false,
+                        resolution_ms: None,
+                    };
+                    selected = history.campaign_measurements();
+                    resolution = step;
+                }
+            }
+        } else {
+            selected = Performance::default().measurement(None);
+        }
+    }
+    tx.commit().await?;
+    campaign_resources::acknowledge(store.pool(), settings.task_id, "performance", &reduced).await;
+    Ok(CampaignMirror {
+        settings: reduced.settings,
+        totals: reduced.value,
+        selected,
+        selection,
+        revision: reduced.revision,
+        resolution,
+        refreshed: reduced.refreshed,
+    })
 }

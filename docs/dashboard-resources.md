@@ -11,7 +11,7 @@ separate from a task's recorded performance.
 | --- | --- | --- |
 | Estimates and observables | Scientific result snapshots and campaign derived results | Publication, child membership and coefficients |
 | Sampling plots | Compact plot snapshots and incremental history cursor | Publication; cursor reset after recovery or a long gap |
-| Campaign evaluation diagnostics | Numerical child resources in `dashboard_resources` | Task/configuration and source snapshot revisions |
+| Campaign reductions | Replaceable child contributions and parent totals in `campaign_resource_*` | Independent publication notices, configuration, membership and recovery |
 | Task performance | Durable totals, recent reports and compact history | Worker publication and checkpoint recovery |
 | Node management and controls | Latest reports, assignments, leases and task state | Current database state |
 
@@ -86,20 +86,39 @@ checkpoint copy for that task, not a separate copy for every historical checkpoi
 
 ## Campaigns
 
-Campaign lifetime statistics combine the child tasks' accumulated totals. The selected
-interval and lifetime reductions share one source snapshot and one load of the
-worker summaries. Recent
-windows use one common end: the latest report anywhere in the campaign. A child
-with work overlapping that interval contributes it; an inactive child's old final
-window is not shifted forward and presented as current activity.
+Campaign Result/Observable aggregation, evaluation diagnostics and Performance
+Overview use persisted reductions in `campaign_resource_*`. The first request
+builds contributions for existing children. Later requests replace only children
+with a changed publication, task state, definition, membership or recovery
+generation. Inactive and failed children retain their last valid contribution.
 
-The campaign overview separates current assignments, selected-interval activity,
-and all-child totals/coverage. Diagnostics and Graphs provide child and task
-selectors. Failed children retain their status and their last valid data. Partial
-scientific results and incompatible diagnostic inputs retain explicit coverage.
-Diagnostic cache misses are saved in one batch. An older computation cannot replace
-a newer cached revision; a failed expendable-cache write does not discard valid
-results already read.
+A sixteen-way reduction tree bounds how many intermediate aggregates change when
+one child changes. This permits deletion and checkpoint rollback without trying
+to subtract extrema or other noninvertible statistics. A changed leaf is replaced;
+its ancestor groups are recombined from cached children. This is not arithmetic
+subtraction of the old campaign result. Scientific coefficients and observable
+names/layout compatibility retain their existing meaning.
+
+Performance mirrors lifetime totals and exact recent interval
+integrals at the parent. Recent windows use one common end: the latest recorded
+report anywhere in the campaign. Recently stopped children contribute until their
+recorded work falls outside that interval. The standard 30/300-second views read
+the parent mirror; custom past selections can read indexed worker tails or compact
+bins. Current worker assignments and freshness are still queried separately.
+
+Worker reports write independent invalidation records, not a shared parent total.
+A reader refreshes the mirror in a consistent database snapshot and acknowledges
+only the revisions it consumed after committing. Reports published during that
+refresh survive for the next request. Restarting the backend preserves the cache;
+a cache calculation-version change rebuilds it from authoritative child data.
+Scientific publication compares a hash of numerical content and provenance, so telemetry-only refreshes do not create
+duplicate result snapshots.
+
+Overview and aggregate Diagnostics responses omit the full child catalog. Child
+selectors and editing controls request it separately. The controller still reads
+small per-child scheduling/provenance metadata, and the Result Sub-runs table still
+contains every child. These parts retain a cost proportional to total children.
+See [implementation and scaling measurements](campaign-incremental-resources.md).
 
 ## Browser behavior
 
@@ -142,7 +161,7 @@ immediately; hidden browser pages and inactive workspaces pause periodic request
 | Task Result / Observables / Diagnostics | Section-specific current response; history fetched separately when declared | Session cache keyed by task, section and phase; normally 3 s; cursor updates merged by sample coordinate |
 | Performance Overview / Diagnostics | Durable numeric reductions plus recorded task context | Session cache keyed by task, window, worker and view; 5 s, or 10 s for a campaign child |
 | Performance Graphs | Bounded recent reports / compact bins; combined context and detail | Session cache and revision validation; 5 s / 10 s; 150 ms range debounce |
-| Campaign Overview / Diagnostics | Backend combination; durable child totals / versioned diagnostic cache | Session cache; 10 s; current fleet fields remain fresh |
+| Campaign Overview / Diagnostics | Incremental parent reduction; separate current fleet query | Session cache; 10 s; current fleet fields remain fresh |
 | Campaign controls / child editor | Fresh definitions, eligibility and controller state | Mounted state only; 10 s and explicit awaited refresh after edits |
 | Workers / node requests / instance health | Current leases, assignments and latest reports | Mounted state only; normally 3 s |
 | Logs | Filtered, cursor-paginated log rows | Explicit refresh; revisiting preserves loaded older pages |
@@ -154,10 +173,11 @@ preferences may be stored locally, but numerical results are never in localStora
 
 ## Upgrade and validation
 
-Database model 13 follows model 12. Stop the old service and workers before migrating
+Database model 14 follows model 13 and adds rebuildable campaign reductions.
+Stop the old service and workers before migrating
 and install matching backend, workers and dashboard. Before serving requests, the
-new backend converts known legacy task histories once, preserves checkpoint-time
-performance copies and Result time coordinates, then removes converted raw history.
+model-13 startup conversion handles known legacy task histories once, preserves
+checkpoint-time performance copies and Result time coordinates, then removes converted raw history.
 Each publisher conversion is transactional and resumable after interruption. Unknown
 non-null task references are retained rather than guessed. Empty legacy history
 tables are truncated to reclaim space. No production database was changed during
@@ -169,33 +189,6 @@ plot timestamps. Worker tests check retry accounting and distinguish run progres
 from task performance counters. See [the measurements](task-performance-measurements.md)
 for the new-only HTTP rerun and retained main comparison.
 
-### Consolidation validation — 6 December 2026
-
-Integrated `origin/main` at `36bd97a9` (FastSecDec reference integration). The pass
-consolidated numerical reads, campaign reductions, browser invalidation, incremental
-cursor resets, and request cancellation. It also removed redundant graph construction
-and duplicate refresh behavior. The request inventory above records the intentional
-exceptions for logs, controls and templates.
-
-The complete automatic CI matrix passed locally:
-
-| Checks | Result |
-| --- | --- |
-| Rust workspace, default / minimal / Symbolica-only | 527 / 468 / 493 tests and doctests passed |
-| PostgreSQL store / cluster / dashboard read models | 73 / 6 / 3 passed |
-| Core end-to-end / foreground shutdown | 44 / 1 passed |
-| Process API, all three feature configurations | 4 / 2 / 2 passed |
-| Dashboard, Node 20 | 403 passed; lint, production audit and build passed |
-| Python SDK | 85 passed; wheel build, clean install and dependency check passed |
-| UBELIX, Python 3.11.8 and 3.13 | 75 passed in each environment |
-
-Formatting, Clippy, dependency isolation, native/process synthetic parity, CLI/TOML
-validation, startup/benchmark helpers and shell syntax also passed. CI now checks
-tracked documentation rather than private local cards. The DOMPurify lockfile entry
-was updated to satisfy the production audit. FastSecDec's unrendered card is named
-`.toml.in`, with a rendered-card test; its opt-in scientific reproduction workflow
-was not run.
-
-Logs and the machine-readable summary are in
-`artifacts/validation/dashboard-consolidation-20261206/`. Frontend builds used an
-isolated output directory; the running deployment and its database were unchanged.
+Current checks and reproduction commands are recorded in the
+[branch validation report](validation/2026-12-06-branch-consolidation.md) and the
+[dashboard benchmark guide](../benchmarks/dashboard/README.md).

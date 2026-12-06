@@ -129,7 +129,7 @@ fn combine_observable_bundles(inputs: &[(&str, f64, Option<JsonValue>)]) -> Opti
     }))
 }
 
-fn combine_histogram(inputs: &[(f64, &JsonValue)]) -> Option<JsonValue> {
+pub(crate) fn combine_histogram(inputs: &[(f64, &JsonValue)]) -> Option<JsonValue> {
     let (_, template) = inputs.first()?;
     let template_bins = template.get("bins")?.as_array()?;
     let layout = histogram_layout(template)?;
@@ -268,6 +268,9 @@ fn combine_bin<'a>(
 }
 
 fn bin_estimate(bin: &JsonValue, count: f64) -> Option<(f64, Option<f64>)> {
+    if let Some(value) = bin.get("value").and_then(JsonValue::as_f64) {
+        return Some((value, bin.get("error").and_then(JsonValue::as_f64)));
+    }
     if let Some(estimate) = bin.get("estimate") {
         return Some((
             estimate.get("mean")?.as_f64()?,
@@ -550,8 +553,8 @@ fn histogram_layout(histogram: &JsonValue) -> Option<JsonValue> {
                 .iter()
                 .map(|bin| {
                     json!({
-                        "x_min": bin.get("x_min"),
-                        "x_max": bin.get("x_max"),
+                        "x_min": bin.get("x_min").or_else(||bin.get("start")),
+                        "x_max": bin.get("x_max").or_else(||bin.get("stop")),
                         "bin_id": bin.get("bin_id"),
                         "label": bin.get("label"),
                     })
@@ -564,8 +567,12 @@ fn histogram_layout(histogram: &JsonValue) -> Option<JsonValue> {
 
 fn histogram_bin_range(histogram: &JsonValue, bin: &JsonValue, index: usize) -> (f64, f64) {
     if let (Some(start), Some(stop)) = (
-        bin.get("x_min").and_then(JsonValue::as_f64),
-        bin.get("x_max").and_then(JsonValue::as_f64),
+        bin.get("x_min")
+            .or_else(|| bin.get("start"))
+            .and_then(JsonValue::as_f64),
+        bin.get("x_max")
+            .or_else(|| bin.get("stop"))
+            .and_then(JsonValue::as_f64),
     ) {
         return (start, stop);
     }

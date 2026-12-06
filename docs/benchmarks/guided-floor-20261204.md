@@ -95,9 +95,9 @@ no model update. These measurements concern packet allocation and protocol;
 they do not measure neural optimization or convergence. Task times include
 initialization/final publication; window statistics omit the first window.
 
-[NLO raw comparisons](/shared/codex-2/nfink/gammaboard/artifacts/benchmarks/guided-floor-20261204/nlo/report.md),
-[short-window guard](/shared/codex-2/nfink/gammaboard/artifacts/benchmarks/guided-floor-20261204/short/report.md),
-[aggregated timings](/shared/codex-2/nfink/gammaboard/artifacts/benchmarks/guided-floor-20261204/analysis.json).
+[NLO raw comparisons](../../artifacts/benchmarks/guided-floor-20261204/nlo/report.md),
+[short-window guard](../../artifacts/benchmarks/guided-floor-20261204/short/report.md),
+[aggregated timings](../../artifacts/benchmarks/guided-floor-20261204/analysis.json).
 
 ## Implementation and validation
 
@@ -107,11 +107,11 @@ the preceding guided floor. It is not a production run-card setting. The test
 runner selects it with the `guided2min5-demand` arm.
 
 The implementation is saved as
-[guided-floor-experiment.patch](/shared/codex-2/nfink/gammaboard/benchmarks/synthetic/guided-floor-experiment.patch).
+[guided-floor-experiment.patch](../../benchmarks/synthetic/guided-floor-experiment.patch).
 It includes the earlier guided experiment and applies directly to `cf423e10`;
 apply it instead of, rather than on top of, the earlier experiment patch.
-The [runner](/shared/codex-2/nfink/gammaboard/benchmarks/synthetic/guided.py) and
-[tests](/shared/codex-2/nfink/gammaboard/benchmarks/tests/test_guided.py) retain the
+The [runner](../../benchmarks/synthetic/guided.py) and
+[tests](../../benchmarks/tests/test_guided.py) retain the
 corrected counterbalanced ordering from the preceding study.
 
 Validation passed:
@@ -133,13 +133,13 @@ Production Rust files were restored after freezing the experimental build.
 The live 8081/5401 instance and clean baseline worktree were preserved; all private
 benchmark instances stopped. Nothing was pushed or deployed.
 
-[Verification](/shared/codex-2/nfink/gammaboard/artifacts/benchmarks/guided-floor-20261204/verification.json),
-[integrity and cleanup](/shared/codex-2/nfink/gammaboard/artifacts/benchmarks/guided-floor-20261204/integrity-cleanup.json),
-[frozen manifest](/shared/codex-2/nfink/gammaboard/artifacts/benchmarks/guided-floor-20261204/inputs/experiment/manifest.json).
+[Verification](../../artifacts/benchmarks/guided-floor-20261204/verification.json),
+[integrity and cleanup](../../artifacts/benchmarks/guided-floor-20261204/integrity-cleanup.json),
+[frozen manifest](../../artifacts/benchmarks/guided-floor-20261204/inputs/experiment/manifest.json).
 
 The rule now expresses the proposed minimum directly and avoids a shrinking
 tail floor. These results do not justify making 5% the production default on
-performance grounds. The [preceding study](/shared/codex-2/nfink/gammaboard/docs/benchmarks/guided-scheduling-20261204.md)
+performance grounds. The [preceding study](guided-scheduling-20261204.md)
 retains the earlier findings and limitations.
 
 ## Summed-function-map follow-up

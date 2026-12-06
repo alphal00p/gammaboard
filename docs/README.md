@@ -9,7 +9,7 @@
 | Use the dashboard, inspect results and recover work | [Operations](operations.md) |
 | Understand strata, weights and uncertainties | [Stratification](stratification.md) |
 | Check supported formats and upgrade components | [Compatibility](compatibility.md) |
-| Measure throughput and overhead | [Benchmarking](benchmarking.md) |
+| Measure throughput, protocol overhead and dashboard loading | [Benchmarking](benchmarking.md) |
 
 Deployment profiles: [local](../ops/local/README.md),
 [ITPhlies](../ops/itphlies/README.md), and [Slurm/Apptainer](../ops/slurm/README.md)
@@ -21,6 +21,8 @@ with a UBELIX example.
 | --- | --- |
 | Automate management through HTTP | [Management API](management-api.md) |
 | Implement sampling, evaluation, feedback and recovery | [Execution model](execution-model.md) |
+| Follow packet allocation, feedback, asynchronous work and checkpoints | [Training pipeline](training-pipeline.md) and [packet source map](sampler-to-evaluator-pipeline.md) |
+| Understand dashboard refresh, caching and campaign reductions | [Dashboard resources](dashboard-resources.md) |
 | Configure external process workers | [Process-worker guide](../process_api/README.md) |
 | Integrate and check an external evaluator | [Evaluator integration](../process_api/integration.md) |
 | Browse small worker implementations | [Process tutorials](../process_api/examples/README.md) |

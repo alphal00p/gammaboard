@@ -1,0 +1,24 @@
+[
+  {
+    "case": "uniform-values-0us-inference-native-update0",
+    "n": {
+      "automatic": 3,
+      "main": 3,
+      "regular": 3
+    },
+    "main_speedup": 1.5524540587762676,
+    "main_time_change_pct": -35.58585554613727,
+    "main_paired_changes_pct": [
+      -35.7274671476394,
+      -36.739088423567445,
+      -34.26412049539679
+    ],
+    "regular_speedup": 1.0005441412493874,
+    "regular_time_change_pct": -0.05438453207151639,
+    "regular_paired_changes_pct": [
+      -1.6244103413980748,
+      0.4722171525675112,
+      0.9818261980025333
+    ]
+  }
+]

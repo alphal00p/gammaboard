@@ -11,16 +11,16 @@ helper revisions. Package versions alone do not establish format compatibility.
 | Process protocol | `gammaboard-jsonrpc-v10` |
 | Selected-output evaluator extension | `gammaboard-evaluation-v1` |
 | Selected-output binary encoding | `gammaboard-evaluation-binary-v1` |
-| Database model | 13 |
+| Database model | 14 |
 | Batch accumulator payload | `GBAC` followed by byte `0x01` (compressed MessagePack) |
 | Sampler checkpoint / saved sampler envelope | 6 |
-| Queue envelope | `GBQ` followed by byte `0x04` |
+| Queue envelope | `GBQ` + `0x04`; guided packets use `0x05` to disable input prefetch |
 | Performance responses | 2 |
 | Management API | `/api/v1` |
 | Result export/import bundle | 2 |
 
 [Runtime checks](../src/compatibility.rs) reject unsupported formats. Database
-models 9–13 have sequential migrations from model 8. They preserve existing JSON batch
+models 9–14 have sequential migrations from model 8. They preserve existing JSON batch
 results and checkpoints; new workers write compact binary accumulators. Histogram
 layouts are stored once per task and layout hash, including stratified layouts.
 Schema rows and results are committed together and removed with their task. Model 11
@@ -29,7 +29,10 @@ from batch status using indexes. Model 12 adds rebuildable dashboard resources a
 per-publisher telemetry revisions. Model 13 replaces the performance history cache
 with durable task totals, five-minute reports, compact graphs and recovery-checkpoint
 copies. Its startup conversion consumes legacy reports before serving requests;
-stop old services/workers before upgrading. See [dashboard resources](dashboard-resources.md).
+stop old services/workers before upgrading. Model 14 adds rebuildable campaign
+reductions and independent publisher invalidation records. Its first read builds
+the parent cache from existing children; scientific results and task performance
+remain authoritative. See [dashboard resources](dashboard-resources.md).
 Existing batches and results are preserved. Binary histogram byte
 blobs and legacy byte arrays remain mutually readable. Restart
 the service and workers on the same revision after migration.

@@ -1508,6 +1508,16 @@ impl AggregationStore for PgStore {
 
 #[async_trait::async_trait]
 impl RunTaskStore for PgStore {
+    async fn campaign_result_view(
+        &self,
+        run: i32,
+        task: i64,
+    ) -> Result<Option<crate::core::CampaignResultView>, StoreError> {
+        Ok(Some(
+            super::campaign_resources::results::view(&self.pool, run, task).await?,
+        ))
+    }
+
     async fn maintain_campaign_controls(&self) -> Result<(), StoreError> {
         self.reconcile_campaign_controls().await
     }

@@ -9,48 +9,49 @@ pub(super) async fn load(
     task: i64,
     range: &performance_panels::history::RangeQuery,
 ) -> Result<Value, ApiError> {
-    let raw: Value=sqlx::query_scalar(r#"
-        WITH children AS (SELECT id FROM runs WHERE parent_run_id=$1 AND parent_task_id=$2 AND spawn_kind='integration_campaign'),
-        fleet AS (
-            SELECT n.name,n.uuid,n.active_role,r.metrics,r.rss_bytes,r.created_at,
-                r.metrics->>'node_uuid'=n.uuid AND r.metrics->>'task_id'=t.id::text
-                    AND r.metrics->>'epoch' IS NOT NULL AS matched
-            FROM nodes n LEFT JOIN run_tasks t ON t.run_id=n.active_run_id AND t.state='active'
+    let settings = crate::stores::campaign_resources::settings(store.pool(), run, task)
+        .await
+        .map_err(crate::core::StoreError::from)?
+        .ok_or_else(|| ApiError::NotFound("campaign task not found".into()))?;
+    let mirror =
+        super::super::resources::performance::campaign_mirror(store, &settings, range).await?;
+    let settings = &mirror.settings;
+    let recorded = &mirror.totals;
+    // Current fleet work is bounded by assigned workers, not inactive children.
+    let mut raw:Value=sqlx::query_scalar(r#"
+        WITH fleet AS (
+            SELECT n.name,n.active_run_id,n.active_role,p.metrics,p.rss_bytes,p.created_at,
+                p.metrics->>'node_uuid'=n.uuid AND p.metrics->>'task_id'=t.id::text AND p.metrics->>'epoch' IS NOT NULL AS matched
+            FROM nodes n JOIN runs r ON r.id=n.active_run_id AND r.parent_task_id=$1 AND r.spawn_kind='integration_campaign'
+            LEFT JOIN run_tasks t ON t.run_id=r.id AND t.state='active'
             LEFT JOIN LATERAL (
-                SELECT metrics,rss_bytes,created_at FROM evaluator_performance_latest
-                WHERE worker_id=n.name AND run_id=n.active_run_id AND n.active_role='evaluator'
-                UNION ALL SELECT metrics,rss_bytes,created_at FROM sampler_aggregator_performance_latest
-                WHERE worker_id=n.name AND run_id=n.active_run_id AND n.active_role='sampler_aggregator'
-            ) r ON true
-            WHERE n.lease_expires_at>now() AND n.active_run_id IN (SELECT id FROM children)
-        )
-        SELECT jsonb_build_object('ids',COALESCE((SELECT jsonb_agg(id) FROM children),'[]'),
-            'children_total',(SELECT count(*) FROM children),
-            'children_defined',(SELECT jsonb_array_length(task->'children') FROM run_tasks WHERE id=$2),
-            'children_failed',(SELECT count(*) FROM children c WHERE EXISTS(SELECT 1 FROM run_tasks t WHERE t.run_id=c.id AND t.state='failed')),
-            'children_active',(SELECT count(*) FROM children c WHERE NOT EXISTS(SELECT 1 FROM run_tasks t WHERE t.run_id=c.id AND t.state='failed') AND EXISTS(SELECT 1 FROM run_tasks t WHERE t.run_id=c.id AND t.state='active') AND EXISTS(SELECT 1 FROM nodes n WHERE n.active_run_id=c.id AND n.lease_expires_at>now())),
-            'children_completed',(SELECT count(*) FROM children c WHERE EXISTS(SELECT 1 FROM run_tasks t WHERE t.run_id=c.id) AND NOT EXISTS(SELECT 1 FROM run_tasks t WHERE t.run_id=c.id AND t.state<>'completed')),
-            'publishing_samples',(SELECT COALESCE(sum(nr_completed_samples),0) FROM run_tasks WHERE run_id IN(SELECT id FROM children) AND task->>'kind'='sample' AND COALESCE((task->>'publish_result')::bool,true)),
-            'nonpublishing_samples',(SELECT COALESCE(sum(nr_completed_samples),0) FROM run_tasks WHERE run_id IN(SELECT id FROM children) AND task->>'kind'='sample' AND NOT COALESCE((task->>'publish_result')::bool,true)),
-            'publishing_core_hours',(SELECT COALESCE(sum(task_cpu_seconds(id,cpu_seconds)),0)/3600.0 FROM run_tasks WHERE run_id IN(SELECT id FROM children) AND task->>'kind'='sample' AND COALESCE((task->>'publish_result')::bool,true)),
-            'samples',(SELECT COALESCE(sum(nr_completed_samples),0) FROM runs WHERE id IN (SELECT id FROM children)),
-            'core_hours',(SELECT COALESCE(sum(task_cpu_seconds(id,cpu_seconds)),0)/3600.0 FROM run_tasks WHERE run_id IN (SELECT id FROM children)),
-            'evaluators',(SELECT count(*) FROM fleet WHERE active_role='evaluator'),
-            'samplers',(SELECT count(*) FROM fleet WHERE active_role='sampler_aggregator'),
-            'fresh',(SELECT count(*) FROM fleet WHERE matched AND created_at BETWEEN now()-interval '10 seconds' AND now()),
-            'rss',(SELECT sum(rss_bytes) FROM fleet WHERE matched AND created_at BETWEEN now()-interval '10 seconds' AND now() AND rss_bytes>=0),
-            'memory_reports',(SELECT count(*) FROM fleet WHERE matched AND created_at BETWEEN now()-interval '10 seconds' AND now() AND rss_bytes>=0))
-    "#).bind(run).bind(task).fetch_one(store.pool()).await.map_err(crate::core::StoreError::from)?;
-    let ids: Vec<i32> = serde_json::from_value(raw["ids"].clone())
-        .map_err(|e| ApiError::Internal(e.to_string()))?;
-    let (history, lifetime) =
-        super::super::resources::performance::campaign_view(store, &ids, range).await?;
-    let m = history.campaign_measurements();
+                SELECT metrics,rss_bytes,created_at FROM evaluator_performance_latest WHERE worker_id=n.name AND run_id=r.id AND n.active_role='evaluator'
+                UNION ALL SELECT metrics,rss_bytes,created_at FROM sampler_aggregator_performance_latest WHERE worker_id=n.name AND run_id=r.id AND n.active_role='sampler_aggregator'
+            ) p ON true WHERE n.lease_expires_at>now()
+        ) SELECT jsonb_build_object(
+            'children_active',(SELECT count(DISTINCT active_run_id) FROM fleet WHERE EXISTS(SELECT 1 FROM run_tasks WHERE run_id=active_run_id AND state='active') AND NOT EXISTS(SELECT 1 FROM run_tasks WHERE run_id=active_run_id AND state='failed')),
+            'evaluators',count(*) FILTER(WHERE active_role='evaluator'),'samplers',count(*) FILTER(WHERE active_role='sampler_aggregator'),
+            'fresh',count(*) FILTER(WHERE matched AND created_at BETWEEN now()-interval '10 seconds' AND now()),
+            'rss',sum(rss_bytes) FILTER(WHERE matched AND created_at BETWEEN now()-interval '10 seconds' AND now() AND rss_bytes>=0),
+            'memory_reports',count(*) FILTER(WHERE matched AND created_at BETWEEN now()-interval '10 seconds' AND now() AND rss_bytes>=0)) FROM fleet
+    "#).bind(task).fetch_one(store.pool()).await.map_err(crate::core::StoreError::from)?;
+    raw["children_total"] = json!(recorded.children);
+    raw["children_defined"] = json!(settings.defined_children);
+    raw["children_failed"] = json!(recorded.failed);
+    raw["children_completed"] = json!(recorded.completed);
+    raw["samples"] = json!(recorded.samples);
+    raw["publishing_samples"] = json!(recorded.publishing_samples);
+    raw["nonpublishing_samples"] = json!(recorded.nonpublishing_samples);
+    raw["core_hours"] = json!(recorded.cpu_seconds / 3600.);
+    raw["publishing_core_hours"] = json!(recorded.publishing_cpu_seconds / 3600.);
+    let m = &mirror.selected;
     let live = raw["evaluators"].as_i64().unwrap_or(0) + raw["samplers"].as_i64().unwrap_or(0);
-    let totals = lifetime
-        .as_ref()
-        .unwrap_or(&history)
-        .campaign_measurements();
+    let totals = recorded.measurement(
+        recorded
+            .first
+            .zip(recorded.last)
+            .map(|(a, b)| [a, b.max(a + 1)]),
+    );
     let total = raw["children_total"]
         .as_i64()
         .unwrap_or(0)
@@ -58,11 +59,7 @@ pub(super) async fn load(
     let active = raw["children_active"].as_i64().unwrap_or(0);
     let failed = raw["children_failed"].as_i64().unwrap_or(0);
     let completed = raw["children_completed"].as_i64().unwrap_or(0);
-    let end = history
-        .resource
-        .as_ref()
-        .and_then(|r| r.recorded_until_ms)
-        .or_else(|| history.bounds.map(|r| r[1]));
+    let end = recorded.last;
     let mut result = response(
         format!("campaign:{run}:{task}:overview"),
         vec![
@@ -212,11 +209,13 @@ pub(super) async fn load(
                 key_value_panel(
                     "measurement_window",
                     vec![
-                        key_value("children", "Child runs", ids.len()),
+                        key_value("children", "Child runs", recorded.children),
                         key_value(
                             "reporting_children",
                             "Children reporting in selected interval",
-                            format!("{} / {}", m["reporting_children"], ids.len()),
+                            m["reporting_children"]
+                                .as_u64()
+                                .map(|n| format!("{n} / {}", recorded.children)),
                         ),
                         key_value(
                             "recorded_until",
@@ -241,6 +240,12 @@ pub(super) async fn load(
             ),
         ],
     );
-    result["resource"] = super::super::resources::encode(&history.resource)?;
+    result["resource"] = json!({"kind":"performance","version":super::super::resources::VERSION,
+        "scope":{"kind":"task","run_id":run,"task_id":task.to_string()},"revision":super::super::resources::revision(&(&mirror.revision,range,settings.defined_children)),
+        "recorded_until_ms":end,"sources":recorded.children,"published_sources":recorded.reporting_children,
+        "refreshed_children":mirror.refreshed,"resolution_ms":mirror.resolution,"selection":mirror.selection});
+    result["state"] = json!(settings.state);
+    result["run_id"] = json!(run);
+    result["task_id"] = json!(task.to_string());
     Ok(result)
 }
