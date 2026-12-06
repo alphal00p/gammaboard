@@ -113,7 +113,7 @@ fn expand_value(
                 if path == "$" && key == "replacements" {
                     continue;
                 }
-                if key == "run" {
+                if key == "run" || (path == "$" && key == "child_run") {
                     continue;
                 }
                 expand_value(
@@ -353,12 +353,20 @@ value = "$(x:1)"
         let expanded = expand(
             r#"
 replacements = { scale = 99 }
+child_run = 'name = "default-$(scale:1)"'
+[settings]
+child_run = "$(scale:1)"
 [child]
 run = '''
 name = "child-$(scale:1)"
 '''
 "#,
         );
+        assert_eq!(
+            expanded["child_run"].as_str(),
+            Some("name = \"default-$(scale:1)\"")
+        );
+        assert_eq!(expanded["settings"]["child_run"].as_integer(), Some(99));
         assert_eq!(
             expanded["child"]["run"].as_str(),
             Some("name = \"child-$(scale:1)\"\n")

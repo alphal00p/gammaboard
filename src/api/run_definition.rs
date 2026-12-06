@@ -39,8 +39,9 @@ pub fn instantiate(
     freeze_sources(&mut value, &base, &mut Vec::new(), 0)?;
     toml_template::merge_replacements(&mut value, bindings)?;
     let frozen = toml::to_string(&value).map_err(|e| bad(e.to_string()))?;
-    let value = toml_template::expand_toml_template(value)?.value;
+    let mut value = toml_template::expand_toml_template(value)?.value;
     validate_document(&value)?;
+    normalize_campaign_children(&mut value)?;
     let kind = kind(&value)?.to_owned();
     let mut table = value
         .as_table()
@@ -120,6 +121,56 @@ pub fn instantiate(
     })
 }
 
+/// Resolve campaign authoring shortcuts into ordinary per-child definitions.
+/// Original provenance retains the shared source/bindings; effective documents
+/// and controller tasks contain all sources and bindings needed for spawning.
+fn normalize_campaign_children(value: &mut toml::Value) -> Result<(), ApiError> {
+    if kind(value)? != "integration_campaign" {
+        return Ok(());
+    }
+    let table = value.as_table_mut().expect("validated run document");
+    let default_run = table.remove("child_run"); // Already frozen by freeze_sources.
+    let bindings: BTreeMap<String, toml::Value> = match table.remove("child_replacements") {
+        None => BTreeMap::new(),
+        Some(toml::Value::Table(shared)) => shared.into_iter().collect(),
+        Some(_) => {
+            return Err(bad(
+                "integration_campaign.child_replacements must be a TOML table",
+            ));
+        }
+    };
+    if let Some(children) = table
+        .get_mut("children")
+        .and_then(toml::Value::as_array_mut)
+    {
+        for (index, child) in children.iter_mut().enumerate() {
+            if let Some(source) = &default_run
+                && let Some(table) = child.as_table_mut()
+            {
+                table
+                    .entry("run".to_owned())
+                    .or_insert_with(|| source.clone());
+            }
+            let mut child_bindings = bindings.clone();
+            match child
+                .as_table_mut()
+                .and_then(|table| table.remove("override_replacements"))
+            {
+                None => {}
+                Some(toml::Value::Table(overrides)) => child_bindings.extend(overrides),
+                Some(_) => {
+                    return Err(bad(format!(
+                        "campaign children[{index}].override_replacements must be a TOML table"
+                    )));
+                }
+            }
+            toml_template::merge_replacements(child, child_bindings)
+                .map_err(|e| bad(format!("campaign children[{index}]: {e}")))?;
+        }
+    }
+    Ok(())
+}
+
 fn kind(value: &toml::Value) -> Result<&str, ApiError> {
     match value.get("kind") {
         None => Ok("integration"),
@@ -143,6 +194,8 @@ pub(crate) fn validate_document(value: &toml::Value) -> Result<(), ApiError> {
             "task_queue",
         ],
         "integration_campaign" => &[
+            "child_run",
+            "child_replacements",
             "target",
             "target_error",
             "children",
@@ -240,6 +293,10 @@ fn freeze_sources(
     let table = value
         .as_table_mut()
         .ok_or_else(|| bad("run definition must be a table"))?;
+    if let Some(source) = table.get_mut("child_run") {
+        freeze_source(source, base, stack, depth + 1)
+            .map_err(|e| bad(format!("child_run: {e}")))?;
+    }
     if let Some(child) = table.get_mut("child")
         && let Some(source) = child.get_mut("run")
     {
@@ -675,6 +732,613 @@ sampler = {
             "file".into(),
             toml::Value::String(path.into()),
         )]))
+    }
+
+    #[test]
+    fn campaign_default_child_source_supports_overrides_and_frozen_roundtrips() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        let alternate = CHILD_DOCUMENT.replace("child-$(dims:1)", "override-$(dims:1)");
+        std::fs::write(nested.join("child.toml"), CHILD_DOCUMENT).unwrap();
+        std::fs::write(dir.path().join("override.toml"), &alternate).unwrap();
+        let mut parsed = Vec::new();
+        for (default, override_run) in [
+            (
+                toml::Value::String(CHILD_DOCUMENT.into()),
+                toml::Value::String(alternate),
+            ),
+            (
+                file_source("nested/child.toml"),
+                file_source("override.toml"),
+            ),
+        ] {
+            let mut document: toml::Value = toml::from_str(&controller_document(
+                "integration_campaign",
+                default.clone(),
+            ))
+            .unwrap();
+            document
+                .as_table_mut()
+                .unwrap()
+                .insert("child_run".into(), default);
+            document.as_table_mut().unwrap().insert(
+                "child_replacements".into(),
+                toml::from_str("samples = 16").unwrap(),
+            );
+            document["children"][0]
+                .as_table_mut()
+                .unwrap()
+                .remove("run");
+            let sibling = toml::from_str("name='b'").unwrap();
+            let mut specific: toml::Value =
+                toml::from_str("name='c'\nreplacements={dims=4}").unwrap();
+            specific
+                .as_table_mut()
+                .unwrap()
+                .insert("run".into(), override_run);
+            document["children"]
+                .as_array_mut()
+                .unwrap()
+                .extend([sibling, specific]);
+            let config = instantiate(document, BTreeMap::new(), Some(dir.path())).unwrap();
+            let instances = preflight_children(config.controller().unwrap()).unwrap();
+            for (child, name) in
+                instances
+                    .iter()
+                    .zip(["child-2-local", "child-1-local", "override-4-local"])
+            {
+                assert_eq!(child.name, name); // Parent dims/label do not expand child sources.
+                assert_eq!(
+                    child.effective_document["task_queue"][0]["stop_condition"]["max_samples"]
+                        .as_integer(),
+                    Some(16)
+                );
+            }
+            let original: toml::Value = toml::from_str(&config.original_toml).unwrap();
+            assert!(original["child_run"].is_str());
+            assert!(original["children"][0].get("run").is_none());
+            assert!(original["children"][1].get("run").is_none());
+            assert!(original["children"][2]["run"].is_str());
+            assert!(config.effective_document.get("child_run").is_none());
+            assert!(
+                config.effective_document["children"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|child| child["run"].is_str())
+            );
+            parsed.push(config);
+        }
+        assert_eq!(parsed[0].effective_document, parsed[1].effective_document);
+        std::fs::remove_dir_all(dir.path()).unwrap();
+        for config in parsed {
+            for raw in [
+                config.original_toml.clone(),
+                toml::to_string(&config.effective_document).unwrap(),
+            ] {
+                let restored = parse(&raw, BTreeMap::new(), None).unwrap();
+                assert_eq!(restored.effective_document, config.effective_document);
+                assert_eq!(
+                    preflight_children(restored.controller().unwrap())
+                        .unwrap()
+                        .iter()
+                        .map(|child| child.name.clone())
+                        .collect::<Vec<_>>(),
+                    ["child-2-local", "child-1-local", "override-4-local"]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn nested_campaign_defaults_resolve_relative_files_and_reject_cycles() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(nested.join("leaf.toml"), CHILD_DOCUMENT).unwrap();
+        let campaign = "kind='integration_campaign'\nname='campaign'\nchild_run={file='leaf.toml'}\nchild_replacements={dims='$(dims:1)'}\nstop_condition={max_total_samples=20}\n[[children]]\nname='a'";
+        std::fs::write(nested.join("campaign.toml"), campaign).unwrap();
+        let outer = "kind='parameter_scan'\nname='scan'\nparameters=[{name='dims',values=[3]}]\n[child]\nrun={file='nested/campaign.toml'}";
+        let frozen = parse(outer, BTreeMap::new(), Some(dir.path()))
+            .unwrap()
+            .original_toml;
+        std::fs::remove_dir_all(nested).unwrap();
+        let scan = parse(&frozen, BTreeMap::new(), None).unwrap();
+        let campaign = preflight_children(scan.controller().unwrap())
+            .unwrap()
+            .remove(0);
+        assert_eq!(
+            preflight_children(campaign.controller().unwrap()).unwrap()[0].name,
+            "child-3-local"
+        );
+
+        let cycle = "kind='integration_campaign'\nname='cycle'\nchild_run={file='loop.toml'}\nstop_condition={max_total_samples=20}\n[[children]]\nname='a'";
+        std::fs::write(dir.path().join("loop.toml"), cycle).unwrap();
+        let error = parse(cycle, BTreeMap::new(), Some(dir.path()))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("cyclic child run reference"), "{error}");
+    }
+
+    #[test]
+    fn campaign_default_source_is_strict_and_does_not_hide_invalid_overrides() {
+        let source = toml::Value::String(CHILD_DOCUMENT.into());
+        let raw = controller_document("integration_campaign", source.clone());
+        for invalid in [
+            toml::Value::Integer(3),
+            toml::Value::String(String::new()),
+            toml::from_str("file=3").unwrap(),
+            toml::from_str("name='nested table'").unwrap(),
+        ] {
+            let mut document: toml::Value = toml::from_str(&raw).unwrap();
+            document
+                .as_table_mut()
+                .unwrap()
+                .insert("child_run".into(), invalid);
+            let error = instantiate(document, BTreeMap::new(), None)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("child_run"), "{error}");
+        }
+        let mut document: toml::Value = toml::from_str(&raw).unwrap();
+        document["children"][0]
+            .as_table_mut()
+            .unwrap()
+            .remove("run");
+        let error = instantiate(document.clone(), BTreeMap::new(), None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("missing field") && error.contains("run"),
+            "{error}"
+        );
+        document
+            .as_table_mut()
+            .unwrap()
+            .insert("child_run".into(), source.clone());
+        document["children"][0]
+            .as_table_mut()
+            .unwrap()
+            .insert("run".into(), toml::Value::Integer(3));
+        let error = instantiate(document, BTreeMap::new(), None)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("child.run must be a TOML string"), "{error}");
+        for kind in ["parameter_scan", "hyperparameter_tuning"] {
+            let mut document: toml::Value =
+                toml::from_str(&controller_document(kind, source.clone())).unwrap();
+            document
+                .as_table_mut()
+                .unwrap()
+                .insert("child_run".into(), source.clone());
+            let error = instantiate(document, BTreeMap::new(), None)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("child_run") && error.contains("not valid"),
+                "{error}"
+            );
+        }
+        let mut regular: toml::Value = toml::from_str("name='leaf'").unwrap();
+        regular
+            .as_table_mut()
+            .unwrap()
+            .insert("child_run".into(), source);
+        assert!(
+            instantiate(regular, BTreeMap::new(), None)
+                .unwrap_err()
+                .to_string()
+                .contains("child_run")
+        );
+    }
+
+    #[test]
+    fn shared_child_replacements_override_both_child_binding_layers_and_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw = CHILD_DOCUMENT.replace("$(publish:true)", "$(publish:false)");
+        let path = dir.path().join("child.toml");
+        std::fs::write(&path, &raw).unwrap();
+        let label = "a \"quoted\" \\ state path";
+        let mut parsed = Vec::new();
+        for source in [toml::Value::String(raw.clone()), file_source("child.toml")] {
+            let mut document: toml::Value =
+                toml::from_str(&controller_document("integration_campaign", source.clone()))
+                    .unwrap();
+            document["replacements"]
+                .as_table_mut()
+                .unwrap()
+                .insert("shared_label".into(), toml::Value::String(label.into()));
+            document.as_table_mut().unwrap().insert("child_replacements".into(), toml::from_str(
+                "dims = 3\nsamples = 16\nlabel = '$(shared_label:fallback)'\nfailure_batches = [2, 7]\npublish = true"
+            ).unwrap());
+            document["children"][0]["replacements"]
+                .as_table_mut()
+                .unwrap()
+                .insert("child_only".into(), toml::Value::String("kept".into()));
+            document["children"][0]["replacements"]
+                .as_table_mut()
+                .unwrap()
+                .insert("publish".into(), toml::Value::Boolean(false));
+            // Shared bindings are also supplied to children with no binding table.
+            let mut sibling: toml::Value = toml::from_str("name = 'b'").unwrap();
+            sibling.as_table_mut().unwrap().insert("run".into(), source);
+            document["children"].as_array_mut().unwrap().push(sibling);
+
+            let config = instantiate(document, BTreeMap::new(), Some(dir.path())).unwrap();
+            let RunTaskSpec::IntegrationCampaign { children, .. } = config.controller().unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(
+                children[0].replacements["child_only"].as_str(),
+                Some("kept")
+            );
+            assert!(!children[1].replacements.contains_key("child_only"));
+            for child in children {
+                assert_eq!(child.replacements["dims"].as_integer(), Some(3));
+                assert!(!child.replacements.contains_key("shared_label"));
+                assert!(!child.replacements.contains_key("selected"));
+            }
+            for child in preflight_children(config.controller().unwrap()).unwrap() {
+                assert_eq!(child.name, format!("child-3-{label}"));
+                let value = child.effective_document;
+                assert_eq!(value["evaluator"]["continuous_dims"].as_integer(), Some(3));
+                assert_eq!(
+                    value["evaluator"]["fail_on_batch_nrs"].as_array().unwrap(),
+                    &vec![toml::Value::Integer(2), toml::Value::Integer(7)]
+                );
+                assert_eq!(
+                    value["task_queue"][0]["publish_result"].as_bool(),
+                    Some(true)
+                );
+                assert_eq!(
+                    value["task_queue"][0]["stop_condition"]["max_samples"].as_integer(),
+                    Some(16)
+                );
+            }
+            let original: toml::Value = toml::from_str(&config.original_toml).unwrap();
+            assert!(original.get("child_replacements").is_some());
+            assert_eq!(
+                original["children"][0]["replacements"]["dims"].as_str(),
+                Some("$(selected:4)")
+            );
+            assert!(original["children"][1].get("replacements").is_none());
+            assert!(
+                config
+                    .effective_document
+                    .get("child_replacements")
+                    .is_none()
+            );
+            parsed.push(config);
+        }
+        assert_eq!(parsed[0].effective_document, parsed[1].effective_document);
+        std::fs::remove_file(path).unwrap();
+        for config in parsed {
+            for raw in [
+                config.original_toml.clone(),
+                toml::to_string(&config.effective_document).unwrap(),
+            ] {
+                let restored = parse(&raw, BTreeMap::new(), None).unwrap();
+                assert_eq!(restored.effective_document, config.effective_document);
+                assert_eq!(
+                    preflight_children(restored.controller().unwrap()).unwrap()[0]
+                        .effective_document,
+                    preflight_children(config.controller().unwrap()).unwrap()[0].effective_document
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_child_overrides_take_priority_and_survive_frozen_roundtrips() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("child.toml");
+        std::fs::write(&path, CHILD_DOCUMENT).unwrap();
+        let mut parsed = Vec::new();
+        for source in [
+            toml::Value::String(CHILD_DOCUMENT.into()),
+            file_source("child.toml"),
+        ] {
+            let mut document: toml::Value =
+                toml::from_str(&controller_document("integration_campaign", source.clone()))
+                    .unwrap();
+            document.as_table_mut().unwrap().insert(
+                "child_replacements".into(),
+                toml::from_str("dims=3\nsamples=16").unwrap(),
+            );
+            document
+                .as_table_mut()
+                .unwrap()
+                .insert("child_run".into(), source.clone());
+            let first = document["children"][0].as_table_mut().unwrap();
+            first.remove("run");
+            // The parent selected=2 is available to overrides, but its dims=99
+            // is not implicitly inherited. Arrays and booleans keep their types.
+            first.insert(
+                "override_replacements".into(),
+                toml::from_str(
+                    "dims='$(selected:4)'\nlabel='exception'\nfailure_batches=[3, 9]\npublish=true",
+                )
+                .unwrap(),
+            );
+            // Explicit run sources and children with no ordinary bindings work too.
+            let mut second: toml::Value =
+                toml::from_str("name='b'\noverride_replacements={dims=5}").unwrap();
+            second.as_table_mut().unwrap().insert("run".into(), source);
+            let third = toml::from_str("name='c'\noverride_replacements={}").unwrap();
+            document["children"]
+                .as_array_mut()
+                .unwrap()
+                .extend([second, third]);
+
+            let config = instantiate(document, BTreeMap::new(), Some(dir.path())).unwrap();
+            let instances = preflight_children(config.controller().unwrap()).unwrap();
+            for (child, expected) in
+                instances
+                    .iter()
+                    .zip(["child-2-exception", "child-5-local", "child-3-local"])
+            {
+                assert_eq!(child.name, expected);
+                assert_eq!(
+                    child.effective_document["task_queue"][0]["stop_condition"]["max_samples"]
+                        .as_integer(),
+                    Some(16)
+                );
+            }
+            assert_eq!(
+                instances[0].effective_document["evaluator"]["fail_on_batch_nrs"],
+                toml::Value::Array(vec![toml::Value::Integer(3), toml::Value::Integer(9)])
+            );
+            let original: toml::Value = toml::from_str(&config.original_toml).unwrap();
+            assert_eq!(
+                original["children"][0]["override_replacements"]["dims"].as_str(),
+                Some("$(selected:4)")
+            );
+            assert!(
+                config.effective_document["children"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|child| child.get("override_replacements").is_none())
+            );
+            parsed.push(config);
+        }
+        assert_eq!(parsed[0].effective_document, parsed[1].effective_document);
+        std::fs::remove_file(path).unwrap();
+        for config in parsed {
+            for raw in [
+                config.original_toml.clone(),
+                toml::to_string(&config.effective_document).unwrap(),
+            ] {
+                let restored = parse(&raw, BTreeMap::new(), None).unwrap();
+                assert_eq!(restored.effective_document, config.effective_document);
+                let expected = preflight_children(config.controller().unwrap()).unwrap();
+                let actual = preflight_children(restored.controller().unwrap()).unwrap();
+                for (expected, actual) in expected.iter().zip(actual) {
+                    assert_eq!(expected.effective_document, actual.effective_document);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn child_overrides_work_without_shared_bindings_and_precede_validation() {
+        let raw = controller_document(
+            "integration_campaign",
+            toml::Value::String(CHILD_DOCUMENT.into()),
+        );
+        let plain = parse(&raw, BTreeMap::new(), None).unwrap();
+        let mut document: toml::Value = toml::from_str(&raw).unwrap();
+        document["children"][0].as_table_mut().unwrap().insert(
+            "override_replacements".into(),
+            toml::Value::Table(toml::map::Map::new()),
+        );
+        assert_eq!(
+            instantiate(document.clone(), BTreeMap::new(), None)
+                .unwrap()
+                .effective_document,
+            plain.effective_document
+        );
+        document["children"][0]["override_replacements"] =
+            toml::from_str("dims=4\npublish=false").unwrap();
+        let error = instantiate(document.clone(), BTreeMap::new(), None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("needs at least one publishing sample task"),
+            "{error}"
+        );
+        document["children"][0]["override_replacements"]["publish"] = toml::Value::Boolean(true);
+        let config = instantiate(document, BTreeMap::new(), None).unwrap();
+        assert_eq!(
+            preflight_children(config.controller().unwrap()).unwrap()[0].name,
+            "child-4-local"
+        );
+    }
+
+    #[test]
+    fn child_overrides_require_a_table_and_only_apply_to_campaign_children() {
+        for invalid in [
+            toml::Value::Integer(3),
+            toml::Value::String("bad".into()),
+            toml::Value::Array(vec![]),
+        ] {
+            let mut document: toml::Value = toml::from_str(&controller_document(
+                "integration_campaign",
+                toml::Value::String(CHILD_DOCUMENT.into()),
+            ))
+            .unwrap();
+            document["children"][0]
+                .as_table_mut()
+                .unwrap()
+                .insert("override_replacements".into(), invalid);
+            let error = instantiate(document, BTreeMap::new(), None)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("children[0].override_replacements must be a TOML table"),
+                "{error}"
+            );
+        }
+        let overrides: toml::Value = toml::from_str("dims=4").unwrap();
+        for kind in ["parameter_scan", "hyperparameter_tuning"] {
+            let mut document: toml::Value = toml::from_str(&controller_document(
+                kind,
+                toml::Value::String(CHILD_DOCUMENT.into()),
+            ))
+            .unwrap();
+            document["child"]
+                .as_table_mut()
+                .unwrap()
+                .insert("override_replacements".into(), overrides.clone());
+            let error = instantiate(document, BTreeMap::new(), None)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("unknown field") && error.contains("override_replacements"),
+                "{error}"
+            );
+        }
+        for kind in ["integration", "integration_campaign"] {
+            let raw = format!("kind='{kind}'\nname='run'\noverride_replacements={{dims=4}}");
+            let error = parse(&raw, BTreeMap::new(), None).unwrap_err().to_string();
+            assert!(
+                error.contains("override_replacements") && error.contains("not valid"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_keys_in_parent_and_child_replacements_keep_their_scopes() {
+        for (binding, expected) in [
+            (toml::Value::Integer(3), 3),
+            (toml::Value::String("$(dims:1)".into()), 99),
+        ] {
+            let mut document: toml::Value = toml::from_str(&controller_document(
+                "integration_campaign",
+                toml::Value::String(CHILD_DOCUMENT.into()),
+            ))
+            .unwrap();
+            // Ordinary replacements already contain dims=99. This duplicate is
+            // intentional: the child table has its own value, or forwards 99.
+            document["name"] = toml::Value::String("parent-$(dims:0)".into());
+            document.as_table_mut().unwrap().insert(
+                "child_replacements".into(),
+                toml::Value::Table(toml::map::Map::from_iter([("dims".into(), binding)])),
+            );
+            let config = instantiate(document, BTreeMap::new(), None).unwrap();
+            assert_eq!(config.name, "parent-99");
+            for raw in [
+                config.original_toml.clone(),
+                toml::to_string(&config.effective_document).unwrap(),
+            ] {
+                let restored = parse(&raw, BTreeMap::new(), None).unwrap();
+                assert_eq!(restored.name, "parent-99");
+                assert_eq!(
+                    preflight_children(restored.controller().unwrap()).unwrap()[0].name,
+                    format!("child-{expected}-local")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shared_child_replacements_can_reference_external_parent_bindings() {
+        let mut document: toml::Value = toml::from_str(&controller_document(
+            "integration_campaign",
+            toml::Value::String(CHILD_DOCUMENT.into()),
+        ))
+        .unwrap();
+        document.as_table_mut().unwrap().insert(
+            "child_replacements".into(),
+            toml::from_str("dims = '$(shared_dims:3)'").unwrap(),
+        );
+        let config = instantiate(
+            document,
+            BTreeMap::from([("shared_dims".into(), toml::Value::Integer(4))]),
+            None,
+        )
+        .unwrap();
+        let child = &preflight_children(config.controller().unwrap()).unwrap()[0];
+        // Parent's ordinary label/dims rules still do not leak into the child.
+        assert_eq!(child.name, "child-4-local");
+        assert_eq!(
+            child.effective_document["task_queue"][0]["stop_condition"]["max_samples"].as_integer(),
+            Some(12)
+        );
+    }
+
+    #[test]
+    fn child_replacements_are_campaign_only_and_require_a_table() {
+        for value in [
+            toml::Value::Integer(3),
+            toml::Value::String("bad".into()),
+            toml::Value::Array(vec![]),
+        ] {
+            let mut document: toml::Value = toml::from_str(&controller_document(
+                "integration_campaign",
+                toml::Value::String(CHILD_DOCUMENT.into()),
+            ))
+            .unwrap();
+            document
+                .as_table_mut()
+                .unwrap()
+                .insert("child_replacements".into(), value);
+            let error = instantiate(document, BTreeMap::new(), None)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("child_replacements must be a TOML table"),
+                "{error}"
+            );
+        }
+        let empty = toml::Value::Table(toml::map::Map::new());
+        for kind in ["parameter_scan", "hyperparameter_tuning"] {
+            let mut document: toml::Value = toml::from_str(&controller_document(
+                kind,
+                toml::Value::String(CHILD_DOCUMENT.into()),
+            ))
+            .unwrap();
+            document
+                .as_table_mut()
+                .unwrap()
+                .insert("child_replacements".into(), empty.clone());
+            let error = instantiate(document, BTreeMap::new(), None)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("child_replacements") && error.contains("not valid"),
+                "{error}"
+            );
+        }
+        assert!(
+            parse(
+                "name='leaf'\nchild_replacements={dims=3}",
+                BTreeMap::new(),
+                None
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("child_replacements")
+        );
+        let raw = controller_document(
+            "integration_campaign",
+            toml::Value::String(CHILD_DOCUMENT.into()),
+        );
+        let plain = parse(&raw, BTreeMap::new(), None).unwrap();
+        let mut document: toml::Value = toml::from_str(&raw).unwrap();
+        document
+            .as_table_mut()
+            .unwrap()
+            .insert("child_replacements".into(), empty);
+        assert_eq!(
+            instantiate(document, BTreeMap::new(), None)
+                .unwrap()
+                .effective_document,
+            plain.effective_document
+        );
     }
 
     #[test]

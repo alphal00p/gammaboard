@@ -185,14 +185,20 @@ They do not accept an integration task queue or a parent evaluator.
 
 | Kind | Settings and example |
 | --- | --- |
-| `integration_campaign` | `children`, `allocation`, `stop_condition`, optional `target`; [card](../resources/templates/runs/tetrahedron-campaign.toml) |
+| `integration_campaign` | `children`, optional `child_run` / `child_replacements`, `allocation`, `stop_condition`, optional `target`; [card](../resources/templates/runs/tetrahedron-campaign.toml) |
 | `parameter_scan` | `parameters`, `child`, `measurement`, `max_concurrent_runs`; [card](../resources/templates/runs/tetrahedron-scan.toml) |
 | `hyperparameter_tuning` | `parameters`, `child`, `objective`, `optimizer`, `max_concurrent_trials`; [card](../resources/templates/runs/tetrahedron-tuning.toml) |
 
-Child `run` is an inline TOML string or `{ file = "path.toml" }`. Relative references
-are resolved and contents frozen at submission. Generated parameter values override
-child `replacements`, which override the child card's defaults. A scan/categorical
-source chooses exactly one of `values`, `linspace`, or `range`. Tuning supports
+Child `run` is an inline TOML string or `{ file = "path.toml" }`. An integration
+campaign can set a top-level `child_run` using the same syntax; children inherit it
+when they omit `run`, and an explicit child `run` overrides it. Without `child_run`,
+each child must supply `run`. Relative references are resolved and contents frozen
+at submission, including the default source. Generated parameter values override
+child `replacements`, which override the child card's defaults. Campaign-wide
+`child_replacements` take precedence over both child layers; a child's optional
+`override_replacements` takes highest priority (see [Replacements](#replacements)).
+
+A scan/categorical source chooses exactly one of `values`, `linspace`, or `range`. Tuning supports
 `grid_search` (no parameters), `random_search`, and `egobox` with typed `params`.
 
 Campaigns sum independent child estimates with signed coefficients and combine
@@ -311,6 +317,49 @@ replacements = { samples = 10000, center = 0.5 }
 # stop_condition = { max_samples = "$(samples:1000)" }
 # source = { kind = "expression", expr = "(x - $(center:0.0))^2" }
 ```
+
+Integration campaigns also accept a top-level `child_replacements` table. These
+shared values are merged into every child's `replacements` table and take
+precedence over ordinary per-child bindings and defaults in the child card. To
+make an explicit exception, set `override_replacements` on that child. Priority,
+highest first:
+
+1. `children.override_replacements`
+2. Campaign `child_replacements`
+3. `children.replacements`
+4. The child card's own `replacements`
+5. Placeholder fallback
+
+Unused keys have no effect. Ordinary parent `replacements` keep their existing
+scope; shared values and per-child bindings (including overrides) can reference
+them with `$(name:default)`. A key may appear in both parent `replacements` and
+`child_replacements`: the parent value applies to parent placeholders, and the
+shared child value applies to children unless explicitly overridden. For example,
+`child_replacements = { state_folder = "$(state_folder:states/fallback)" }`
+explicitly forwards the regular parent replacement.
+
+```toml
+kind = "integration_campaign"
+name = "campaign"
+child_run = { file = "child.toml" }
+child_replacements = { state_folder = "states/common" }
+stop_condition = { max_total_samples = 100000 }
+
+[[children]]
+name = "first"
+replacements = { graph_group = 0 }
+
+[[children]]
+name = "second"
+replacements = { graph_group = 1 }
+override_replacements = { state_folder = "states/alternative" }
+```
+
+The child card uses `$(state_folder:states/fallback)` and `$(graph_group:0)` where
+needed. Shared bindings are resolved when the campaign definition is parsed; the
+stored effective definition contains an explicit source and merged replacement
+table for each child, while the original definition retains the separate tables.
+Shared replacements also apply to children with an explicit `run` override.
 
 ## Stratified inference
 
