@@ -91,9 +91,9 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 
 [patch.crates-io]
 # Match the community kernel and Typst dependencies pinned by GammaLoop.
-symbolica = { git = "https://github.com/lcnbr/symbolica", rev = "275c4ba2ca3ab9fb1ffd766c3e93e6c2eb2cd4b5" }
-numerica = { git = "https://github.com/lcnbr/symbolica", rev = "275c4ba2ca3ab9fb1ffd766c3e93e6c2eb2cd4b5" }
-graphica = { git = "https://github.com/lcnbr/symbolica", rev = "275c4ba2ca3ab9fb1ffd766c3e93e6c2eb2cd4b5" }
+symbolica = { git = "https://github.com/lcnbr/symbolica", rev = "baa30290c40bd07ac0b8a80e9571efa9e883ab4b" }
+numerica = { git = "https://github.com/lcnbr/symbolica", rev = "baa30290c40bd07ac0b8a80e9571efa9e883ab4b" }
+graphica = { git = "https://github.com/lcnbr/symbolica", rev = "baa30290c40bd07ac0b8a80e9571efa9e883ab4b" }
 symbolica-typst-plugin = { git = "https://github.com/symbolica-dev/symbolica-typst-plugin", rev = "57b7455b37c30f4f87353c0073e49f5225e937ab" }
 clarabel = { git = "https://github.com/alphal00p/gammaloop", rev = "26f7391a92be614c5ba12141ea5eb472a30dfd2f" }
 

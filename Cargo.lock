@@ -2326,7 +2326,7 @@ dependencies = [
 [[package]]
 name = "graphica"
 version = "3.0.1"
-source = "git+https://github.com/lcnbr/symbolica?rev=275c4ba2ca3ab9fb1ffd766c3e93e6c2eb2cd4b5#275c4ba2ca3ab9fb1ffd766c3e93e6c2eb2cd4b5"
+source = "git+https://github.com/lcnbr/symbolica?rev=baa30290c40bd07ac0b8a80e9571efa9e883ab4b#baa30290c40bd07ac0b8a80e9571efa9e883ab4b"
 dependencies = [
  "ahash",
  "dyn-clone",
@@ -3674,7 +3674,7 @@ dependencies = [
 [[package]]
 name = "numerica"
 version = "3.0.1"
-source = "git+https://github.com/lcnbr/symbolica?rev=275c4ba2ca3ab9fb1ffd766c3e93e6c2eb2cd4b5#275c4ba2ca3ab9fb1ffd766c3e93e6c2eb2cd4b5"
+source = "git+https://github.com/lcnbr/symbolica?rev=baa30290c40bd07ac0b8a80e9571efa9e883ab4b#baa30290c40bd07ac0b8a80e9571efa9e883ab4b"
 dependencies = [
  "ahash",
  "astro-float",
@@ -5603,7 +5603,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 [[package]]
 name = "symbolica"
 version = "3.0.1"
-source = "git+https://github.com/lcnbr/symbolica?rev=275c4ba2ca3ab9fb1ffd766c3e93e6c2eb2cd4b5#275c4ba2ca3ab9fb1ffd766c3e93e6c2eb2cd4b5"
+source = "git+https://github.com/lcnbr/symbolica?rev=baa30290c40bd07ac0b8a80e9571efa9e883ab4b#baa30290c40bd07ac0b8a80e9571efa9e883ab4b"
 dependencies = [
  "ahash",
  "append-only-vec",
