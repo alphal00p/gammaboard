@@ -751,7 +751,7 @@ checksum = "c8d4a3bb8b1e0c1050499d1815f5ab16d04f0959b233085fb31653fbfc9d98f9"
 [[package]]
 name = "clarabel"
 version = "0.11.1"
-source = "git+https://github.com/alphal00p/gammaloop?rev=abbfed3243078abd09c2acb044023495bba87baf#abbfed3243078abd09c2acb044023495bba87baf"
+source = "git+https://github.com/alphal00p/gammaloop?rev=ded1b536fb01fff466a0822205f27fbe16ff9593#ded1b536fb01fff466a0822205f27fbe16ff9593"
 dependencies = [
  "amd",
  "cfg-if",
@@ -811,7 +811,7 @@ version = "3.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "faf9468729b8cbcea668e36183cb69d317348c2e08e994829fb56ebfdfbaac34"
 dependencies = [
- "windows-sys 0.48.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1360,7 +1360,7 @@ dependencies = [
 [[package]]
 name = "dot-parser"
 version = "0.5.1"
-source = "git+https://github.com/alphal00p/gammaloop?rev=abbfed3243078abd09c2acb044023495bba87baf#abbfed3243078abd09c2acb044023495bba87baf"
+source = "git+https://github.com/alphal00p/gammaloop?rev=ded1b536fb01fff466a0822205f27fbe16ff9593#ded1b536fb01fff466a0822205f27fbe16ff9593"
 dependencies = [
  "either",
  "pest",
@@ -1677,7 +1677,7 @@ dependencies = [
 [[package]]
 name = "feynkit-amplitude"
 version = "0.1.0"
-source = "git+https://github.com/alphal00p/gammaloop?rev=abbfed3243078abd09c2acb044023495bba87baf#abbfed3243078abd09c2acb044023495bba87baf"
+source = "git+https://github.com/alphal00p/gammaloop?rev=ded1b536fb01fff466a0822205f27fbe16ff9593#ded1b536fb01fff466a0822205f27fbe16ff9593"
 dependencies = [
  "feynkit-graph",
  "feynkit-model",
@@ -1691,7 +1691,7 @@ dependencies = [
 [[package]]
 name = "feynkit-cff"
 version = "0.1.0"
-source = "git+https://github.com/alphal00p/gammaloop?rev=abbfed3243078abd09c2acb044023495bba87baf#abbfed3243078abd09c2acb044023495bba87baf"
+source = "git+https://github.com/alphal00p/gammaloop?rev=ded1b536fb01fff466a0822205f27fbe16ff9593#ded1b536fb01fff466a0822205f27fbe16ff9593"
 dependencies = [
  "bincode",
  "feynkit-graph",
@@ -1708,7 +1708,7 @@ dependencies = [
 [[package]]
 name = "feynkit-generator"
 version = "0.1.0"
-source = "git+https://github.com/alphal00p/gammaloop?rev=abbfed3243078abd09c2acb044023495bba87baf#abbfed3243078abd09c2acb044023495bba87baf"
+source = "git+https://github.com/alphal00p/gammaloop?rev=ded1b536fb01fff466a0822205f27fbe16ff9593#ded1b536fb01fff466a0822205f27fbe16ff9593"
 dependencies = [
  "bincode",
  "bincode-trait-derive",
@@ -1728,7 +1728,7 @@ dependencies = [
 [[package]]
 name = "feynkit-graph"
 version = "0.1.0"
-source = "git+https://github.com/alphal00p/gammaloop?rev=abbfed3243078abd09c2acb044023495bba87baf#abbfed3243078abd09c2acb044023495bba87baf"
+source = "git+https://github.com/alphal00p/gammaloop?rev=ded1b536fb01fff466a0822205f27fbe16ff9593#ded1b536fb01fff466a0822205f27fbe16ff9593"
 dependencies = [
  "feynkit-kinematics",
  "feynkit-model",
@@ -1748,7 +1748,7 @@ dependencies = [
 [[package]]
 name = "feynkit-kinematics"
 version = "0.1.0"
-source = "git+https://github.com/alphal00p/gammaloop?rev=abbfed3243078abd09c2acb044023495bba87baf#abbfed3243078abd09c2acb044023495bba87baf"
+source = "git+https://github.com/alphal00p/gammaloop?rev=ded1b536fb01fff466a0822205f27fbe16ff9593#ded1b536fb01fff466a0822205f27fbe16ff9593"
 dependencies = [
  "linnet",
  "numerica",
@@ -1761,7 +1761,7 @@ dependencies = [
 [[package]]
 name = "feynkit-model"
 version = "0.1.0"
-source = "git+https://github.com/alphal00p/gammaloop?rev=abbfed3243078abd09c2acb044023495bba87baf#abbfed3243078abd09c2acb044023495bba87baf"
+source = "git+https://github.com/alphal00p/gammaloop?rev=ded1b536fb01fff466a0822205f27fbe16ff9593#ded1b536fb01fff466a0822205f27fbe16ff9593"
 dependencies = [
  "bincode",
  "bincode-trait-derive",
@@ -1779,7 +1779,7 @@ dependencies = [
 [[package]]
 name = "feynkit-tensor"
 version = "0.1.0"
-source = "git+https://github.com/alphal00p/gammaloop?rev=abbfed3243078abd09c2acb044023495bba87baf#abbfed3243078abd09c2acb044023495bba87baf"
+source = "git+https://github.com/alphal00p/gammaloop?rev=ded1b536fb01fff466a0822205f27fbe16ff9593#ded1b536fb01fff466a0822205f27fbe16ff9593"
 dependencies = [
  "feynkit-graph",
  "idenso",
@@ -2052,7 +2052,7 @@ dependencies = [
 [[package]]
 name = "gammaloop-api"
 version = "0.1.0"
-source = "git+https://github.com/alphal00p/gammaloop?rev=abbfed3243078abd09c2acb044023495bba87baf#abbfed3243078abd09c2acb044023495bba87baf"
+source = "git+https://github.com/alphal00p/gammaloop?rev=ded1b536fb01fff466a0822205f27fbe16ff9593#ded1b536fb01fff466a0822205f27fbe16ff9593"
 dependencies = [
  "ahash",
  "bincode",
@@ -2109,7 +2109,7 @@ dependencies = [
 [[package]]
 name = "gammaloop-tracing-filter"
 version = "0.1.0"
-source = "git+https://github.com/alphal00p/gammaloop?rev=abbfed3243078abd09c2acb044023495bba87baf#abbfed3243078abd09c2acb044023495bba87baf"
+source = "git+https://github.com/alphal00p/gammaloop?rev=ded1b536fb01fff466a0822205f27fbe16ff9593#ded1b536fb01fff466a0822205f27fbe16ff9593"
 dependencies = [
  "chrono",
  "clap",
@@ -2130,7 +2130,7 @@ dependencies = [
 [[package]]
 name = "gammaloop-tracing-filter-macros"
 version = "0.1.0"
-source = "git+https://github.com/alphal00p/gammaloop?rev=abbfed3243078abd09c2acb044023495bba87baf#abbfed3243078abd09c2acb044023495bba87baf"
+source = "git+https://github.com/alphal00p/gammaloop?rev=ded1b536fb01fff466a0822205f27fbe16ff9593#ded1b536fb01fff466a0822205f27fbe16ff9593"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2139,7 +2139,7 @@ dependencies = [
 [[package]]
 name = "gammaloop-workspace-hack"
 version = "0.1.0"
-source = "git+https://github.com/alphal00p/gammaloop?rev=abbfed3243078abd09c2acb044023495bba87baf#abbfed3243078abd09c2acb044023495bba87baf"
+source = "git+https://github.com/alphal00p/gammaloop?rev=ded1b536fb01fff466a0822205f27fbe16ff9593#ded1b536fb01fff466a0822205f27fbe16ff9593"
 dependencies = [
  "ahash",
  "arrayvec",
@@ -2188,7 +2188,7 @@ dependencies = [
 [[package]]
 name = "gammalooprs"
 version = "0.3.4"
-source = "git+https://github.com/alphal00p/gammaloop?rev=abbfed3243078abd09c2acb044023495bba87baf#abbfed3243078abd09c2acb044023495bba87baf"
+source = "git+https://github.com/alphal00p/gammaloop?rev=ded1b536fb01fff466a0822205f27fbe16ff9593#ded1b536fb01fff466a0822205f27fbe16ff9593"
 dependencies = [
  "ahash",
  "base62",
@@ -2661,7 +2661,7 @@ dependencies = [
 [[package]]
 name = "idenso"
 version = "0.3.0"
-source = "git+https://github.com/alphal00p/gammaloop?rev=abbfed3243078abd09c2acb044023495bba87baf#abbfed3243078abd09c2acb044023495bba87baf"
+source = "git+https://github.com/alphal00p/gammaloop?rev=ded1b536fb01fff466a0822205f27fbe16ff9593#ded1b536fb01fff466a0822205f27fbe16ff9593"
 dependencies = [
  "ahash",
  "bincode",
@@ -3098,7 +3098,7 @@ dependencies = [
 [[package]]
 name = "linnet"
 version = "0.17.0"
-source = "git+https://github.com/alphal00p/gammaloop?rev=abbfed3243078abd09c2acb044023495bba87baf#abbfed3243078abd09c2acb044023495bba87baf"
+source = "git+https://github.com/alphal00p/gammaloop?rev=ded1b536fb01fff466a0822205f27fbe16ff9593#ded1b536fb01fff466a0822205f27fbe16ff9593"
 dependencies = [
  "ahash",
  "bincode",
@@ -5207,7 +5207,7 @@ checksum = "02ef091d4e8b981dbaa4cc17789d00b53d5d2c001ae689f14e6093f30c529036"
 [[package]]
 name = "spenso"
 version = "0.6.0"
-source = "git+https://github.com/alphal00p/gammaloop?rev=abbfed3243078abd09c2acb044023495bba87baf#abbfed3243078abd09c2acb044023495bba87baf"
+source = "git+https://github.com/alphal00p/gammaloop?rev=ded1b536fb01fff466a0822205f27fbe16ff9593#ded1b536fb01fff466a0822205f27fbe16ff9593"
 dependencies = [
  "ahash",
  "append-only-vec",
@@ -5244,7 +5244,7 @@ dependencies = [
 [[package]]
 name = "spenso-hep-lib"
 version = "0.1.7"
-source = "git+https://github.com/alphal00p/gammaloop?rev=abbfed3243078abd09c2acb044023495bba87baf#abbfed3243078abd09c2acb044023495bba87baf"
+source = "git+https://github.com/alphal00p/gammaloop?rev=ded1b536fb01fff466a0822205f27fbe16ff9593#ded1b536fb01fff466a0822205f27fbe16ff9593"
 dependencies = [
  "idenso",
  "spenso",
@@ -5254,7 +5254,7 @@ dependencies = [
 [[package]]
 name = "spenso-macros"
 version = "0.3.2"
-source = "git+https://github.com/alphal00p/gammaloop?rev=abbfed3243078abd09c2acb044023495bba87baf#abbfed3243078abd09c2acb044023495bba87baf"
+source = "git+https://github.com/alphal00p/gammaloop?rev=ded1b536fb01fff466a0822205f27fbe16ff9593#ded1b536fb01fff466a0822205f27fbe16ff9593"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5638,7 +5638,7 @@ dependencies = [
 [[package]]
 name = "symbolica-notation"
 version = "0.1.0"
-source = "git+https://github.com/alphal00p/gammaloop?rev=abbfed3243078abd09c2acb044023495bba87baf#abbfed3243078abd09c2acb044023495bba87baf"
+source = "git+https://github.com/alphal00p/gammaloop?rev=ded1b536fb01fff466a0822205f27fbe16ff9593#ded1b536fb01fff466a0822205f27fbe16ff9593"
 dependencies = [
  "roxmltree",
  "symbolica",
@@ -5658,7 +5658,7 @@ dependencies = [
 [[package]]
 name = "symbolica-utils"
 version = "0.1.0"
-source = "git+https://github.com/alphal00p/gammaloop?rev=abbfed3243078abd09c2acb044023495bba87baf#abbfed3243078abd09c2acb044023495bba87baf"
+source = "git+https://github.com/alphal00p/gammaloop?rev=ded1b536fb01fff466a0822205f27fbe16ff9593#ded1b536fb01fff466a0822205f27fbe16ff9593"
 dependencies = [
  "bincode",
  "bincode-trait-derive",
@@ -5965,7 +5965,7 @@ dependencies = [
 [[package]]
 name = "three-dimensional-reps"
 version = "0.1.0"
-source = "git+https://github.com/alphal00p/gammaloop?rev=abbfed3243078abd09c2acb044023495bba87baf#abbfed3243078abd09c2acb044023495bba87baf"
+source = "git+https://github.com/alphal00p/gammaloop?rev=ded1b536fb01fff466a0822205f27fbe16ff9593#ded1b536fb01fff466a0822205f27fbe16ff9593"
 dependencies = [
  "bincode",
  "bincode-trait-derive",
@@ -6553,7 +6553,7 @@ dependencies = [
 [[package]]
 name = "vakint"
 version = "0.1.2"
-source = "git+https://github.com/alphal00p/gammaloop?rev=abbfed3243078abd09c2acb044023495bba87baf#abbfed3243078abd09c2acb044023495bba87baf"
+source = "git+https://github.com/alphal00p/gammaloop?rev=ded1b536fb01fff466a0822205f27fbe16ff9593#ded1b536fb01fff466a0822205f27fbe16ff9593"
 dependencies = [
  "ahash",
  "colored",
@@ -6928,7 +6928,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.48.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
