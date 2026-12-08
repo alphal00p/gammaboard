@@ -149,7 +149,19 @@ impl GammaLoopEvaluator {
                     "observable_target cannot be combined with reference_gaussian",
                 ));
             }
-            Self::resolve_observable_target(&integrand, target)?;
+            if target.histogram.trim().is_empty() {
+                return Err(EngineError::invalid_input(
+                    "observable_target histogram must be non-empty",
+                ));
+            }
+            if !matches!(
+                (&target.label, target.bin_index),
+                (Some(_), None) | (None, Some(_))
+            ) {
+                return Err(EngineError::invalid_input(
+                    "observable_target requires exactly one of 'label' or 'bin_index'",
+                ));
+            }
         }
         let sampling_channels =
             Self::sampling_channels(&integrand, params.graph_groups.as_deref())?;
