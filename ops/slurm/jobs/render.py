@@ -60,7 +60,7 @@ values.update({
     "CACHE_KEY": cache_key,
     "CARGO_BUILD": "cargo build --release --locked --workspace --bins"
     if family == "gammaboard"
-    else "cargo build --release --locked -p gammaloop-api --bin gammaloop --features ufo_support",
+    else "cargo build --release --locked -p gammaloop-api --bin gammaloop",
 })
 (build / "service.def").write_text(expand(template, values))
 (build / "prepared-images.json").write_text(json.dumps(prepared, indent=2) + "\n")

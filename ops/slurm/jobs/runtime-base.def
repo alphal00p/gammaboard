@@ -13,6 +13,9 @@ From: @DEBIAN_IMAGE@
     curl -fsSL https://github.com/apptainer/apptainer/releases/download/v1.5.0/apptainer_1.5.0_amd64.deb -o /tmp/apptainer.deb
     apt-get install -y --no-install-recommends /tmp/apptainer.deb
     rm /tmp/apptainer.deb
+    curl -fsSL https://github.com/vermaseren/form/releases/download/v5.0.2/form-5.0.2-x86_64-linux.tar.gz \
+        | tar -xz -C /usr/local/bin --strip-components=1 form-5.0.2-x86_64-linux/form form-5.0.2-x86_64-linux/tform
+    chmod 755 /usr/local/bin/form /usr/local/bin/tform
     set -- /usr/lib/postgresql/*/bin
     PG_BINDIR="$1"
     for bin in initdb pg_ctl psql createdb dropdb pg_dump pg_restore; do
@@ -25,5 +28,6 @@ From: @DEBIAN_IMAGE@
 
 %test
     g++ --version
+    form -v
     pg_ctl --version
     apptainer --version
