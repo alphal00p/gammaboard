@@ -63,6 +63,10 @@ def container_command(manifest, command, gpu=False):
     for bind in manifest.get("binds",[manifest["workspace"]]): args += ["--bind",bind]
     if gpu:
         args.append("--nv")
+        if os.environ.get("CUDA_VISIBLE_DEVICES"):
+            env["APPTAINERENV_CUDA_VISIBLE_DEVICES"] = os.environ["CUDA_VISIBLE_DEVICES"]
+        if os.environ.get("CUDA_DEVICE_ORDER"):
+            env["APPTAINERENV_CUDA_DEVICE_ORDER"] = os.environ["CUDA_DEVICE_ORDER"]
     return [*args, image["path"], *command], env
 
 

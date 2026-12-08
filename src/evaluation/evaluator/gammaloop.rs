@@ -1,6 +1,6 @@
 #[cfg(test)]
 use super::gammaloop_config::GammaLoopPreprocessing;
-pub use super::gammaloop_config::{GammaLoopParams, TrainingProjection};
+pub use super::gammaloop_config::{GammaLoopParams, ObservableTarget, TrainingProjection};
 use crate::core::EngineResultExt;
 #[cfg(test)]
 use crate::{AccumulatorConfig, AccumulatorState, BatchResult};
@@ -36,12 +36,19 @@ use crate::{
     resources::resolve_resource_path,
 };
 
+#[derive(Debug, Clone)]
+struct ResolvedObservableTarget {
+    histogram: String,
+    bin_index: usize,
+}
+
 pub struct GammaLoopEvaluator {
     integrand: ProcessIntegrand,
     model: Model,
     metadata: GammaLoopMetadata,
     momentum_space: bool,
     training_projection: TrainingProjection,
+    observable_target: Option<ResolvedObservableTarget>,
     graph_groups: Option<Vec<usize>>,
     domain: Domain,
     reference_gaussian: Option<GaussianReferenceFunction>,
@@ -59,6 +66,8 @@ struct GammaLoopMetadata {
     graph_groups: Option<Vec<usize>>,
     sampling_channels: Vec<SamplingChannelInspection>,
     sampling: SamplingSettingsParser,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    observable_target: Option<ObservableTarget>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reference_gaussian: Option<GaussianReferenceFunction>,
 }
@@ -134,6 +143,14 @@ impl GammaLoopEvaluator {
             .map(|reference| reference.for_integrand(&integrand))
             .transpose()
             .build_err()?;
+        if let Some(target) = params.observable_target.as_ref() {
+            if reference_gaussian.is_some() {
+                return Err(EngineError::invalid_input(
+                    "observable_target cannot be combined with reference_gaussian",
+                ));
+            }
+            Self::resolve_observable_target(&integrand, target)?;
+        }
         let sampling_channels =
             Self::sampling_channels(&integrand, params.graph_groups.as_deref())?;
         let momentum_space = params.momentum_space;
@@ -152,6 +169,7 @@ impl GammaLoopEvaluator {
             graph_groups: params.graph_groups,
             sampling_channels,
             sampling: integrand.get_settings().sampling.as_parser(),
+            observable_target: params.observable_target,
             reference_gaussian,
         };
         Ok((integrand, model, metadata))
@@ -485,6 +503,16 @@ impl GammaLoopEvaluator {
                         EngineError::build(format!("failed to warm up integrand: {err}"))
                     })
             })?;
+            let observable_target = params
+                .observable_target
+                .as_ref()
+                .map(|target| Self::resolve_observable_target(&integrand, target))
+                .transpose()?;
+            if observable_target.is_some() && metadata.reference_gaussian.is_some() {
+                return Err(EngineError::invalid_input(
+                    "observable_target cannot be combined with reference_gaussian",
+                ));
+            }
             Ok(Self {
                 integrand,
                 model,
@@ -492,6 +520,7 @@ impl GammaLoopEvaluator {
                 reference_gaussian: metadata.reference_gaussian.clone(),
                 metadata,
                 training_projection: params.training_projection,
+                observable_target,
                 graph_groups: params.graph_groups,
                 domain,
             })
@@ -502,6 +531,65 @@ impl GammaLoopEvaluator {
                 Self::panic_message(payload)
             ))),
         }
+    }
+
+    fn resolve_observable_target(
+        integrand: &ProcessIntegrand,
+        target: &ObservableTarget,
+    ) -> Result<ResolvedObservableTarget, EngineError> {
+        let accumulator = Self::call_external("new_observable_accumulator", || {
+            integrand.new_observable_accumulator()
+        })?;
+        let bundle = accumulator.snapshot_bundle();
+        let histogram = bundle.histograms.get(&target.histogram).ok_or_else(|| {
+            EngineError::invalid_input(format!(
+                "observable_target histogram '{}' is not configured on this integrand",
+                target.histogram
+            ))
+        })?;
+        let bin_index = match (&target.label, target.bin_index) {
+            (Some(label), None) => {
+                let mut matches = histogram
+                    .bins
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, bin)| bin.label.as_deref() == Some(label.as_str()))
+                    .map(|(index, _)| index);
+                let first = matches.next().ok_or_else(|| {
+                    EngineError::invalid_input(format!(
+                        "observable_target label '{}' not found in histogram '{}'",
+                        label, target.histogram
+                    ))
+                })?;
+                if matches.next().is_some() {
+                    return Err(EngineError::invalid_input(format!(
+                        "observable_target label '{}' matched multiple bins in histogram '{}'",
+                        label, target.histogram
+                    )));
+                }
+                first
+            }
+            (None, Some(index)) => {
+                if index >= histogram.bins.len() {
+                    return Err(EngineError::invalid_input(format!(
+                        "observable_target bin_index {} out of range for histogram '{}' ({} bins)",
+                        index,
+                        target.histogram,
+                        histogram.bins.len()
+                    )));
+                }
+                index
+            }
+            _ => {
+                return Err(EngineError::invalid_input(
+                    "observable_target requires exactly one of 'label' or 'bin_index'",
+                ));
+            }
+        };
+        Ok(ResolvedObservableTarget {
+            histogram: target.histogram.clone(),
+            bin_index,
+        })
     }
 
     fn returned_result_value(result: &EvaluationResult) -> num::Complex<f64> {
@@ -734,7 +822,8 @@ impl Evaluator for GammaLoopEvaluator {
         emit: &mut dyn FnMut(crate::SampleOutput) -> Result<(), EngineError>,
     ) -> Result<(), EngineError> {
         request.validate(&self.descriptor())?;
-        let mut observables = if request.observables {
+        let need_observables = request.observables || self.observable_target.is_some();
+        let mut observables = if need_observables {
             Some(Self::call_external("new_observable_accumulator", || {
                 self.integrand.new_observable_accumulator()
             })?)
@@ -749,7 +838,38 @@ impl Evaluator for GammaLoopEvaluator {
                 EvalBatchOptions::default(),
             )?;
             let result = &results[0];
-            let value = Self::project_result_value(result);
+            let bundle = if let Some(observables) = &mut observables {
+                Self::call_external("reset_observable_sample", || {
+                    observables.restore_snapshot_bundle(empty.as_ref().unwrap())
+                })?;
+                Self::call_external("accumulate_observable_sample", || {
+                    observables.accumulate_sample(&result.event_groups, &F(1.0))
+                })?;
+                Some(observables.snapshot_bundle())
+            } else {
+                None
+            };
+            let value = if let Some(target) = &self.observable_target {
+                let obs_val = bundle
+                    .as_ref()
+                    .and_then(|b| b.histograms.get(&target.histogram))
+                    .and_then(|h| h.bins.get(target.bin_index))
+                    .map(|bin| bin.sum_weights)
+                    .ok_or_else(|| {
+                        EngineError::eval(format!(
+                            "observable_target '{}:{}' missing from sample bundle",
+                            target.histogram, target.bin_index
+                        ))
+                    })?;
+                if !obs_val.is_finite() {
+                    return Err(EngineError::eval(
+                        "non-finite observable_target value in GammaLoop sample",
+                    ));
+                }
+                num::Complex::new(obs_val, 0.0)
+            } else {
+                Self::project_result_value(result)
+            };
             let mut sample = crate::SampleOutput::values(
                 request
                     .components
@@ -759,23 +879,21 @@ impl Evaluator for GammaLoopEvaluator {
             );
             if request.details {
                 sample.evaluation = Some(crate::SampleEvaluation {
-                    integrand_value_re: result.integrand_result.re.0,
-                    integrand_value_im: result.integrand_result.im.0,
-                    parameterization_jacobian: result.parameterization_jacobian.map(|j| j.0),
+                    integrand_value_re: value.re,
+                    integrand_value_im: value.im,
+                    parameterization_jacobian: if self.observable_target.is_some() {
+                        Some(1.0)
+                    } else {
+                        result.parameterization_jacobian.map(|j| j.0)
+                    },
                 });
             }
             if request.diagnostics {
                 sample.diagnostics =
                     Some(GammaLoopAccumulatorState::diagnostics_from_evaluation_results(&results));
             }
-            if let Some(observables) = &mut observables {
-                Self::call_external("reset_observable_sample", || {
-                    observables.restore_snapshot_bundle(empty.as_ref().unwrap())
-                })?;
-                Self::call_external("accumulate_observable_sample", || {
-                    observables.accumulate_sample(&result.event_groups, &F(1.0))
-                })?;
-                sample.observables = Some(observables.snapshot_bundle());
+            if request.observables {
+                sample.observables = bundle;
             }
             emit(sample)?;
         }

@@ -1,4 +1,4 @@
-pub use super::gammaloop_config::{GammaLoopParams, TrainingProjection};
+pub use super::gammaloop_config::{GammaLoopParams, ObservableTarget, TrainingProjection};
 
 use crate::core::EngineError;
 use crate::evaluation::{Batch, Evaluator};

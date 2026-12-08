@@ -317,3 +317,39 @@ fn reduce_results(
     };
     Ok(state)
 }
+
+#[test]
+fn observable_target_params_deserialize_label_or_bin_index() {
+    let by_label: GammaLoopParams = toml::from_str(
+        r#"
+state_folder = "states/demo"
+integrand_name = "NNLO"
+observable_target = { histogram = "afb_electron", label = "signed" }
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        by_label.observable_target,
+        Some(ObservableTarget {
+            histogram: "afb_electron".to_string(),
+            label: Some("signed".to_string()),
+            bin_index: None,
+        })
+    );
+
+    let by_index: GammaLoopParams = toml::from_str(
+        r#"
+state_folder = "states/demo"
+observable_target = { histogram = "afb_electron", bin_index = 2 }
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        by_index.observable_target,
+        Some(ObservableTarget {
+            histogram: "afb_electron".to_string(),
+            label: None,
+            bin_index: Some(2),
+        })
+    );
+}

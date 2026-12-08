@@ -20,7 +20,7 @@ use self::process::ProcessEvaluator;
 #[cfg(feature = "symbolica")]
 use self::symbolica::SymbolicaEngine;
 use self::unit::UnitEvaluator;
-pub use gammaloop::GammaLoopParams;
+pub use gammaloop::{GammaLoopParams, ObservableTarget};
 pub use process::{ProcessEvaluatorParams, ProcessOutput};
 pub use symbolica_config::SymbolicaParams;
 pub use unit::UnitEvaluatorParams;

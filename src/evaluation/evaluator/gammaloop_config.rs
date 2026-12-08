@@ -30,6 +30,19 @@ impl TrainingProjection {
     }
 }
 
+/// Optional native GammaLoop observable histogram bin used as the primary scalar target
+/// (`[bin_weight, 0.0]`) for sampler training, Voronoi stratification, and campaign allocation,
+/// while still accumulating all configured observable histograms.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ObservableTarget {
+    pub histogram: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bin_index: Option<usize>,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct GammaLoopParams {
@@ -41,6 +54,9 @@ pub struct GammaLoopParams {
     pub momentum_space: bool,
     pub use_f128: bool,
     pub training_projection: TrainingProjection,
+    /// Optional observable bin to target for primary values, training feedback, and stratification.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observable_target: Option<ObservableTarget>,
     /// Replace physics with known normalization and second-moment targets.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reference_gaussian: Option<GaussianReferenceFunction>,
@@ -74,6 +90,7 @@ impl Default for GammaLoopParams {
             momentum_space: false,
             use_f128: false,
             training_projection: TrainingProjection::default(),
+            observable_target: None,
             reference_gaussian: None,
             preprocessing: GammaLoopPreprocessing::default(),
         }
