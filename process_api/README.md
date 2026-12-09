@@ -62,7 +62,7 @@ the reserved keys `domain` or `evaluator_metadata`.
 | Role | Python callback | Result |
 | --- | --- | --- |
 | Evaluator discovery | `descriptor()` | `EvaluatorDescriptor(domain, components, observables=False, details=False, diagnostics=False, scalar_projection=None)` |
-| Evaluator | `evaluate(xs_discrete, xs_continuous, request)` | `EvaluationBatch(values, observables=None, details=None, diagnostics=None)` |
+| Evaluator | `evaluate(xs_discrete, xs_continuous, request)` | `EvaluationBatch(values, observables=None, details=None, diagnostics=None, observable_samples=None)` |
 | Sampler | `generate(max_samples)` | `SampleBatch(xs_discrete, xs_continuous, weights, training_remaining=None)` or `WAITING` / `FINISHED` |
 | Sampler feedback | `feedback(feedback)` | Complete draw with masked `.values`, `.unmasked_values`, and optional `.strata` |
 | Materializer | `materialize_batch(latent_batch)` | `Batch(xs_discrete, xs_continuous, weights)` |
@@ -86,9 +86,18 @@ select integration/plot outputs through the task accumulator. Explicit descripto
 avoid starting a probe on the service host. See the [selected-output contract](protocol.md#selected-output-evaluator-contract)
 for validation, binary encoding, sidecar fields and discovery deployment constraints.
 
-Negotiated binary observable output reuses a layout and sends sparse per-sample
-updates. Completed-batch compression in the database is a separate step; see the
-[pipeline comparison](../docs/training-pipeline.md#5-evaluator-results-and-the-two-observable-encodings).
+Observable output can use `observable_samples=[ObservableContribution(definition,
+sample), ...]`, where `sample` is a FeynKit `ObservableSample` with `to_bytes()`
+(or those binary bytes). Include `request.weights[i]` when preparing each sample.
+The definition is sent once and upstream sample bytes pass through without a
+GammaLoop dependency in the SDK. JSON transport requires objects with `to_json()`.
+Legacy `observables=[snapshot, ...]` stays unweighted and is sent losslessly as
+JSON within the binary envelope. The receiver validates and reduces both forms
+using FeynKit. The host needs the `symbolica` feature for observables.
+
+Selected-output evaluators use `gammaboard-evaluation-v3` and binary v3; update the
+SDK and worker together. Sampler JSON-RPC remains v10. Queue deltas use a separate
+versioned format; see [observable transport](../docs/gammaloop-observables.md).
 
 Legacy classes implementing only `eval(xs_discrete, xs_continuous)` remain supported
 with explicit `domain` and `output`. `ObservableBatch` is a compatibility alias for

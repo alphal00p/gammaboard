@@ -124,7 +124,7 @@ impl SamplerAggregatorCheckpoint {
     pub fn reduced_carryover_batch_size(&self, max_batch_size: usize) -> usize {
         let reduced =
             ((self.queue.batch_size_current as f64) * MAX_BATCH_SIZE_DOWN_FACTOR).round() as usize;
-        reduced.clamp(MIN_BATCH_SIZE, max_batch_size)
+        reduced.clamp(MIN_BATCH_SIZE.min(max_batch_size), max_batch_size)
     }
 }
 
@@ -374,6 +374,7 @@ where
     ) -> SamplerPerformanceMetrics {
         SamplerPerformanceMetrics {
             worker: crate::core::WorkerReportContext {
+                database_traffic: self.store.database_traffic(self.task.id),
                 report_sequence: self.report_sequence + 1,
                 task_generation: self.task.performance_generation,
                 epoch_started_at: Some(self.epoch_started_at),
@@ -1095,6 +1096,11 @@ where
                 "state":"failed", "task_id":self.task.id, "failed_at":chrono::Utc::now(), "error":error.to_string()
             })).await;
         }
+        // Include the checkpoint/publication transfer itself in the final report.
+        // A reporting outage must not turn a committed checkpoint into a failed save.
+        if let Err(error) = self.flush_performance_snapshot(true).await {
+            tracing::warn!(%error,"could not report checkpoint resource usage");
+        }
         result
     }
 
@@ -1183,6 +1189,10 @@ where
         let persist_snapshot = force
             || self.initial_round_trip_snapshot_pending
             || self.pending_persisted_completed_batches > 0;
+        if !persist_snapshot {
+            self.last_frontend_sync_at = Instant::now();
+            return Ok(());
+        }
         let cleared_initial_round_trip = persist_snapshot;
         let observable = self.observable_state.clone();
         let sampler_output =
@@ -1201,30 +1211,22 @@ where
         let handle = ReadyTask::spawn(self.io.handle(), wake, async move {
             let _io = busy.io();
             let started = Instant::now();
-            let (current_accumulator, snapshot) = tokio::task::spawn_blocking(move || {
-                let current = observable
-                    .to_json()
-                    .map_err(|e| StoreError::store(e.to_string()))?;
-                let snapshot = if persist_snapshot {
-                    Some(match sampler_output {
-                        Some(output) => output,
-                        None => observable
-                            .to_persistent_json()
-                            .map_err(|e| StoreError::store(e.to_string()))?,
-                    })
-                } else {
-                    None
-                };
-                Ok::<_, StoreError>((current, snapshot))
+            let publication = tokio::task::spawn_blocking(move || {
+                Ok::<_, StoreError>(crate::core::AggregationPublication {
+                    current: observable
+                        .to_json()
+                        .map_err(|e| StoreError::store(e.to_string()))?,
+                    output: sampler_output,
+                    publish_current: persist_snapshot,
+                })
             })
             .await
-            .map_err(|e| StoreError::store(format!("observable snapshot worker: {e}")))??;
+            .map_err(|e| StoreError::store(format!("observable publication worker: {e}")))??;
             store
-                .save_aggregation_with_uptime(
+                .publish_aggregation(
                     run_id,
                     task_id,
-                    &current_accumulator,
-                    snapshot.as_ref(),
+                    publication,
                     flushed_completed_batches,
                     sampler_uptime_ms,
                 )
@@ -1965,6 +1967,8 @@ mod tests {
 
         assert_eq!(snapshot.reduced_carryover_batch_size(512), 32);
         assert_eq!(snapshot.reduced_carryover_batch_size(24), 24);
+        assert_eq!(snapshot.reduced_carryover_batch_size(8), 8);
+        assert_eq!(snapshot.reduced_carryover_batch_size(1), 1);
     }
 
     #[test]

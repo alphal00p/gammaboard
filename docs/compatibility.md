@@ -9,60 +9,48 @@ helper revisions. Package versions alone do not establish format compatibility.
 | --- | --- |
 | GammaBoard and Python SDK package | 0.3 |
 | Process protocol | `gammaboard-jsonrpc-v10` |
-| Selected-output evaluator extension | `gammaboard-evaluation-v1` |
-| Selected-output binary encoding | `gammaboard-evaluation-binary-v1` |
-| Database model | 14 |
-| Batch accumulator payload | `GBAC` followed by byte `0x01` (compressed MessagePack) |
-| Sampler checkpoint / saved sampler envelope | 6 |
+| Selected-output evaluator contract | `gammaboard-evaluation-v3` |
+| Selected-output binary encoding | `gammaboard-evaluation-binary-v3` |
+| Database model | 21 |
+| Batch accumulator payload | `GBAC` followed by byte `0x03` (compressed MessagePack and FeynKit deltas) |
+| Sampler checkpoint / saved sampler envelope | 10 |
 | Queue envelope | `GBQ` + `0x04`; guided packets use `0x05` to disable input prefetch |
 | Performance responses | 2 |
 | Management API | `/api/v1` |
-| Result export/import bundle | 2 |
+| Result export/import bundle | 5 |
 
-[Runtime checks](../src/compatibility.rs) reject unsupported formats. Database
-models 9–14 have sequential migrations from model 8. They preserve existing JSON batch
-results and checkpoints; new workers write compact binary accumulators. Histogram
-layouts are stored once per task and layout hash, including stratified layouts.
-Schema rows and results are committed together and removed with their task. Model 11
-removes the maintained queue counters and their trigger; readers derive counts
-from batch status using indexes. Model 12 adds rebuildable dashboard resources and
-per-publisher telemetry revisions. Model 13 replaces the performance history cache
-with durable task totals, five-minute reports, compact graphs and recovery-checkpoint
-copies. Its startup conversion consumes legacy reports before serving requests;
-stop old services/workers before upgrading. Model 14 adds rebuildable campaign
-reductions and independent publisher invalidation records. Its first read builds
-the parent cache from existing children; scientific results and task performance
-remain authoritative. See [dashboard resources](dashboard-resources.md).
-Existing batches and results are preserved. Binary histogram byte
-blobs and legacy byte arrays remain mutually readable. Restart
-the service and workers on the same revision after migration.
-An incompatible model or migration history requires matching software or a fresh
-database; there is no general converter. Database backups do not include external
-sampler artifacts or generated physics states.
+[Runtime checks](../src/compatibility.rs) reject unsupported formats. Model 21 is a
+fresh deployment for FeynKit observable protocol 5 (independent aggregates 3): the
+migration chain is again a single initial schema, and there are no readers for
+earlier observable snapshots, accumulator payloads, checkpoints, campaign baselines
+or result bundles. Recreate the database and runs from their cards. This decision is
+specific to that upgrade; it does not prohibit database migrations for subsequent
+changes. Generate GammaLoop states (format 27, metadata schema 5) with the pinned
+helper; see [state preparation and observable contracts](gammaloop-observables.md).
 
-## Upgrade procedure
+Current evaluators require the descriptor-based selected-output API; the old
+`eval_batch`/`eval` methods, fixed `output` cards and observable binary-v1 codec
+are not accepted. Accumulator payloads use one tagged representation, with explicit
+projection and moment metadata. Startup does not import `state.json`. Public
+configuration and API naming aliases remain available.
 
-1. Check the format versions and pinned physics dependencies. Pause/checkpoint or
-   finish active work, back up the database and external artifacts, then stop the
-   instance. Retain the software and environments needed to read the backup.
-2. Install matching components. Rebuild process-worker environments and deployment
-   images, and regenerate GammaLoop states when required by the pinned revision.
-3. Apply supported migrations with `gb local db migrate`, then restart the
-   deployment. For an incompatible model, create a fresh database and recreate
-   runs from validated cards.
-4. Validate run cards and external workers before starting production work:
+Task performance retains lifetime totals, bounded five-minute reports, compact
+graphs and recovery-checkpoint copies. Dashboard and campaign reductions are
+rebuildable caches. Observable definitions are shared by hash; complete recorded
+moments stay in scientific snapshots and checkpoints.
 
-   ```bash
-   gb run validate run.toml
-   gb local run validate run.toml --probe
-   ```
+Database backups do not include external sampler artifacts or physics states.
+Before starting work, validate cards and external workers on their execution host:
 
-Local probes belong on the intended execution host. The
-[evaluator checker](../process_api/integration.md) and
+```bash
+gb run validate run.toml
+gb local run validate run.toml --probe
+```
+
+The [evaluator checker](../process_api/integration.md) and
 [sampler checker](../process_api/README.md#check-a-sampler) exercise process workers
 without a service or database. Sampler stage handoff and numerical replay checks
-are opt-in; configuration and artifact ownership remain with the user. Use clean Python package builds and run
-`python -m pip check` in each worker environment.
+are opt-in; configuration and artifact ownership remain with the user.
 
 ## Contract references
 

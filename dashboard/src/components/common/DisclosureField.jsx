@@ -1,4 +1,4 @@
-import { useId, useState } from "react";
+import { Children, useId, useState } from "react";
 import { Box, Typography } from "@mui/material";
 
 // The same title / indicator / value geometry is used for plain fields and
@@ -8,7 +8,7 @@ export default function DisclosureField({ label, value, children, inline = false
   const [localOpen, setLocalOpen] = useState(defaultOpen);
   const [visited, setVisited] = useState(defaultOpen);
   const open = controlledOpen ?? localOpen;
-  const expandable = children != null;
+  const expandable = Children.toArray(children).length > 0;
   const id = useId();
   const toggle = (event) => {
     event.stopPropagation();
@@ -38,7 +38,7 @@ export default function DisclosureField({ label, value, children, inline = false
         {(!section || value != null) && <Box component="span" className="field-value"
           sx={{ minWidth: 0, fontVariantNumeric: "tabular-nums", overflowWrap: "anywhere" }}>{value}</Box>}
       </Box>
-      {actions && <Box sx={{ flexShrink: 0 }}>{actions}</Box>}
+      {actions && <Box onClick={(event) => event.stopPropagation()} sx={{ flexShrink: 0 }}>{actions}</Box>}
     </Box>
     {expandable && <Box id={id} hidden={!open} onClick={(event) => event.stopPropagation()} sx={{ minWidth: 0, pt: 0.5, pb: 1, whiteSpace: "normal",
       "& pre": { m: 0, whiteSpace: "pre-wrap", overflowWrap: "anywhere", fontSize: "0.8rem" } }}>

@@ -2,8 +2,9 @@
 use super::{AccumulatorState, Batch, BatchResult, EvalBatchOptions, Evaluator};
 use crate::core::{AccumulatorConfig, EngineError};
 
-/// One original draw. Observable snapshots describe this sample alone, before
-/// outer weights or masking; correlated event fills are already summed per bin.
+/// One original draw. Numerical values and current observable snapshots are unweighted;
+/// sparse observable contributions already include the outer weight. Both are
+/// masked and reduced by the host after coalescing correlated fills per bin.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct SampleOutput {
     pub values: Vec<f64>,
@@ -11,9 +12,12 @@ pub struct SampleOutput {
     pub evaluation: Option<super::SampleEvaluation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diagnostics: Option<super::GammaLoopDiagnostics>,
-    #[cfg(feature = "gammaloop")]
+    #[cfg(feature = "symbolica")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observables: Option<crate::evaluation::observables::ObservableSnapshotBundle>,
+    #[cfg(feature = "symbolica")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observable_sample: Option<crate::evaluation::observables::SampleContribution>,
 }
 impl SampleOutput {
     pub fn values(values: Vec<f64>) -> Self {
@@ -21,8 +25,10 @@ impl SampleOutput {
             values,
             evaluation: None,
             diagnostics: None,
-            #[cfg(feature = "gammaloop")]
+            #[cfg(feature = "symbolica")]
             observables: None,
+            #[cfg(feature = "symbolica")]
+            observable_sample: None,
         }
     }
 }
@@ -33,7 +39,6 @@ pub(super) fn evaluate_batch<T: Evaluator + ?Sized>(
     config: &AccumulatorConfig,
     options: EvalBatchOptions<'_>,
 ) -> Result<BatchResult, EngineError> {
-    use super::evaluator::gammaloop::TrainingProjection;
     let native = matches!(config, AccumulatorConfig::Gammaloop);
     let components = if native {
         vec!["real".into(), "imag".into()]
@@ -48,8 +53,8 @@ pub(super) fn evaluate_batch<T: Evaluator + ?Sized>(
     });
     let projection = evaluator.training_projection();
     let mut observable = native.then(|| super::GammaLoopAccumulatorState {
-        training_projection: Some(projection),
-        training_norm_sqr: (projection == TrainingProjection::AbsSq).then(|| {
+        training_projection: projection.clone(),
+        training_auxiliary: projection.uses_auxiliary_statistics().then(|| {
             Box::new(super::ScalarAccumulatorState::from_config(
                 None,
                 crate::core::AccumulatorMomentConfig::MaxOrder4,
@@ -63,8 +68,12 @@ pub(super) fn evaluate_batch<T: Evaluator + ?Sized>(
     let mut training_moments = options.stratification.map(|(plan, _)| {
         vec![super::accumulator::TrainingMoments::default(); plan.partition.centers().len()]
     });
-    #[cfg(feature = "gammaloop")]
+    #[cfg(feature = "symbolica")]
     let mut histograms = Vec::new();
+    #[cfg(feature = "symbolica")]
+    let mut sparse: Option<super::observables::EventProcessingRuntime> = None;
+    #[cfg(feature = "symbolica")]
+    let mut sparse_strata: Vec<super::observables::EventProcessingRuntime> = Vec::new();
     let mut count = 0;
     let request = evaluator.descriptor().plan(config)?;
     super::evaluate_requested(evaluator, batch, &request, &mut |sample| {
@@ -72,25 +81,31 @@ pub(super) fn evaluate_batch<T: Evaluator + ?Sized>(
             .points()
             .get(count)
             .ok_or_else(|| EngineError::eval("evaluator emitted more results than inputs"))?;
-        if sample.values.len() != components.len() || sample.values.iter().any(|x| !x.is_finite()) {
+        if sample.values.len() != request.components.len()
+            || sample.values.iter().any(|x| !x.is_finite())
+        {
             return Err(EngineError::eval("invalid per-sample evaluator values"));
         }
+        // The native request may append a named training component; estimates,
+        // strata and partitions use real and imag only.
+        let estimated = &sample.values[..components.len()];
         if let Some(state) = &mut observable {
-            let assignment = options.stratum_assignment(count, &sample.values)?;
+            let assignment = options.stratum_assignment(count, estimated)?;
             let matched = assignment.is_none_or(|(a, b)| a == b);
-            let gated = if matched {
-                sample.values.as_slice()
-            } else {
-                &[0.; 2]
-            };
+            let gated = if matched { estimated } else { &[0.; 2] };
             state.estimate.ingest_vector_with_details(
                 gated,
                 point,
                 sample.evaluation.as_ref(),
                 assignment,
             )?;
-            let projected =
-                projection.project(num::Complex::new(sample.values[0], sample.values[1]));
+            let projected = match projection.component() {
+                // `plan` requests the training component after real and imag.
+                Some(_) => sample.values[2],
+                None => projection
+                    .project_complex(num::Complex::new(estimated[0], estimated[1]))
+                    .expect("complex training projection"),
+            };
             if let Some(moments) = &mut training_moments {
                 let label = options.stratification.expect("partitioned diagnostics").1[count];
                 moments[label].add(if matched {
@@ -99,7 +114,7 @@ pub(super) fn evaluate_batch<T: Evaluator + ?Sized>(
                     0.0
                 })?;
             }
-            if let Some(aux) = &mut state.training_norm_sqr {
+            if let Some(aux) = &mut state.training_auxiliary {
                 aux.add_sample_without_discrete_projection(
                     if matched { projected } else { 0. },
                     point,
@@ -111,43 +126,84 @@ pub(super) fn evaluate_batch<T: Evaluator + ?Sized>(
             if let Some(diagnostics) = sample.diagnostics {
                 state.diagnostics.merge_in_place(diagnostics);
             }
-            #[cfg(feature = "gammaloop")]
+            #[cfg(feature = "symbolica")]
             {
-                let mut bundle = sample.observables.ok_or_else(|| {
-                    EngineError::eval("observable evaluator must emit one bundle per sample")
-                })?;
-                validate_sample_bundle(&bundle)?;
-                if count == 0 {
-                    state.bundle = super::GammaLoopAccumulatorState::cleared_bundle(&bundle);
-                    if let Some((_, probabilities)) = conditional {
-                        histograms = vec![state.bundle.clone(); probabilities.len()];
+                if let Some(contribution) = sample.observable_sample {
+                    use super::observables::observable_error;
+                    if sample.observables.is_some() || (count > 0 && sparse.is_none()) {
+                        return Err(EngineError::eval("mixed observable representations"));
                     }
-                }
-                if !matched {
-                    bundle = super::GammaLoopAccumulatorState::cleared_bundle(&bundle);
-                    for histogram in bundle.histograms.values_mut() {
-                        histogram.sample_count = 1;
+                    if sparse.is_none() {
+                        if let Some((_, probabilities)) = conditional {
+                            sparse_strata = probabilities
+                                .iter()
+                                .map(|_| contribution.definition.worker())
+                                .collect();
+                        }
+                        sparse = Some(contribution.definition.worker());
                     }
-                }
-                rescale_bundle(&mut bundle, point.total_weight());
-                state
-                    .bundle
-                    .merge_in_place(&bundle)
-                    .map_err(|e| EngineError::eval(e.to_string()))?;
-                if let Some((labels, probabilities)) = conditional {
-                    let k = labels[count];
-                    rescale_bundle(&mut bundle, probabilities[k]);
-                    histograms[k]
+                    // Validate before masking, without forming second moments prematurely.
+                    let sample = if matched {
+                        contribution.sample
+                    } else {
+                        contribution
+                            .sample
+                            .validate(&contribution.definition)
+                            .map_err(observable_error)?;
+                        super::observables::ObservableSample::new(
+                            &contribution.definition,
+                            Vec::new(),
+                        )
+                        .map_err(observable_error)?
+                    };
+                    sparse
+                        .as_mut()
+                        .unwrap()
+                        .accumulate_contribution(&sample)
+                        .map_err(observable_error)?;
+                    if let Some((labels, _)) = conditional {
+                        sparse_strata[labels[count]]
+                            .accumulate_contribution(&sample)
+                            .map_err(observable_error)?;
+                    }
+                } else {
+                    if sparse.is_some() {
+                        return Err(EngineError::eval("mixed observable representations"));
+                    }
+                    let mut bundle = sample.observables.ok_or_else(|| {
+                        EngineError::eval("observable evaluator must emit one bundle per sample")
+                    })?;
+                    validate_sample_bundle(&bundle)?;
+                    if count == 0 {
+                        state.bundle =
+                            super::GammaLoopAccumulatorState::empty_layout(&bundle, false)?;
+                        if let Some((_, probabilities)) = conditional {
+                            histograms = vec![state.bundle.clone(); probabilities.len()];
+                        }
+                    }
+                    if !matched {
+                        bundle = super::GammaLoopAccumulatorState::empty_layout(&bundle, true)?;
+                    }
+                    rescale_bundle(&mut bundle, point.total_weight())?;
+                    state
+                        .bundle
                         .merge_in_place(&bundle)
                         .map_err(|e| EngineError::eval(e.to_string()))?;
+                    if let Some((labels, probabilities)) = conditional {
+                        let k = labels[count];
+                        rescale_bundle(&mut bundle, probabilities[k])?;
+                        histograms[k]
+                            .merge_in_place(&bundle)
+                            .map_err(|e| EngineError::eval(e.to_string()))?;
+                    }
                 }
             }
-            #[cfg(not(feature = "gammaloop"))]
+            #[cfg(not(feature = "symbolica"))]
             return Err(EngineError::eval(
-                "observable reduction requires the gammaloop feature",
+                "observable reduction requires the symbolica feature",
             ));
         }
-        raw.extend(sample.values);
+        raw.extend_from_slice(estimated);
         count += 1;
         Ok(())
     })?;
@@ -157,6 +213,13 @@ pub(super) fn evaluate_batch<T: Evaluator + ?Sized>(
         ));
     }
     let result = if let Some(mut state) = observable {
+        #[cfg(feature = "symbolica")]
+        if let Some(mut worker) = sparse {
+            state.observable_batch = Some(super::observables::BatchContribution {
+                definition: worker.definition().clone(),
+                delta: worker.take_delta(),
+            });
+        }
         state.estimate.partition = options.partition_diagnostics(&raw, 2)?;
         if let Some(partition) = &mut state.estimate.partition {
             partition.training_moments = training_moments;
@@ -178,14 +241,21 @@ pub(super) fn evaluate_batch<T: Evaluator + ?Sized>(
                 unreachable!()
             };
             stratified.pooled = Some(Box::new(state));
-            #[cfg(feature = "gammaloop")]
+            #[cfg(feature = "symbolica")]
             {
                 stratified.histograms = histograms;
+                stratified.histogram_batches = sparse_strata
+                    .into_iter()
+                    .map(|mut worker| super::observables::BatchContribution {
+                        definition: worker.definition().clone(),
+                        delta: worker.take_delta(),
+                    })
+                    .collect();
             }
             stratified.validate()?;
             AccumulatorState::Stratified(stratified)
         } else {
-            AccumulatorState::Gammaloop(state)
+            AccumulatorState::Gammaloop(Box::new(state))
         };
         BatchResult::new(options.feedback(feedback, &raw, 2)?, accumulator)
     } else {
@@ -195,20 +265,26 @@ pub(super) fn evaluate_batch<T: Evaluator + ?Sized>(
     Ok(result)
 }
 
-#[cfg(feature = "gammaloop")]
+#[cfg(feature = "symbolica")]
 fn rescale_bundle(
     bundle: &mut crate::evaluation::observables::ObservableSnapshotBundle,
     factor: f64,
-) {
+) -> Result<(), EngineError> {
     for histogram in bundle.histograms.values_mut() {
-        histogram.rescale(factor);
+        histogram
+            .rescale(factor)
+            .map_err(super::observables::observable_error)?;
     }
+    Ok(())
 }
 
-#[cfg(feature = "gammaloop")]
-fn validate_sample_bundle(
+#[cfg(feature = "symbolica")]
+pub(super) fn validate_sample_bundle(
     bundle: &crate::evaluation::observables::ObservableSnapshotBundle,
 ) -> Result<(), EngineError> {
+    bundle
+        .validate()
+        .map_err(super::observables::observable_error)?;
     for histogram in bundle.histograms.values() {
         if histogram.sample_count != 1 {
             return Err(EngineError::eval(
@@ -235,7 +311,7 @@ fn validate_sample_bundle(
     Ok(())
 }
 
-#[cfg(all(test, feature = "gammaloop"))]
+#[cfg(all(test, feature = "symbolica"))]
 mod tests {
     use super::*;
     use crate::evaluation::EvaluatorBatch;
@@ -268,16 +344,20 @@ mod tests {
             for i in 0..(batch.len() as isize + self.extra).max(0) as usize {
                 let i = batch.points()[i % batch.len()].continuous[0] as usize;
                 let mut histogram = HistogramAccumulatorState::continuous(
-                    "observable".into(),
-                    "HwU".into(),
-                    ObservablePhase::Real,
-                    ObservableValueTransform::Identity,
-                    0.,
-                    1.,
-                    false,
-                    false,
-                    1,
-                );
+                    feynkit_observables::ContinuousHistogramConfig {
+                        title: "observable".into(),
+                        type_description: "HwU".into(),
+                        phase: ObservablePhase::Real,
+                        value_transform: ObservableValueTransform::Identity,
+                        x_min: 0.,
+                        x_max: 1.,
+                        log_x_axis: false,
+                        log_y_axis: false,
+                        include_upper_edge: false,
+                        n_bins: 1,
+                    },
+                )
+                .unwrap();
                 let g = (i % 7) as f64 - 2.;
                 // Several correlated fills from one draw, including flow bins.
                 histogram
@@ -290,6 +370,7 @@ mod tests {
                 let mut sample =
                     SampleOutput::values(vec![if i.is_multiple_of(4) { -1. } else { 1. }, 0.]);
                 sample.observables = Some(ObservableSnapshotBundle {
+                    definition: None,
                     histograms: [("g".into(), histogram)].into(),
                 });
                 emit(sample)?;
@@ -313,6 +394,138 @@ mod tests {
             },
             probabilities: Some(vec![0.2, 0.8]),
             components: vec!["real".into(), "imag".into()],
+        }
+    }
+    #[test]
+    fn sparse_and_dense_draws_apply_outer_weights_and_stratum_probabilities_once() {
+        use crate::evaluation::observables::*;
+        struct SingleBin {
+            definition: ObservableBundleDefinition,
+            sparse: bool,
+        }
+        impl Evaluator for SingleBin {
+            fn descriptor(&self) -> crate::EvaluatorDescriptor {
+                fixture().descriptor()
+            }
+            fn evaluate(
+                &mut self,
+                batch: &Batch,
+                _: &crate::EvaluationRequest,
+                emit: &mut dyn FnMut(SampleOutput) -> Result<(), EngineError>,
+            ) -> Result<(), EngineError> {
+                for point in batch.points() {
+                    let value = point.continuous[0];
+                    let weight = if self.sparse {
+                        point.total_weight()
+                    } else {
+                        1.
+                    };
+                    let sample = ObservableSample::new(
+                        &self.definition,
+                        vec![HistogramSample {
+                            observable_index: 0,
+                            bins: vec![BinContribution {
+                                index: 0,
+                                weight,
+                                entry_count: 1,
+                                mitigated_fill_count: 0,
+                            }],
+                            statistics: HistogramStatisticsSnapshot {
+                                in_range_entry_count: 1,
+                                ..Default::default()
+                            },
+                        }],
+                    )
+                    .unwrap();
+                    let mut output = SampleOutput::values(vec![value, 0.]);
+                    if self.sparse {
+                        output.observable_sample = Some(SampleContribution {
+                            definition: self.definition.clone(),
+                            sample,
+                        });
+                    } else {
+                        let mut receiver = self.definition.accumulator();
+                        receiver.accumulate_sample(&sample).unwrap();
+                        output.observables = Some(receiver.snapshot_bundle());
+                    }
+                    emit(output)?;
+                }
+                Ok(())
+            }
+        }
+        let definition=ObservableBundleDefinition::new(&serde_json::from_value(serde_json::json!({"quantities":{"x":{"type":"particle","pdgs":[1],"quantity":"Px"}},"observables":{"h":{"quantity":"x","x_min":0.,"x_max":1.,"n_bins":1}}})).unwrap()).unwrap();
+        let mut plan = plan();
+        plan.probabilities = Some(vec![0.25, 0.75]);
+        let config = AccumulatorConfig::Gammaloop;
+        for (values, weights, expected) in [
+            (vec![-1.], vec![16.], 16.),
+            (vec![1.], vec![16.], 0.),
+            (vec![-1.], vec![0.], 0.),
+            (vec![-1.], vec![-2.], -2.),
+        ] {
+            let labels = vec![0; values.len()];
+            let batch = Batch::from_iter(
+                values
+                    .into_iter()
+                    .zip(weights)
+                    .map(|(value, weight)| Point::new(vec![value], vec![], weight)),
+            );
+            for sparse in [false, true] {
+                let mut evaluator = SingleBin {
+                    definition: definition.clone(),
+                    sparse,
+                };
+                let mut numeric = vec![];
+                evaluator
+                    .evaluate(
+                        &batch,
+                        &crate::EvaluationRequest::values(vec!["real".into(), "imag".into()]),
+                        &mut |row| {
+                            numeric.push(row.values[0]);
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(numeric[0], batch.points()[0].continuous[0]);
+                // Signed and zero outer weights are valid for pooled observables.
+                // The stratified estimator requires positive proposal weights.
+                if batch.points()[0].total_weight() <= 0. {
+                    let result = evaluator
+                        .eval_batch(&batch, &config, EvalBatchOptions::default())
+                        .unwrap();
+                    let histogram = result
+                        .accumulator
+                        .gammaloop()
+                        .unwrap()
+                        .snapshot_bundle()
+                        .unwrap();
+                    assert_eq!(histogram.histograms["h"].bins[0].sum_weights, expected);
+                    assert_eq!(histogram.histograms["h"].sample_count, 1);
+                    continue;
+                }
+                let result = evaluator
+                    .eval_batch(
+                        &batch,
+                        &config,
+                        EvalBatchOptions {
+                            require_training_values: true,
+                            stratification: Some((&plan, &labels)),
+                        },
+                    )
+                    .unwrap();
+                let AccumulatorState::Stratified(state) = result.accumulator else {
+                    unreachable!()
+                };
+                let pooled = state.pooled.as_ref().unwrap().snapshot_bundle().unwrap();
+                let conditional = state.conditional_histograms().unwrap();
+                assert_eq!(pooled.histograms["h"].bins[0].sum_weights, expected);
+                assert_eq!(
+                    conditional[0].histograms["h"].bins[0].sum_weights,
+                    expected * 0.25
+                );
+                assert_eq!(conditional[0].histograms["h"].sample_count, 1);
+                assert_eq!(conditional[1].histograms["h"].sample_count, 0);
+            }
         }
     }
     #[test]
@@ -507,5 +720,446 @@ mod tests {
         assert!(payload["histograms"]["g"]["bins"][0]["estimate"]["mean"].is_null());
         assert!(payload["histograms"]["g"]["bins"][0]["estimate"]["error"].is_null());
         assert!(crate::services::results::histogram_hwu(&payload).is_err());
+    }
+
+    mod observable_components {
+        use super::*;
+        use crate::evaluation::Accumulator;
+        use crate::evaluation::evaluator::gammaloop::{
+            CombinationProjection, ObservableComponent, TrainingProjection,
+        };
+        use crate::evaluation::observables::*;
+
+        /// Two-bin hemispheres `b` beside an unrelated histogram `a`.
+        fn definition() -> ObservableBundleDefinition {
+            ObservableBundleDefinition::new(&serde_json::from_value(serde_json::json!({
+                "quantities":{"x":{"type":"particle","pdgs":[1],"quantity":"Px"}},
+                "observables":{
+                    "a":{"quantity":"x","x_min":0.,"x_max":1.,"n_bins":3},
+                    "b":{"quantity":"x","x_min":-1.,"x_max":1.,"n_bins":2,"include_upper_edge":true}}
+            })).unwrap()).unwrap()
+        }
+
+        /// F − B over `b`.
+        fn afb(projection: CombinationProjection) -> ObservableComponent {
+            ObservableComponent {
+                observable: "b".into(),
+                bins: vec![(1.into(), 1.0), (0.into(), -1.0)],
+                projection,
+            }
+        }
+
+        fn index(definition: &ObservableBundleDefinition, name: &str) -> usize {
+            definition
+                .histograms()
+                .position(|(candidate, _)| candidate == name)
+                .unwrap()
+        }
+
+        /// Draw `i` fills `b` with these unweighted `(bin, value)` pairs; `None`
+        /// leaves `b` absent while `a` still records the draw.
+        const DRAWS: [Option<&[(usize, f64)]>; 4] = [
+            Some(&[(0, 1.0), (1, 3.0)]),
+            None,
+            Some(&[(0, 2.0), (3, 7.0)]),
+            Some(&[(1, 5.0)]),
+        ];
+
+        /// Mirrors the GammaLoop evaluator: `afb` is formed from each draw's
+        /// prepared sample, which is only emitted when histograms are requested.
+        struct Hemispheres {
+            definition: ObservableBundleDefinition,
+            projection: TrainingProjection,
+            afb: ObservableComponent,
+            requests: Vec<crate::EvaluationRequest>,
+        }
+
+        impl Hemispheres {
+            fn new(projection: TrainingProjection, afb: CombinationProjection) -> Self {
+                Self {
+                    definition: definition(),
+                    projection,
+                    afb: self::afb(afb),
+                    requests: Vec::new(),
+                }
+            }
+        }
+
+        impl Evaluator for Hemispheres {
+            fn descriptor(&self) -> crate::EvaluatorDescriptor {
+                let mut d = crate::EvaluatorDescriptor::complex(
+                    Domain::continuous(1),
+                    self.projection.clone(),
+                );
+                d.components.push("afb".into());
+                d.observables = true;
+                d
+            }
+            fn evaluate(
+                &mut self,
+                batch: &Batch,
+                request: &crate::EvaluationRequest,
+                emit: &mut dyn FnMut(SampleOutput) -> Result<(), EngineError>,
+            ) -> Result<(), EngineError> {
+                self.requests.push(request.clone());
+                let afb = self
+                    .afb
+                    .bind("afb", &self.definition)
+                    .map_err(EngineError::eval)?;
+                let (a, b) = (index(&self.definition, "a"), index(&self.definition, "b"));
+                for point in batch.points() {
+                    let weight = point.total_weight();
+                    let fill = |observable_index, bins: &[(usize, f64)]| HistogramSample {
+                        observable_index,
+                        bins: bins
+                            .iter()
+                            .map(|&(index, value)| BinContribution {
+                                index,
+                                weight: value * weight,
+                                entry_count: 1,
+                                mitigated_fill_count: 0,
+                            })
+                            .collect(),
+                        statistics: HistogramStatisticsSnapshot {
+                            in_range_entry_count: bins.iter().filter(|(i, _)| *i < 2).count(),
+                            ..Default::default()
+                        },
+                    };
+                    let mut histograms = vec![fill(a, &[(1, 1.0)])];
+                    if let Some(bins) = DRAWS[point.continuous[0] as usize] {
+                        histograms.push(fill(b, bins));
+                    }
+                    histograms.sort_by_key(|histogram| histogram.observable_index);
+                    let sample = ObservableSample::new(&self.definition, histograms)
+                        .map_err(observable_error)?;
+                    let mut output = SampleOutput::values(
+                        request
+                            .components
+                            .iter()
+                            .map(|name| match name.as_str() {
+                                "real" => 100.0,
+                                "imag" => -100.0,
+                                "afb" => afb.value(&sample, weight),
+                                _ => unreachable!("validated request"),
+                            })
+                            .collect(),
+                    );
+                    if request.observables {
+                        output.observable_sample = Some(SampleContribution {
+                            definition: self.definition.clone(),
+                            sample,
+                        });
+                    }
+                    emit(output)?;
+                }
+                Ok(())
+            }
+        }
+
+        fn batch(draws: &[(usize, f64)]) -> Batch {
+            Batch::from_iter(
+                draws
+                    .iter()
+                    .map(|&(draw, weight)| Point::new(vec![draw as f64], vec![], weight)),
+            )
+        }
+
+        fn evaluate(
+            evaluator: &mut Hemispheres,
+            config: &AccumulatorConfig,
+            draws: &[(usize, f64)],
+        ) -> Result<BatchResult, EngineError> {
+            evaluator.eval_batch(
+                &batch(draws),
+                config,
+                EvalBatchOptions {
+                    require_training_values: true,
+                    stratification: None,
+                },
+            )
+        }
+
+        fn gammaloop_state(
+            projection: TrainingProjection,
+            draws: &[(usize, f64)],
+        ) -> crate::evaluation::GammaLoopAccumulatorState {
+            let mut evaluator = Hemispheres::new(projection, CombinationProjection::Real);
+            evaluate(&mut evaluator, &AccumulatorConfig::Gammaloop, draws)
+                .unwrap()
+                .accumulator
+                .gammaloop()
+                .unwrap()
+                .clone()
+        }
+
+        // Unweighted F − B per draw: 3 − 1, absent, −2 (overflow unselected), 5.
+        const SIGNED: [(usize, f64); 5] = [(0, 2.0), (1, 4.0), (2, 0.5), (3, -3.0), (0, 0.0)];
+        const PROJECTIONS: [(CombinationProjection, [f64; 5]); 3] = [
+            (CombinationProjection::Real, [2.0, 0.0, -2.0, 5.0, 0.0]),
+            (CombinationProjection::Abs, [2.0, 0.0, 2.0, 5.0, 0.0]),
+            // w·c², not (w·c)².
+            (CombinationProjection::AbsSq, [4.0, 0.0, 4.0, 25.0, 0.0]),
+        ];
+
+        fn feedback(unweighted: &[f64]) -> Vec<f64> {
+            SIGNED
+                .iter()
+                .zip(unweighted)
+                .map(|(&(_, weight), value)| value * weight)
+                .collect()
+        }
+
+        #[test]
+        fn gammaloop_accumulators_train_on_the_component_beside_the_complex_estimate() {
+            let real_mean = gammaloop_state(TrainingProjection::Real, &SIGNED).real_mean();
+            for (projection, unweighted) in PROJECTIONS {
+                let mut evaluator =
+                    Hemispheres::new(TrainingProjection::Component("afb".into()), projection);
+                let result =
+                    evaluate(&mut evaluator, &AccumulatorConfig::Gammaloop, &SIGNED).unwrap();
+                assert_eq!(evaluator.requests[0].components, ["real", "imag", "afb"]);
+                assert!(evaluator.requests[0].observables);
+                assert_eq!(
+                    result.feedback.as_ref().unwrap().unmasked_values,
+                    feedback(&unweighted)
+                );
+                let state = result.accumulator.gammaloop().unwrap();
+                let mut reference = crate::evaluation::ScalarAccumulatorState::plain();
+                for (&(draw, weight), value) in SIGNED.iter().zip(unweighted) {
+                    reference
+                        .add_sample(value, &Point::new(vec![draw as f64], vec![], weight))
+                        .unwrap();
+                }
+                let training = state.training_statistics().unwrap();
+                assert_eq!(training.count, SIGNED.len() as i64);
+                assert_eq!(training.mean(), reference.mean());
+                assert_eq!(training.ess(), reference.ess());
+                // The cross-section estimate does not depend on the projection.
+                assert_eq!(state.real_mean(), real_mean);
+                assert!(state.observable_batch.is_some());
+            }
+        }
+
+        #[test]
+        fn vector_and_scalar_accumulators_train_on_the_component_without_histograms() {
+            for (projection, unweighted) in PROJECTIONS {
+                for component in ["afb", "value"] {
+                    let config = AccumulatorConfig::Vector {
+                        components: vec![component.into()],
+                        training_projection: crate::core::TrainingProjection::component(component),
+                        discrete_projections: None,
+                        moments: Default::default(),
+                    };
+                    let mut evaluator =
+                        Hemispheres::new(TrainingProjection::Component("afb".into()), projection);
+                    let result = evaluate(&mut evaluator, &config, &SIGNED).unwrap();
+                    // A scalar `value` is the named training component.
+                    assert_eq!(evaluator.requests[0].components, ["afb"]);
+                    assert!(!evaluator.requests[0].observables);
+                    assert_eq!(
+                        result.feedback.as_ref().unwrap().unmasked_values,
+                        feedback(&unweighted)
+                    );
+                    let AccumulatorState::Vector(state) = &result.accumulator else {
+                        panic!("vector accumulators carry no observable data")
+                    };
+                    let mut reference = crate::evaluation::ScalarAccumulatorState::plain();
+                    for (&(draw, weight), value) in SIGNED.iter().zip(unweighted) {
+                        reference
+                            .add_sample(value, &Point::new(vec![draw as f64], vec![], weight))
+                            .unwrap();
+                    }
+                    assert_eq!(
+                        state.component(component).unwrap().state.mean(),
+                        reference.mean()
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn merges_and_roundtrips_only_with_the_identical_projection() {
+            let afb = || TrainingProjection::Component("afb".into());
+            let whole = gammaloop_state(afb(), &[(0, 2.0), (2, 0.5)]);
+            let mut merged = gammaloop_state(afb(), &[(0, 2.0)]);
+            merged
+                .merge_in_place(gammaloop_state(afb(), &[(2, 0.5)]))
+                .unwrap();
+            assert_eq!(
+                merged.training_statistics().unwrap().mean(),
+                whole.training_statistics().unwrap().mean()
+            );
+            let restored: crate::evaluation::GammaLoopAccumulatorState =
+                serde_json::from_value(merged.to_persistent_json().unwrap()).unwrap();
+            assert_eq!(restored.training_projection, afb());
+            assert_eq!(
+                restored.training_statistics().unwrap().mean(),
+                whole.training_statistics().unwrap().mean()
+            );
+            // Definitions render through FeynKit's process-global default-field mode,
+            // which concurrent tests may toggle; compare the statistics without them.
+            let statistics = |state: &crate::evaluation::GammaLoopAccumulatorState| {
+                fn strip(value: &mut serde_json::Value) {
+                    match value {
+                        serde_json::Value::Object(map) => {
+                            map.remove("definition");
+                            map.values_mut().for_each(strip);
+                        }
+                        serde_json::Value::Array(items) => items.iter_mut().for_each(strip),
+                        _ => {}
+                    }
+                }
+                let mut value = state.to_persistent_json().unwrap();
+                strip(&mut value);
+                value
+            };
+            for other in [TrainingProjection::Real, TrainingProjection::AbsSq] {
+                let mut receiver = restored.clone();
+                let before = statistics(&receiver);
+                assert!(
+                    receiver
+                        .merge_in_place(gammaloop_state(other, &[(3, 1.0)]))
+                        .is_err()
+                );
+                assert_eq!(statistics(&receiver), before);
+            }
+        }
+
+        #[test]
+        fn frozen_strata_report_training_ess_from_the_component() {
+            let draws = [(0, 2.0), (1, 4.0), (2, 0.5), (3, 1.0)];
+            // Every value (100, −100) lies in stratum 1; the draw labelled 0 misses.
+            let plan = plan();
+            let result = Hemispheres::new(
+                TrainingProjection::Component("afb".into()),
+                CombinationProjection::Real,
+            )
+            .eval_batch(
+                &batch(&draws),
+                &AccumulatorConfig::Gammaloop,
+                EvalBatchOptions {
+                    require_training_values: true,
+                    stratification: Some((&plan, &[1, 1, 1, 0])),
+                },
+            )
+            .unwrap();
+            let AccumulatorState::Stratified(state) = result.accumulator else {
+                unreachable!()
+            };
+            // Stratum 1 holds weighted values 2·2, 4·0 and 0.5·(−2); the miss is zero.
+            let expected = 5.0_f64.powi(2) / (3.0 * 17.0);
+            let ess = state.training_ess_by_stratum();
+            assert_eq!(ess[0], Some(0.0));
+            assert!((ess[1].unwrap() - expected).abs() < 1e-15, "{ess:?}");
+            assert!((state.training_ess().unwrap() - 0.75 * expected).abs() < 1e-15);
+        }
+
+        #[test]
+        fn configuration_keeps_labels_and_names_components() {
+            let card = r#"
+                training_projection = { component = "afb" }
+                [observable_components]
+                afb = { observable = "c", bins = [["down", 1.0], [0, -1.0]] }
+                afb_sq = { observable = "c", bins = [["down", 1.0], [0, -1.0]], projection = "abs_sq" }
+            "#;
+            let params: crate::evaluation::GammaLoopParams = toml::from_str(card).unwrap();
+            assert_eq!(
+                params.training_projection,
+                TrainingProjection::Component("afb".into())
+            );
+            // Tasks store the configuration as written, so labels reach the dashboard.
+            let stored = serde_json::to_value(&params).unwrap();
+            assert_eq!(
+                stored["observable_components"]["afb"],
+                serde_json::json!({"observable":"c","bins":[["down",1.0],[0,-1.0]],"projection":"real"})
+            );
+            assert_eq!(
+                serde_json::from_value::<crate::evaluation::GammaLoopParams>(stored).unwrap(),
+                params
+            );
+            let descriptor = crate::EvaluatorConfig::Gammaloop {
+                params: params.clone(),
+            }
+            .descriptor_for_domain(Domain::continuous(1))
+            .unwrap();
+            assert_eq!(descriptor.components, ["real", "imag", "afb", "afb_sq"]);
+            assert_eq!(
+                descriptor.scalar_projection,
+                Some(TrainingProjection::Component("afb".into()))
+            );
+            for (card, message) in [
+                (
+                    r#"observable_components = { afb = { observable = "b", bins = [[0, 1.0]], projection = "imag" } }"#,
+                    "identically zero",
+                ),
+                (
+                    r#"observable_components = { afb = { observable = "b", bins = [[-1, 1.0]] } }"#,
+                    "flows are B and B + 1",
+                ),
+            ] {
+                let error = toml::from_str::<crate::evaluation::GammaLoopParams>(card)
+                    .err()
+                    .unwrap();
+                assert!(error.to_string().contains(message), "{error}");
+            }
+            for (card, message) in [
+                (
+                    r#"observable_components = { real = { observable = "b", bins = [[0, 1.0]] } }"#,
+                    "differ from real, imag and value",
+                ),
+                (
+                    r#"training_projection = { component = "afb" }"#,
+                    "not one of the evaluator's observable_components",
+                ),
+                (
+                    r#"observable_components = { afb = { observable = "b", bins = [] } }"#,
+                    "at least one weighted bin",
+                ),
+            ] {
+                let params = toml::from_str(card).unwrap();
+                let error = crate::EvaluatorConfig::Gammaloop { params }
+                    .descriptor_for_domain(Domain::continuous(1))
+                    .unwrap_err();
+                assert!(error.to_string().contains(message), "{error}");
+            }
+            // The documented training-phase accumulators.
+            #[derive(serde::Deserialize)]
+            struct Task {
+                accumulator: crate::core::tasks::StageSourceSpec<AccumulatorConfig>,
+            }
+            for (card, expected) in [
+                (
+                    r#"accumulator = { config = { kind = "vector", components = ["afb"], training_projection = { kind = "component", name = "afb" } } }"#,
+                    AccumulatorConfig::vector(
+                        vec!["afb".into()],
+                        crate::core::TrainingProjection::component("afb"),
+                    ),
+                ),
+                (
+                    r#"accumulator = { config = "scalar" }"#,
+                    AccumulatorConfig::scalar(),
+                ),
+            ] {
+                let task: Task = toml::from_str(card).unwrap();
+                assert!(matches!(
+                    task.accumulator,
+                    crate::core::tasks::StageSourceSpec::Config { config } if config == expected
+                ));
+            }
+            // Accumulator states persist the projection through both codecs.
+            for codec in ["json", "bincode"] {
+                let value = TrainingProjection::Component("afb".into());
+                let restored: TrainingProjection = if codec == "json" {
+                    serde_json::from_value(serde_json::to_value(&value).unwrap()).unwrap()
+                } else {
+                    let bytes =
+                        bincode::serde::encode_to_vec(&value, bincode::config::standard()).unwrap();
+                    bincode::serde::decode_from_slice(&bytes, bincode::config::standard())
+                        .unwrap()
+                        .0
+                };
+                assert_eq!(restored, value);
+            }
+        }
     }
 }

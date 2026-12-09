@@ -33,6 +33,8 @@ struct ViewState {
     first: i64,
     last: i64,
     all: Measurements,
+    #[serde(default, with = "crate::performance::traffic::storage")]
+    traffic: crate::performance::traffic::Ledger,
 }
 
 fn db(e: sqlx::Error) -> ApiError {
@@ -138,8 +140,21 @@ async fn views(
     let first = sources.iter().map(|s| s.first_at.timestamp_millis()).min();
     let last = sources.iter().map(|s| s.last_at.timestamp_millis()).max();
     let bounds = first.zip(last).map(|(a, b)| [a, b.max(a + 1)]);
+    let summary: Option<Value> = if let Some(task) = task {
+        sqlx::query_scalar("SELECT jsonb_build_array(t.name,r.name,t.state,t.nr_completed_samples,t.nr_produced_samples,task_cpu_seconds(t.id,t.cpu_seconds)) FROM run_tasks t JOIN runs r ON r.id=t.run_id WHERE t.id=$1")
+            .bind(task).fetch_optional(&mut *tx).await.map_err(db)?
+    } else {
+        None
+    };
+    let live = summary
+        .as_ref()
+        .is_some_and(|v| v[2] == "active" || v[2] == "pending");
     let stamp = revision(&(
         VERSION,
+        graphs,
+        &range.node_name,
+        &range.view,
+        &summary,
         task,
         ids,
         range.window_seconds,
@@ -165,6 +180,7 @@ async fn views(
             }
         },
         recorded_until_ms: last,
+        poll_after_ms: live.then_some(super::polling::PERFORMANCE_MS),
         sources: if campaign {
             ids.len()
         } else {
@@ -176,6 +192,7 @@ async fn views(
             .collect::<BTreeSet<_>>()
             .len(),
     };
+    let unchanged = range.if_revision.as_deref() == Some(&metadata.revision);
     let Some(bounds) = bounds else {
         return Ok((
             History {
@@ -183,7 +200,7 @@ async fn views(
                 selection: None,
                 graphs: Graphs::new([0., 1.]),
                 resource: Some(metadata),
-                not_modified: false,
+                not_modified: unchanged,
                 resolution_ms: None,
             },
             None,
@@ -203,7 +220,7 @@ async fn views(
             "selected range does not overlap recorded task history".into(),
         ));
     }
-    if graphs && range.if_revision.as_deref() == Some(&metadata.revision) {
+    if unchanged {
         return Ok((
             History {
                 bounds: Some(bounds),
@@ -236,11 +253,19 @@ async fn views(
             "unsupported durable performance format".into(),
         ));
     }
-    let (value, resolution) =
-        read(&mut tx, &sources, &states, [start, end], graphs, campaign).await?;
+    let (value, resolution) = read(
+        &mut tx,
+        &sources,
+        &states,
+        [start, end],
+        graphs,
+        campaign,
+        range.start_ms.is_none() && range.window_seconds.is_none(),
+    )
+    .await?;
     let full = if include_full && [start, end] != bounds {
         let (value, resolution) =
-            read(&mut tx, &sources, &states, bounds, graphs, campaign).await?;
+            read(&mut tx, &sources, &states, bounds, graphs, campaign, true).await?;
         Some(History {
             bounds: Some(bounds),
             selection: Some(bounds),
@@ -342,6 +367,7 @@ async fn read(
     range: [i64; 2],
     graphs: bool,
     campaign: bool,
+    all_traffic: bool,
 ) -> Result<(Graphs, Option<i64>), ApiError> {
     let reduction = || {
         if graphs {
@@ -355,16 +381,38 @@ async fn read(
     let mut resolution = None;
     let mut exact = Measurements::default();
     for source in sources {
-        if source.last_at.timestamp_millis() < range[0]
-            || source.first_at.timestamp_millis() > range[1]
-        {
-            continue;
-        }
         let state = &states[&(
             source.task_id,
             source.role.clone(),
             source.worker_id.clone(),
         )];
+        if state.traffic.last.is_some() {
+            let name = if campaign {
+                format!("{}:{}", source.run_id, source.worker_id)
+            } else {
+                source.worker_id.clone()
+            };
+            let key = (source.role == "evaluator", name);
+            exact
+                .traffic
+                .entry(key)
+                .or_default()
+                .combine(&state.traffic.view(if all_traffic {
+                    [i64::MIN, i64::MAX]
+                } else {
+                    range
+                }));
+            if graphs {
+                for segment in state.traffic.segments(range) {
+                    result.observe_traffic(&segment, source.role == "evaluator");
+                }
+            }
+        }
+        if source.last_at.timestamp_millis() < range[0]
+            || source.first_at.timestamp_millis() > range[1]
+        {
+            continue;
+        }
         let full = range[0] <= state.first && range[1] >= state.last;
         if full {
             let mut all = state.all.clone();
@@ -459,12 +507,17 @@ pub(in crate::server) async fn graph_view(
     if detail.not_modified {
         return detail.response();
     }
+    let poll_after_ms = detail.resource.as_ref().and_then(|r| r.poll_after_ms);
     let resource = super::encode(&detail.resource)?;
     if range.context {
         if let Some(full) = full {
-            Ok(json!({"full":full.response()?,"detail":detail.response()?,"resource":resource}))
+            Ok(
+                json!({"full":full.response()?,"detail":detail.response()?,"resource":resource,"poll_after_ms":poll_after_ms}),
+            )
         } else {
-            Ok(json!({"full":detail.response()?,"detail":null,"resource":resource}))
+            Ok(
+                json!({"full":detail.response()?,"detail":null,"resource":resource,"poll_after_ms":poll_after_ms}),
+            )
         }
     } else {
         detail.response()
@@ -534,9 +587,19 @@ async fn campaign_mirror_once(
             .max(first);
         if start < end {
             selection = Some([start, end]);
-            if [start, end] != [first, last] {
+            if [start, end] != [first, last] || range.start_ms.is_some() {
                 if range.start_ms.is_none() && end == last && start >= last - WINDOW_MS {
                     selected = totals.recent.summary(start, end);
+                    let mut traffic =
+                        totals.measurement(Some([start, end]))["database_traffic"].clone();
+                    if let Some(roles) = traffic["roles"].as_array_mut() {
+                        for role in roles {
+                            let i = usize::from(role["role"] != "evaluator");
+                            role["selected"] = selected["database_traffic_selected"][i].clone();
+                            role["seconds"] = json!((end - start) as f64 / 1000.);
+                        }
+                    }
+                    selected["database_traffic"] = traffic;
                 } else {
                     let sources:Vec<Source>=sqlx::query_as("SELECT w.task_id,w.run_id,w.role,w.worker_id,w.revision,w.first_at,w.last_at,t.performance_generation AS generation FROM task_performance_workers w JOIN run_tasks t ON t.id=w.task_id WHERE w.campaign_task_id=$1 AND w.last_at>=$2 AND w.first_at<=$3 ORDER BY w.task_id,w.role,w.worker_id")
                         .bind(settings.task_id).bind(DateTime::from_timestamp_millis(start)).bind(DateTime::from_timestamp_millis(end)).fetch_all(&mut *tx).await?;
@@ -554,7 +617,7 @@ async fn campaign_mirror_once(
                         })
                         .collect::<Result<_, sqlx::Error>>()?;
                     let (graphs, step) =
-                        read(&mut tx, &sources, &states, [start, end], false, true)
+                        read(&mut tx, &sources, &states, [start, end], false, true, false)
                             .await
                             .map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
                     let history = History {
@@ -573,6 +636,48 @@ async fn campaign_mirror_once(
             selected = Performance::default().measurement(None);
         }
     }
+    // Resource usage has its own end point after recovery and can include
+    // initialization before scientific timing begins. Keep scientific rates intact.
+    if let (Some(seconds), Some([first, last])) = (range.window_seconds, totals.traffic_bounds) {
+        let start = (last - (seconds * 1000.).round().max(1.) as i64).max(first);
+        let recent = totals.recent.summary(start, last);
+        let mut traffic = totals.measurement(bounds)["database_traffic"].clone();
+        if let Some(roles) = traffic["roles"].as_array_mut() {
+            for role in roles {
+                let i = usize::from(role["role"] != "evaluator");
+                role["selected"] = recent["database_traffic_selected"][i].clone();
+                role["seconds"] = json!((last - start) as f64 / 1000.);
+            }
+        }
+        selected["database_traffic"] = traffic;
+    }
+    // Historical source reads can omit inactive workers. Lifetime role totals
+    // still come from the complete cached campaign reduction.
+    let viewed = selected["database_traffic"].clone();
+    let mut traffic = totals.measurement(bounds)["database_traffic"].clone();
+    if let Some(roles) = traffic["roles"].as_array_mut() {
+        for role in roles {
+            let found = viewed["roles"]
+                .as_array()
+                .and_then(|rows| rows.iter().find(|row| row["role"] == role["role"]));
+            role["selected"] = found.map_or_else(
+                || json!(crate::performance::traffic::Stats::default()),
+                |row| row["selected"].clone(),
+            );
+            role["seconds"] = found.map_or_else(
+                || json!(selection.map_or(0., |[a, b]| (b - a) as f64 / 1000.)),
+                |row| row["seconds"].clone(),
+            );
+        }
+    }
+    traffic["workers"] = viewed["workers"]
+        .as_array()
+        .map_or(json!([]), |rows| json!(rows));
+    selected["database_traffic"] = traffic;
+    selected
+        .as_object_mut()
+        .unwrap()
+        .remove("database_traffic_selected");
     tx.commit().await?;
     campaign_resources::acknowledge(store.pool(), settings.task_id, "performance", &reduced).await;
     Ok(CampaignMirror {

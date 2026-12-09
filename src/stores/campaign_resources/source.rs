@@ -22,27 +22,55 @@ pub(crate) struct ChildSource {
 pub(crate) fn accumulator(value: Value) -> Option<(AccumulatorState, bool)> {
     let known =
         value.get("diagnostics").is_some() || value.pointer("/pooled/diagnostics").is_some();
-    let decoded = if value.get("kind").is_some() {
-        AccumulatorState::from_json(&value)
-    } else if value.get("estimate").is_some() {
-        AccumulatorState::from_gammaloop_persistent_json(&value)
-    } else {
-        AccumulatorState::from_vector_persistent_json(&value)
-    };
+    let decoded = AccumulatorState::from_json(&value);
     decoded
         .ok()
         .filter(|a| a.sample_count() > 0)
         .map(|a| (a, known))
 }
+#[derive(Clone, Copy)]
+pub(crate) enum Kind {
+    Estimates = 0,
+    Diagnostics = 1,
+}
+
+pub(crate) async fn load_exact(
+    conn: &mut PgConnection,
+    source: &ResultSourceRef,
+) -> Result<Option<AccumulatorState>, sqlx::Error> {
+    let Some(id) = source.snapshot_id.as_deref() else {
+        return Ok(None);
+    };
+    let value: Option<Value> = if let Some(id) = id.strip_prefix("output:") {
+        sqlx::query_scalar("SELECT read_publication(persisted_observable) FROM persisted_observable_snapshots WHERE id=$1 AND run_id=$2 AND task_id=$3")
+            .bind(id.parse::<i64>().map_err(|e| sqlx::Error::Protocol(e.to_string()))?).bind(source.run_id).bind(source.task_id)
+            .fetch_optional(&mut *conn).await?
+    } else {
+        sqlx::query_scalar("SELECT read_publication(observable_state) FROM run_stage_snapshots WHERE id=$1 AND run_id=$2 AND task_id=$3")
+            .bind(id.parse::<i64>().map_err(|e| sqlx::Error::Protocol(e.to_string()))?).bind(source.run_id).bind(source.task_id)
+            .fetch_optional(&mut *conn).await?.flatten()
+    };
+    value
+        .map(|payload| {
+            let state = AccumulatorState::from_json(&payload)
+                .map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
+            state
+                .validate_values()
+                .map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
+            Ok(state)
+        })
+        .transpose()
+}
+
 pub(crate) async fn load(
     conn: &mut PgConnection,
     settings: &Settings,
     run: i32,
-    diagnostics_only: bool,
+    kind: Kind,
 ) -> Result<Option<ChildSource>, sqlx::Error> {
-    let row:Option<(String,f64,Value,Value,Option<Value>)>=sqlx::query_as("SELECT r.spawn_label,d.coefficient,r.point_spec,COALESCE(r.integration_params->'evaluator','null'),CASE WHEN $3 THEN gammaboard_diagnostic_value(r.current_observable) ELSE r.current_observable END FROM runs r JOIN campaign_resource_definitions d ON d.task_id=r.parent_task_id AND d.label=r.spawn_label WHERE r.id=$1 AND r.parent_task_id=$2 AND r.spawn_kind='integration_campaign'")
-        .bind(run).bind(settings.task_id).bind(diagnostics_only).fetch_optional(&mut *conn).await?;
-    let Some((label, coefficient, domain, mut evaluator, current)) = row else {
+    let row: Option<(String,f64,Value,Value)> = sqlx::query_as("SELECT r.spawn_label,d.coefficient,r.point_spec,COALESCE(r.integration_params->'evaluator','null') FROM runs r JOIN campaign_resource_definitions d ON d.task_id=r.parent_task_id AND d.label=r.spawn_label WHERE r.id=$1 AND r.parent_task_id=$2 AND r.spawn_kind='integration_campaign'")
+        .bind(run).bind(settings.task_id).fetch_optional(&mut *conn).await?;
+    let Some((label, coefficient, domain, mut evaluator)) = row else {
         return Ok(None);
     };
     let tasks = crate::stores::queries::list_leaf_tasks(&mut *conn, run).await?;
@@ -83,16 +111,11 @@ pub(crate) async fn load(
         .rev()
         .filter(|t| t.state != RunTaskState::Pending)
     {
-        let stage:Option<(i64,Value,Option<Value>)>=sqlx::query_as("SELECT id,CASE WHEN $3 THEN gammaboard_diagnostic_value(observable_state) ELSE observable_state END,evaluator FROM run_stage_snapshots WHERE run_id=$1 AND task_id=$2 AND observable_state IS NOT NULL ORDER BY id DESC LIMIT 1")
-            .bind(run).bind(task.id).bind(diagnostics_only).fetch_optional(&mut *conn).await?;
-        let value = if task.state == RunTaskState::Active && task.nr_completed_samples > 0 {
-            current
-                .clone()
-                .and_then(accumulator)
-                .map(|(a, known)| (a, None, known))
-        } else {
-            let saved:Option<(i64,Value)>=sqlx::query_as("SELECT id,CASE WHEN $3 THEN gammaboard_diagnostic_value(persisted_observable) ELSE persisted_observable END FROM persisted_observable_snapshots WHERE run_id=$1 AND task_id=$2 ORDER BY id DESC LIMIT 1")
-                .bind(run).bind(task.id).bind(diagnostics_only).fetch_optional(&mut *conn).await?;
+        let stage:Option<(i64,Value,Option<Value>)>=sqlx::query_as("SELECT id,CASE $3 WHEN 0 THEN COALESCE(gammaboard_plot_observable(observable_state),read_publication(observable_state)) WHEN 1 THEN COALESCE(gammaboard_diagnostic_value(observable_state),read_publication(observable_state)) ELSE read_publication(observable_state) END,evaluator FROM run_stage_snapshots WHERE run_id=$1 AND task_id=$2 AND observable_state IS NOT NULL ORDER BY id DESC LIMIT 1")
+            .bind(run).bind(task.id).bind(kind as i32).fetch_optional(&mut *conn).await?;
+        let value = {
+            let saved:Option<(i64,Value)>=sqlx::query_as("SELECT id,CASE $3 WHEN 0 THEN COALESCE(plot_observable,read_publication(persisted_observable)) WHEN 1 THEN COALESCE(gammaboard_diagnostic_value(persisted_observable),read_publication(persisted_observable)) ELSE read_publication(persisted_observable) END FROM persisted_observable_snapshots WHERE run_id=$1 AND task_id=$2 ORDER BY id DESC LIMIT 1")
+                .bind(run).bind(task.id).bind(kind as i32).fetch_optional(&mut *conn).await?;
             let saved = saved.and_then(|(id, v)| {
                 accumulator(v).map(|(a, known)| (a, Some(format!("output:{id}")), known))
             });
@@ -100,7 +123,7 @@ pub(crate) async fn load(
                 accumulator(v.clone()).map(|(a, known)| (a, Some(id.to_string()), known))
             });
             match (saved, stage_value) {
-                (Some(a), Some(b)) => Some(if a.0.sample_count() > b.0.sample_count() {
+                (Some(a), Some(b)) => Some(if a.0.sample_count() >= b.0.sample_count() {
                     a
                 } else {
                     b

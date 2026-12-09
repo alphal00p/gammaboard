@@ -2,10 +2,10 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import CampaignChildren from "./CampaignChildren";
 import { useCampaign } from "../../hooks/useCampaign";
-import { applyCampaignEdit, fetchRunDefinition, previewCampaignEdit } from "../../services/api";
+import { applyCampaignEdit, fetchCampaign, fetchRunDefinition, previewCampaignEdit } from "../../services/api";
 vi.mock("../../auth/AuthProvider", () => ({ useAuth: () => ({ authenticated:true }) }));
 vi.mock("../../hooks/useCampaign", () => ({ useCampaign:vi.fn() }));
-vi.mock("../../services/api", () => ({ applyCampaignEdit:vi.fn(), previewCampaignEdit:vi.fn(), fetchRunDefinition:vi.fn(), fetchRuns:vi.fn().mockResolvedValue({items:[]}) }));
+vi.mock("../../services/api", () => ({ applyCampaignEdit:vi.fn(), fetchCampaign:vi.fn(), previewCampaignEdit:vi.fn(), fetchRunDefinition:vi.fn(), fetchRuns:vi.fn().mockResolvedValue({items:[]}) }));
 vi.mock("../common/TomlEditor", () => ({default: ({label,value,onChange}) => <textarea aria-label={label} value={value} onChange={(e) => onChange(e.target.value)} />}));
 const children=[{run_id:2,label:"A",status:"running",failed:false},{run_id:3,label:"B",status:"failed",failed:true}];
 const getRandomValues = globalThis.crypto.getRandomValues.bind(globalThis.crypto);
@@ -137,4 +137,44 @@ test("changing targets generates a new request ID without crypto.randomUUID", as
   expect(next.children).toEqual([2]);
   expect(next.request_id).toMatch(/^[0-9a-f]{32}$/);
   expect(next.request_id).not.toBe(applyCampaignEdit.mock.calls[0][2].request_id);
+});
+
+test("release previews the budget and preserves the run, then exposes removal history", async () => {
+  const onSelectRun = vi.fn();
+  const preview = { source: { run_id:2, name:"A", produced_samples:400, unused_grant:100 } };
+  previewCampaignEdit.mockResolvedValue(preview);
+  const { rerender } = render(<CampaignChildren runId={1} taskId="4" onSelectRun={onSelectRun} />);
+  fireEvent.click(screen.getByRole("button", {name:"Release as standalone"}));
+  fireEvent.mouseDown(screen.getByRole("combobox", {name:"Child run"}));
+  fireEvent.click(await screen.findByRole("option", {name:/A/}));
+  const confirm = screen.getByRole("button", {name:"Confirm release as standalone"});
+  expect(confirm).toBeDisabled();
+  fireEvent.click(screen.getByRole("button", {name:"Preview removal"}));
+  await screen.findByText(/400 produced samples and 100 unused reserved samples/);
+  fireEvent.click(confirm);
+  await waitFor(() => expect(applyCampaignEdit).toHaveBeenCalledWith(1,"4",expect.objectContaining({action:"release",run_id:2,expected:preview})));
+  await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+  useCampaign.mockReturnValue({ data:{ state:"active", children:[children[1]], operations:[
+    {id:"1",operation:"release",state:"completed",run_id:2,label:"A",standalone:true,removed_work:{produced_samples:405,completed_samples:405,cpu_seconds:1800}}
+  ]}, refresh:vi.fn() });
+  rerender(<CampaignChildren runId={1} taskId="4" onSelectRun={onSelectRun} />);
+  expect(screen.getByRole("button",{name:"Release as standalone"})).toBeDisabled();
+  fireEvent.click(screen.getByText("Child edit history"));
+  expect(screen.getByText(/405 produced · 405 completed · 0.5 CPU-hours/)).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button",{name:"Open standalone run"}));
+  expect(onSelectRun).toHaveBeenCalledWith(2,{standalone:true});
+});
+
+test("reads earlier removal measurements on demand", async () => {
+  const completed = { run_id:2, state:"completed", operation:"delete", removed_work:{ produced_samples:17, completed_samples:16, cpu_seconds:900 } };
+  useCampaign.mockReturnValue({ data:{ state:"active", children, operations:[{ ...completed, id:"42", label:"recent" }], older_edits:true }, refresh:vi.fn() });
+  fetchCampaign.mockResolvedValue({ operations:[{ ...completed, id:"3", label:"older" }], older_edits:false });
+  render(<CampaignChildren runId={1} taskId="4" />);
+  expect(fetchCampaign).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByText("Child edit history"));
+  fireEvent.click(screen.getByRole("button",{name:"Older edits"}));
+  expect(await screen.findByText(/Deleted older/)).toBeVisible();
+  expect(fetchCampaign).toHaveBeenCalledWith(1,"4",{ section:"edit_history", beforeEdit:"42" },expect.any(AbortSignal));
+  fireEvent.click(screen.getByRole("button",{name:"Latest edits"}));
+  expect(await screen.findByText(/Deleted recent/)).toBeVisible();
 });

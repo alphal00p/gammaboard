@@ -18,6 +18,7 @@ use crate::core::{
     StoreError, WorkQueueStore, WorkerRole, generated_task_name,
 };
 use crate::core::{IntegrationParams, RunSpec, SamplerQueueTuning, canonical_task_toml};
+use crate::database_traffic as traffic;
 use crate::evaluation::BatchResult;
 use crate::utils::domain::Domain;
 use serde_json::Value as JsonValue;
@@ -36,6 +37,7 @@ type RegisteredSchemas = std::sync::Arc<std::sync::Mutex<std::collections::HashS
 #[derive(Clone)]
 pub struct PgStore {
     pool: PgPool,
+    traffic: Option<crate::database_traffic::Meter>,
     creation_request: Option<(String, JsonValue)>,
     batch_listener: Option<std::sync::Arc<tokio::sync::Mutex<BatchListener>>>,
     result_listener: Option<std::sync::Arc<tokio::sync::Mutex<BatchListener>>>,
@@ -77,6 +79,7 @@ impl PgStore {
     pub fn new(pool: PgPool) -> Self {
         Self {
             pool,
+            traffic: None,
             creation_request: None,
             batch_listener: None,
             result_listener: None,
@@ -86,6 +89,22 @@ impl PgStore {
         }
     }
 
+    pub fn with_traffic(mut self, meter: crate::database_traffic::Meter) -> Self {
+        self.traffic = Some(meter);
+        self
+    }
+    pub(super) async fn measured<F: std::future::Future>(
+        &self,
+        task: Option<i64>,
+        category: usize,
+        future: F,
+    ) -> F::Output {
+        if let Some(meter) = &self.traffic {
+            meter.scope(task, category, future).await
+        } else {
+            future.await
+        }
+    }
     /// Subscribe before this evaluator's first claim. The listener also executes
     /// claims, leaving the other role connection available for submissions and
     /// telemetry. The pool must have room for at least two connections.
@@ -128,6 +147,7 @@ impl PgStore {
         >,
         StoreError,
     > {
+        self.measured(Some(task), crate::database_traffic::DEFINITIONS, async {
         let mut ready = std::collections::HashMap::new();
         let mut missing = std::collections::BTreeSet::new();
         {
@@ -143,7 +163,8 @@ impl PgStore {
         if !missing.is_empty() {
             let ids: Vec<_> = missing.into_iter().collect();
             let rows:Vec<(String,Vec<u8>)>=sqlx::query_as("SELECT schema_id,payload FROM batch_accumulator_schemas WHERE task_id=$1 AND schema_id=ANY($2)")
-                .bind(task).bind(&ids).fetch_all(&self.pool).await?;
+                .bind(task).bind(&ids).fetch_all(traffic::read(&self.pool)).await?;
+            for (_, bytes) in &rows { crate::database_traffic::bytes(false, crate::database_traffic::DEFINITIONS, bytes.len()); }
             if rows.len() != ids.len() {
                 return Err(store_err("batch accumulator schema is missing"));
             }
@@ -167,13 +188,14 @@ impl PgStore {
             }
         }
         Ok(ready)
+        }).await
     }
 
     pub async fn checkpoint_status(&self, run_id: i32) -> Result<JsonValue, StoreError> {
         let status: Option<JsonValue> =
             sqlx::query_scalar("SELECT checkpoint_status FROM runs WHERE id=$1")
                 .bind(run_id)
-                .fetch_optional(&self.pool)
+                .fetch_optional(traffic::read(&self.pool))
                 .await
                 .map_err(map_sqlx)?;
         Ok(status.unwrap_or_else(|| serde_json::json!({})))
@@ -183,7 +205,7 @@ impl PgStore {
         let value: Option<JsonValue> =
             sqlx::query_scalar("SELECT activity FROM nodes WHERE name=$1")
                 .bind(node_name)
-                .fetch_optional(&self.pool)
+                .fetch_optional(traffic::read(&self.pool))
                 .await
                 .map_err(map_sqlx)?;
         Ok(value.unwrap_or_default())
@@ -198,7 +220,7 @@ impl PgStore {
         let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
         // Transaction-scoped: pool reuse cannot leak a session advisory lock.
         let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(1196245588, 1)")
-            .fetch_one(&mut *tx)
+            .fetch_one(traffic::read(&mut *tx))
             .await
             .map_err(map_sqlx)?;
         Ok(locked.then_some(tx))
@@ -379,7 +401,7 @@ impl ControlPlaneStore for PgStore {
     async fn is_task_control_leader(&self, name: &str, uuid: &str) -> Result<bool, StoreError> {
         Ok(sqlx::query_scalar::<_, bool>(
             "SELECT name=$1 AND uuid=$2 FROM nodes WHERE lease_expires_at>now() ORDER BY name LIMIT 1"
-        ).bind(name).bind(uuid).fetch_optional(&self.pool).await.map_err(map_sqlx)?.unwrap_or(false))
+        ).bind(name).bind(uuid).fetch_optional(traffic::read(&self.pool)).await.map_err(map_sqlx)?.unwrap_or(false))
     }
 
     async fn try_lock_task_control(&self) -> Result<Option<Box<dyn Send>>, StoreError> {
@@ -395,7 +417,7 @@ impl ControlPlaneStore for PgStore {
         activity: &JsonValue,
     ) -> Result<(), StoreError> {
         sqlx::query("UPDATE nodes SET activity=$2 WHERE uuid=$1 AND lease_expires_at>now() AND activity IS DISTINCT FROM $2")
-            .bind(node_uuid).bind(activity).execute(&self.pool).await.map_err(map_sqlx)?;
+            .bind(node_uuid).bind(activity).execute(traffic::write(&self.pool)).await.map_err(map_sqlx)?;
         Ok(())
     }
 
@@ -409,7 +431,7 @@ impl ControlPlaneStore for PgStore {
         "#,
         )
         .bind(run_id)
-        .fetch_all(&self.pool)
+        .fetch_all(traffic::read(&self.pool))
         .await
         .map_err(map_sqlx)
     }
@@ -479,13 +501,13 @@ impl ControlPlaneStore for PgStore {
 
     async fn pause_worker_pool(&self, run_id: i32) -> Result<u64, StoreError> {
         let result = sqlx::query("UPDATE nodes SET desired_run_id=NULL, desired_role=NULL, updated_at=now() WHERE pool_run_id=worker_pool_root($1) AND desired_run_id IS NOT NULL")
-            .bind(run_id).execute(&self.pool).await.map_err(map_sqlx)?;
+            .bind(run_id).execute(traffic::write(&self.pool)).await.map_err(map_sqlx)?;
         Ok(result.rows_affected())
     }
 
     async fn resume_worker_pool(&self, run_id: i32) -> Result<u64, StoreError> {
         let result = sqlx::query("UPDATE nodes SET desired_run_id=pool_run_id, desired_role=pool_role, updated_at=now() WHERE pool_run_id=worker_pool_root($1) AND desired_run_id IS NULL AND lease_expires_at>now()")
-            .bind(run_id).execute(&self.pool).await.map_err(map_sqlx)?;
+            .bind(run_id).execute(traffic::write(&self.pool)).await.map_err(map_sqlx)?;
         Ok(result.rows_affected())
     }
 
@@ -502,7 +524,7 @@ impl ControlPlaneStore for PgStore {
                 pool_role=CASE WHEN EXISTS(SELECT 1 FROM destination) THEN pool_role ELSE NULL END,
                 updated_at=now()
             WHERE desired_run_id=$1 OR pool_run_id=$1
-        "#).bind(run_id).execute(&self.pool).await.map_err(map_sqlx)?;
+        "#).bind(run_id).execute(traffic::write(&self.pool)).await.map_err(map_sqlx)?;
         Ok(result.rows_affected())
     }
 
@@ -511,7 +533,7 @@ impl ControlPlaneStore for PgStore {
         run_id: i32,
     ) -> Result<Vec<crate::core::AssignmentTarget>, StoreError> {
         let rows: Vec<(i32,String)> = sqlx::query_as("SELECT pool_run_id,pool_role FROM nodes n JOIN node_launch_requests l ON l.id=n.launch_request_id WHERE n.pool_run_id=worker_pool_root($1) AND n.lease_expires_at<=now() AND worker_launch_pending(n.name,n.launch_request_id,n.last_seen)")
-            .bind(run_id).fetch_all(&self.pool).await?;
+            .bind(run_id).fetch_all(traffic::read(&self.pool)).await?;
         rows.into_iter()
             .map(|(run_id, role)| {
                 decode_node_assignment(Some(role), Some(run_id), "invalid pool assignment")?
@@ -721,12 +743,12 @@ impl ControlPlaneStore for PgStore {
         let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
         if let Some((key, payload)) = &self.creation_request {
             let fresh=sqlx::query("INSERT INTO run_creation_requests(request_id,payload) VALUES($1,$2) ON CONFLICT DO NOTHING")
-                .bind(key).bind(payload).execute(&mut *tx).await?.rows_affected()==1;
+                .bind(key).bind(payload).execute(traffic::write(&mut *tx)).await?.rows_affected()==1;
             let (expected, id): (JsonValue, Option<i32>) = sqlx::query_as(
                 "SELECT payload,run_id FROM run_creation_requests WHERE request_id=$1 FOR UPDATE",
             )
             .bind(key)
-            .fetch_one(&mut *tx)
+            .fetch_one(traffic::read(&mut *tx))
             .await?;
             if &expected != payload {
                 return Err(StoreError::invalid_input(
@@ -749,14 +771,14 @@ impl ControlPlaneStore for PgStore {
             // cannot leave a visible child without its parent identity.
             sqlx::query("SELECT id FROM runs WHERE id=$1 FOR UPDATE")
                 .bind(parent.run_id)
-                .fetch_one(&mut *tx)
+                .fetch_one(traffic::read(&mut *tx))
                 .await
                 .map_err(map_sqlx)?;
             if let (Some(task_id), Some(label)) = (parent.task_id, parent.spawn_label.as_ref()) {
                 let existing: Option<i32> = sqlx::query_scalar(
                     "SELECT id FROM runs WHERE parent_run_id=$1 AND parent_task_id=$2 AND spawn_kind=$3 AND spawn_label=$4 ORDER BY id LIMIT 1"
                 ).bind(parent.run_id).bind(task_id).bind(&parent.spawn_kind).bind(label)
-                    .fetch_optional(&mut *tx).await.map_err(map_sqlx)?;
+                    .fetch_optional(traffic::read(&mut *tx)).await.map_err(map_sqlx)?;
                 if let Some(id) = existing {
                     return Ok(id);
                 }
@@ -787,11 +809,11 @@ impl ControlPlaneStore for PgStore {
         .bind(parent.and_then(|p| p.task_id))
         .bind(parent.map(|p| p.spawn_kind.as_str()))
         .bind(parent.and_then(|p| p.spawn_label.as_deref()))
-        .fetch_one(&mut *tx)
+        .fetch_one(traffic::read(&mut *tx))
         .await
         .map_err(map_sqlx)?;
         queries::insert_run_stage_snapshot(
-            &mut *tx,
+            &mut tx,
             &RunStageSnapshot {
                 id: None,
                 run_id,
@@ -833,7 +855,7 @@ impl ControlPlaneStore for PgStore {
             .bind(sequence_nr)
             .bind(serialize_task(task)?)
             .bind(serialize_task_toml(task)?)
-            .execute(&mut *tx)
+            .execute(traffic::write(&mut *tx))
             .await
             .map_err(map_sqlx)?;
         }
@@ -842,7 +864,7 @@ impl ControlPlaneStore for PgStore {
             sqlx::query("UPDATE run_creation_requests SET run_id=$2 WHERE request_id=$1")
                 .bind(key)
                 .bind(run_id)
-                .execute(&mut *tx)
+                .execute(traffic::write(&mut *tx))
                 .await?;
         }
         tx.commit().await.map_err(map_sqlx)?;
@@ -854,15 +876,17 @@ impl ControlPlaneStore for PgStore {
         run_id: i32,
         metadata: &JsonValue,
     ) -> Result<(), StoreError> {
+        self.measured(None,crate::database_traffic::DEFINITIONS,async {
         sqlx::query(
             "UPDATE runs SET provenance = jsonb_set(provenance, '{evaluator_metadata}', $2, true) WHERE id = $1",
         )
         .bind(run_id)
-        .bind(metadata)
-        .execute(&self.pool)
+        .bind(traffic::config(metadata))
+        .execute(traffic::write(&self.pool))
         .await
         .map_err(map_sqlx)?;
         Ok(())
+        }).await
     }
 
     async fn remove_run(&self, run_id: i32) -> Result<(), StoreError> {
@@ -890,7 +914,7 @@ impl ControlPlaneStore for PgStore {
             )
             .bind(run_id)
             // Poll on the lock-owning transaction so it cannot expire while idle.
-            .fetch_one(&mut *tx)
+            .fetch_one(traffic::read(&mut *tx))
             .await
             .map_err(map_sqlx)?;
             if !active {
@@ -916,13 +940,26 @@ impl ControlPlaneStore for PgStore {
 
 #[async_trait::async_trait]
 impl WorkQueueStore for PgStore {
+    fn select_database_task(&self, task: i64) {
+        if let Some(meter) = &self.traffic {
+            meter.snapshot(task);
+        }
+    }
+
+    fn database_traffic(&self, task: i64) -> Option<crate::database_traffic::Report> {
+        self.traffic.as_ref().map(|m| m.snapshot(task))
+    }
+
     async fn notify_work_available(&self, run_id: i32) -> Result<(), StoreError> {
-        sqlx::query("SELECT pg_notify($1, '')")
-            .bind(format!("gammaboard_batches_{run_id}"))
-            .execute(&self.pool)
-            .await
-            .map_err(map_sqlx)?;
-        Ok(())
+        self.measured(None, crate::database_traffic::INPUTS, async {
+            sqlx::query("SELECT pg_notify($1, '')")
+                .bind(format!("gammaboard_batches_{run_id}"))
+                .execute(traffic::write(&self.pool))
+                .await
+                .map_err(map_sqlx)?;
+            Ok(())
+        })
+        .await
     }
 
     async fn wait_for_work(&self, _run_id: i32) -> Result<(), StoreError> {
@@ -966,16 +1003,19 @@ impl WorkQueueStore for PgStore {
         batch_ids: &[i64],
         batches: &[EvaluationBatch],
     ) -> Result<crate::core::InsertBatchesOutcome, StoreError> {
-        queries::insert_batches(
-            &self.pool,
-            run_id,
-            task_id,
-            requires_training_values,
-            batch_ids,
-            batches,
-        )
+        self.measured(Some(task_id), crate::database_traffic::INPUTS, async {
+            queries::insert_batches(
+                &self.pool,
+                run_id,
+                task_id,
+                requires_training_values,
+                batch_ids,
+                batches,
+            )
+            .await
+            .map_err(map_insert_error)
+        })
         .await
-        .map_err(map_insert_error)
     }
 
     async fn get_batch_queue_counts(
@@ -984,9 +1024,12 @@ impl WorkQueueStore for PgStore {
         task_id: Option<i64>,
         completed_after_batch_id: Option<i64>,
     ) -> Result<BatchQueueCounts, StoreError> {
-        queries::get_batch_queue_counts(&self.pool, run_id, task_id, completed_after_batch_id)
-            .await
-            .map_err(map_sqlx)
+        self.measured(task_id, crate::database_traffic::INPUTS, async {
+            queries::get_batch_queue_counts(&self.pool, run_id, task_id, completed_after_batch_id)
+                .await
+                .map_err(map_sqlx)
+        })
+        .await
     }
 
     async fn get_queue_blocker(
@@ -995,31 +1038,34 @@ impl WorkQueueStore for PgStore {
         task_id: i64,
         after_batch_id: Option<i64>,
     ) -> Result<Option<crate::core::QueueBlocker>, StoreError> {
-        let row: Option<(
-            i64,
-            String,
-            Option<String>,
-            Option<chrono::DateTime<chrono::Utc>>,
-        )> = sqlx::query_as(
-            "SELECT id, status,
+        self.measured(Some(task_id), crate::database_traffic::INPUTS, async {
+            let row: Option<(
+                i64,
+                String,
+                Option<String>,
+                Option<chrono::DateTime<chrono::Utc>>,
+            )> = sqlx::query_as(
+                "SELECT id, status,
                     CASE WHEN status='claimed' THEN claimed_by_node_name END, claimed_at
              FROM batches
              WHERE run_id=$1 AND task_id=$2 AND id>$3 AND status<>'completed'
              ORDER BY id LIMIT 1",
-        )
-        .bind(run_id)
-        .bind(task_id)
-        .bind(after_batch_id.unwrap_or(0))
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(row.map(
-            |(batch_id, status, node_name, claimed_at)| crate::core::QueueBlocker {
-                batch_id,
-                status,
-                node_name,
-                claimed_at,
-            },
-        ))
+            )
+            .bind(run_id)
+            .bind(task_id)
+            .bind(after_batch_id.unwrap_or(0))
+            .fetch_optional(traffic::read(&self.pool))
+            .await?;
+            Ok(row.map(
+                |(batch_id, status, node_name, claimed_at)| crate::core::QueueBlocker {
+                    batch_id,
+                    status,
+                    node_name,
+                    claimed_at,
+                },
+            ))
+        })
+        .await
     }
 
     async fn claim_batch(
@@ -1028,35 +1074,43 @@ impl WorkQueueStore for PgStore {
         node_uuid: &str,
         claim_token: &str,
     ) -> Result<Option<BatchClaim>, StoreError> {
-        let _trace = crate::utils::pipeline_trace::Span::new("claim", 0, 0, 0);
-        let claimed = if let Some(listener) = &self.batch_listener {
-            let mut listener = listener.lock().await;
-            let connection = listener.connection(&self.pool).await.map_err(map_sqlx)?;
-            // Coalesce old hints before a fresh database snapshot. A commit
-            // during or after this claim stays available to wait_for_work.
-            while connection.next_buffered().is_some() {}
-            let result = queries::claim_batch(connection, run_id, node_uuid, claim_token).await;
-            listener.finish(result)
-        } else {
-            queries::claim_batch(&self.pool, run_id, node_uuid, claim_token).await
-        }
-        .map_err(map_sqlx)?;
+        self.measured(None, crate::database_traffic::INPUTS, async {
+            let _trace = crate::utils::pipeline_trace::Span::new("claim", 0, 0, 0);
+            let claimed = if let Some(listener) = &self.batch_listener {
+                let mut listener = listener.lock().await;
+                let connection = listener.connection(&self.pool).await.map_err(map_sqlx)?;
+                // Coalesce old hints before a fresh database snapshot. A commit
+                // during or after this claim stays available to wait_for_work.
+                while connection.next_buffered().is_some() {}
+                let result = queries::claim_batch(connection, run_id, node_uuid, claim_token).await;
+                listener.finish(result)
+            } else {
+                queries::claim_batch(&self.pool, run_id, node_uuid, claim_token).await
+            }
+            .map_err(map_sqlx)?;
 
-        if let Some((id, task, _, batch)) = &claimed {
-            crate::utils::pipeline_trace::event("claimed", *task, *id, batch.samples.nr_samples);
-        }
-        Ok(claimed.map(
-            |(batch_id, task_id, requires_training_values, latent_batch)| BatchClaim {
-                batch_id,
-                claim_token: claim_token.to_owned(),
-                task_id,
-                requires_training_values,
-                allow_prefetch: latent_batch.allow_prefetch,
-                stratification: latent_batch.stratification,
-                accumulator: latent_batch.accumulator,
-                latent_batch: latent_batch.samples,
-            },
-        ))
+            if let Some((id, task, _, batch)) = &claimed {
+                crate::utils::pipeline_trace::event(
+                    "claimed",
+                    *task,
+                    *id,
+                    batch.samples.nr_samples,
+                );
+            }
+            Ok(claimed.map(
+                |(batch_id, task_id, requires_training_values, latent_batch)| BatchClaim {
+                    batch_id,
+                    claim_token: claim_token.to_owned(),
+                    task_id,
+                    requires_training_values,
+                    allow_prefetch: latent_batch.allow_prefetch,
+                    stratification: latent_batch.stratification,
+                    accumulator: latent_batch.accumulator,
+                    latent_batch: latent_batch.samples,
+                },
+            ))
+        })
+        .await
     }
 
     async fn release_claimed_batches_for_worker(
@@ -1064,9 +1118,12 @@ impl WorkQueueStore for PgStore {
         run_id: i32,
         node_uuid: &str,
     ) -> Result<u64, StoreError> {
-        queries::release_claimed_batches_for_worker(&self.pool, run_id, node_uuid)
-            .await
-            .map_err(map_sqlx)
+        self.measured(None, crate::database_traffic::INPUTS, async {
+            queries::release_claimed_batches_for_worker(&self.pool, run_id, node_uuid)
+                .await
+                .map_err(map_sqlx)
+        })
+        .await
     }
 
     async fn release_untracked_claims(
@@ -1075,9 +1132,12 @@ impl WorkQueueStore for PgStore {
         node_uuid: &str,
         tracked_tokens: &[String],
     ) -> Result<u64, StoreError> {
-        queries::release_untracked_claims(&self.pool, run_id, node_uuid, tracked_tokens)
-            .await
-            .map_err(map_sqlx)
+        self.measured(None, crate::database_traffic::INPUTS, async {
+            queries::release_untracked_claims(&self.pool, run_id, node_uuid, tracked_tokens)
+                .await
+                .map_err(map_sqlx)
+        })
+        .await
     }
 
     async fn submit_batch_results(
@@ -1106,34 +1166,38 @@ impl WorkQueueStore for PgStore {
         result: std::sync::Arc<BatchResult>,
         eval_time_ms: f64,
     ) -> Result<(), StoreError> {
-        let encoder = self.queue_encoder.clone();
-        let encoded = tokio::task::spawn_blocking(move || {
-            let _trace = crate::utils::pipeline_trace::Span::new("result_encode", 0, batch_id, 0);
-            // Scientific validity is checked directly. Queue transport is binary;
-            // a full JSON encode/decode here would rebuild the histogram tree.
-            result
-                .validate_values()
-                .map_err(|e| store_err(e.to_string()))?;
-            let values = result
-                .feedback_to_bytes()
-                .map_err(|e| store_err(e.to_string()))?;
-            let accumulator = encoder.lock().unwrap().encode(&result.accumulator)?;
-            Ok::<_, StoreError>(queries::EncodedBatchResult {
-                values,
-                accumulator,
+        self.measured(None, crate::database_traffic::RESULTS, async {
+            let encoder = self.queue_encoder.clone();
+            let encoded = tokio::task::spawn_blocking(move || {
+                let _trace =
+                    crate::utils::pipeline_trace::Span::new("result_encode", 0, batch_id, 0);
+                // Scientific validity is checked directly. Queue transport is binary;
+                // a full JSON encode/decode here would rebuild the histogram tree.
+                result
+                    .validate_values()
+                    .map_err(|e| store_err(e.to_string()))?;
+                let values = result
+                    .feedback_to_bytes()
+                    .map_err(|e| store_err(e.to_string()))?;
+                let accumulator = encoder.lock().unwrap().encode(&result.accumulator)?;
+                Ok::<_, StoreError>(queries::EncodedBatchResult {
+                    values,
+                    accumulator,
+                })
             })
+            .await
+            .map_err(|e| store_err(format!("batch encoding worker: {e}")))??;
+            queries::submit_batch_results(
+                &self.pool,
+                batch_id,
+                node_uuid,
+                claim_token,
+                encoded,
+                &self.registered_schemas,
+                eval_time_ms,
+            )
+            .await
         })
-        .await
-        .map_err(|e| store_err(format!("batch encoding worker: {e}")))??;
-        queries::submit_batch_results(
-            &self.pool,
-            batch_id,
-            node_uuid,
-            claim_token,
-            encoded,
-            &self.registered_schemas,
-            eval_time_ms,
-        )
         .await
     }
 
@@ -1163,14 +1227,17 @@ impl WorkQueueStore for PgStore {
         last_error: &str,
         max_batch_retries: i32,
     ) -> Result<crate::core::BatchFailOutcome, StoreError> {
-        queries::fail_batch(
-            &self.pool,
-            batch_id,
-            node_uuid,
-            claim_token,
-            last_error,
-            max_batch_retries,
-        )
+        self.measured(None, crate::database_traffic::RESULTS, async {
+            queries::fail_batch(
+                &self.pool,
+                batch_id,
+                node_uuid,
+                claim_token,
+                last_error,
+                max_batch_retries,
+            )
+            .await
+        })
         .await
     }
 
@@ -1182,58 +1249,61 @@ impl WorkQueueStore for PgStore {
         strict_ordering: bool,
         after_batch_id: Option<i64>,
     ) -> Result<Vec<CompletedBatch>, StoreError> {
-        let rows = queries::fetch_completed_batches(
-            &self.pool,
-            run_id,
-            task_id,
-            limit,
-            strict_ordering,
-            after_batch_id,
-        )
-        .await
-        .map_err(map_sqlx)?;
-        let schemas = self
-            .load_accumulator_schemas(
+        self.measured(Some(task_id), crate::database_traffic::RESULTS, async {
+            let rows = queries::fetch_completed_batches(
+                &self.pool,
+                run_id,
                 task_id,
-                rows.iter()
-                    .filter_map(|r| r.accumulator.schema_id().map(str::to_owned))
-                    .collect(),
+                limit,
+                strict_ordering,
+                after_batch_id,
             )
-            .await?;
-        let rows = rows
-            .into_iter()
-            .map(|mut row| {
-                if let Some(id) = row.accumulator.schema_id() {
-                    let schema = schemas[id].clone();
-                    row.accumulator.attach_schema(schema);
-                }
-                row
-            })
-            .collect::<Vec<_>>();
-        tokio::task::spawn_blocking(move || {
-            rows.into_iter()
-                .map(|row| {
-                    let feedback = BatchResult::decode_feedback(row.values.as_deref())
-                        .map_err(|e| store_err(e.to_string()))?;
-                    let result = BatchResult::new(feedback, row.accumulator.decode()?);
-                    result
-                        .validate_values()
-                        .map_err(|e| store_err(e.to_string()))?;
-                    Ok(CompletedBatch {
-                        batch_id: row.batch_id,
-                        task_id: row.task_id,
-                        requires_training_values: row.requires_training_values,
-                        batch_size: row.batch_size as usize,
-                        result,
-                        completed_at: row.completed_at,
-                        total_eval_time_ms: row.total_eval_time_ms,
-                        worker_uuid: row.worker_uuid,
-                    })
+            .await
+            .map_err(map_sqlx)?;
+            let schemas = self
+                .load_accumulator_schemas(
+                    task_id,
+                    rows.iter()
+                        .filter_map(|r| r.accumulator.schema_id().map(str::to_owned))
+                        .collect(),
+                )
+                .await?;
+            let rows = rows
+                .into_iter()
+                .map(|mut row| {
+                    if let Some(id) = row.accumulator.schema_id() {
+                        let schema = schemas[id].clone();
+                        row.accumulator.attach_schema(schema);
+                    }
+                    row
                 })
-                .collect()
+                .collect::<Vec<_>>();
+            tokio::task::spawn_blocking(move || {
+                rows.into_iter()
+                    .map(|row| {
+                        let feedback = BatchResult::decode_feedback(row.values.as_deref())
+                            .map_err(|e| store_err(e.to_string()))?;
+                        let result = BatchResult::new(feedback, row.accumulator.decode()?);
+                        result
+                            .validate_values()
+                            .map_err(|e| store_err(e.to_string()))?;
+                        Ok(CompletedBatch {
+                            batch_id: row.batch_id,
+                            task_id: row.task_id,
+                            requires_training_values: row.requires_training_values,
+                            batch_size: row.batch_size as usize,
+                            result,
+                            completed_at: row.completed_at,
+                            total_eval_time_ms: row.total_eval_time_ms,
+                            worker_uuid: row.worker_uuid,
+                        })
+                    })
+                    .collect()
+            })
+            .await
+            .map_err(|e| store_err(format!("batch decoding worker: {e}")))?
         })
         .await
-        .map_err(|e| store_err(format!("batch decoding worker: {e}")))?
     }
 
     async fn fetch_completed_window(
@@ -1245,41 +1315,44 @@ impl WorkQueueStore for PgStore {
         before_batch_id: i64,
         cached_ids: &[i64],
     ) -> Result<crate::core::CompletedWindow, StoreError> {
-        let mut window = queries::fetch_completed_window(
-            &self.pool,
-            run_id,
-            task_id,
-            limit,
-            after_batch_id,
-            before_batch_id,
-            cached_ids,
-        )
-        .await?;
-        let schemas = self
-            .load_accumulator_schemas(
+        self.measured(Some(task_id), crate::database_traffic::RESULTS, async {
+            let mut window = queries::fetch_completed_window(
+                &self.pool,
+                run_id,
                 task_id,
-                window
-                    .completed
-                    .iter()
-                    .filter_map(|r| r.accumulator.schema_id().map(str::to_owned))
-                    .collect(),
+                limit,
+                after_batch_id,
+                before_batch_id,
+                cached_ids,
             )
             .await?;
-        for row in &mut window.completed {
-            if let Some(id) = row.accumulator.schema_id() {
-                let schema = schemas[id].clone();
-                row.accumulator.attach_schema(schema);
+            let schemas = self
+                .load_accumulator_schemas(
+                    task_id,
+                    window
+                        .completed
+                        .iter()
+                        .filter_map(|r| r.accumulator.schema_id().map(str::to_owned))
+                        .collect(),
+                )
+                .await?;
+            for row in &mut window.completed {
+                if let Some(id) = row.accumulator.schema_id() {
+                    let schema = schemas[id].clone();
+                    row.accumulator.attach_schema(schema);
+                }
             }
-        }
-        for row in &window.completed {
-            crate::utils::pipeline_trace::event(
-                "fetched",
-                row.task_id,
-                row.batch_id,
-                row.batch_size,
-            );
-        }
-        Ok(window)
+            for row in &window.completed {
+                crate::utils::pipeline_trace::event(
+                    "fetched",
+                    row.task_id,
+                    row.batch_id,
+                    row.batch_size,
+                );
+            }
+            Ok(window)
+        })
+        .await
     }
 
     async fn cleanup_consumed_completed_batches(
@@ -1288,24 +1361,33 @@ impl WorkQueueStore for PgStore {
         up_to_batch_id: i64,
         limit: usize,
     ) -> Result<u64, StoreError> {
-        queries::cleanup_consumed_completed_batches(&self.pool, run_id, up_to_batch_id, limit)
-            .await
-            .map_err(map_sqlx)
+        self.measured(None, crate::database_traffic::RESULTS, async {
+            queries::cleanup_consumed_completed_batches(&self.pool, run_id, up_to_batch_id, limit)
+                .await
+                .map_err(map_sqlx)
+        })
+        .await
     }
 
     async fn reclaim_abandoned_batches(&self, run_id: i32) -> Result<u64, StoreError> {
-        queries::reclaim_abandoned_batches(&self.pool, run_id)
-            .await
-            .map_err(map_sqlx)
+        self.measured(None, crate::database_traffic::INPUTS, async {
+            queries::reclaim_abandoned_batches(&self.pool, run_id)
+                .await
+                .map_err(map_sqlx)
+        })
+        .await
     }
 }
 
 #[async_trait::async_trait]
 impl AggregationStore for PgStore {
     async fn load_current_accumulator(&self, run_id: i32) -> Result<Option<JsonValue>, StoreError> {
-        queries::get_run_current_accumulator(&self.pool, run_id)
-            .await
-            .map_err(map_sqlx)
+        self.measured(None, crate::database_traffic::PUBLICATIONS, async {
+            queries::get_run_current_accumulator(&self.pool, run_id)
+                .await
+                .map_err(map_sqlx)
+        })
+        .await
     }
 
     async fn persist_task_result_snapshot(
@@ -1314,9 +1396,23 @@ impl AggregationStore for PgStore {
         task_id: i64,
         result: &JsonValue,
     ) -> Result<i64, StoreError> {
-        queries::insert_task_output_snapshot(&self.pool, run_id, task_id, result)
-            .await
-            .map_err(map_sqlx)
+        self.measured(
+            Some(task_id),
+            crate::database_traffic::PUBLICATIONS,
+            async {
+                let mut tx = self.pool.begin().await?;
+                let reference =
+                    crate::stores::publications::write(&mut tx, run_id, task_id, result.clone())
+                        .await?;
+                let id =
+                    queries::insert_task_output_snapshot(&mut *tx, run_id, task_id, &reference)
+                        .await?;
+                crate::stores::publications::collect(&mut tx, run_id).await?;
+                tx.commit().await?;
+                Ok(id)
+            },
+        )
+        .await
     }
 
     async fn record_checkpoint_status(
@@ -1324,31 +1420,40 @@ impl AggregationStore for PgStore {
         run_id: i32,
         status: &JsonValue,
     ) -> Result<(), StoreError> {
-        sqlx::query("UPDATE runs SET checkpoint_status=checkpoint_status || $2 WHERE id=$1")
-            .bind(run_id)
-            .bind(status)
-            .execute(&self.pool)
-            .await
-            .map_err(map_sqlx)?;
-        Ok(())
+        self.measured(None, crate::database_traffic::PUBLICATIONS, async {
+            sqlx::query("UPDATE runs SET checkpoint_status=checkpoint_status || $2 WHERE id=$1")
+                .bind(run_id)
+                .bind(traffic::publication(status))
+                .execute(traffic::write(&self.pool))
+                .await
+                .map_err(map_sqlx)?;
+            Ok(())
+        })
+        .await
     }
 
     async fn load_sampler_checkpoint(
         &self,
         run_id: i32,
     ) -> Result<Option<SamplerAggregatorCheckpoint>, StoreError> {
-        queries::get_run_sampler_checkpoint(&self.pool, run_id)
-            .await
-            .map_err(map_sqlx)
+        self.measured(None, crate::database_traffic::PUBLICATIONS, async {
+            queries::get_run_sampler_checkpoint(&self.pool, run_id)
+                .await
+                .map_err(map_sqlx)
+        })
+        .await
     }
 
     async fn load_stage_snapshot(
         &self,
         snapshot_id: i64,
     ) -> Result<Option<RunStageSnapshot>, StoreError> {
-        queries::get_stage_snapshot(&self.pool, snapshot_id)
-            .await
-            .map_err(map_sqlx)
+        self.measured(None, crate::database_traffic::PUBLICATIONS, async {
+            queries::get_stage_snapshot(&self.pool, snapshot_id)
+                .await
+                .map_err(map_sqlx)
+        })
+        .await
     }
 
     async fn load_latest_stage_snapshot_before_sequence(
@@ -1356,9 +1461,12 @@ impl AggregationStore for PgStore {
         run_id: i32,
         sequence_nr: i32,
     ) -> Result<Option<RunStageSnapshot>, StoreError> {
-        queries::get_latest_stage_snapshot_before_sequence(&self.pool, run_id, sequence_nr)
-            .await
-            .map_err(map_sqlx)
+        self.measured(None, crate::database_traffic::PUBLICATIONS, async {
+            queries::get_latest_stage_snapshot_before_sequence(&self.pool, run_id, sequence_nr)
+                .await
+                .map_err(map_sqlx)
+        })
+        .await
     }
 
     async fn load_task_activation_snapshot(
@@ -1366,35 +1474,41 @@ impl AggregationStore for PgStore {
         run_id: i32,
         task_id: i64,
     ) -> Result<Option<RunStageSnapshot>, StoreError> {
-        queries::get_task_activation_stage_snapshot(&self.pool, run_id, task_id)
-            .await
-            .map_err(map_sqlx)
+        self.measured(None, crate::database_traffic::PUBLICATIONS, async {
+            queries::get_task_activation_stage_snapshot(&self.pool, run_id, task_id)
+                .await
+                .map_err(map_sqlx)
+        })
+        .await
     }
 
     async fn load_run_sample_progress(
         &self,
         run_id: i32,
     ) -> Result<Option<RunSampleProgress>, StoreError> {
-        let row = queries::get_run_sample_progress(&self.pool, run_id)
-            .await
-            .map_err(map_sqlx)?;
-        Ok(row.map(
-            |(
-                nr_produced_samples,
-                nr_completed_samples,
-                sampler_runner_uptime_ms,
-                active_task_id,
-                active_task_generation,
-            )| {
-                RunSampleProgress {
-                    active_task_generation,
-                    active_task_id,
+        self.measured(None, crate::database_traffic::DEFINITIONS, async {
+            let row = queries::get_run_sample_progress(&self.pool, run_id)
+                .await
+                .map_err(map_sqlx)?;
+            Ok(row.map(
+                |(
                     nr_produced_samples,
                     nr_completed_samples,
                     sampler_runner_uptime_ms,
-                }
-            },
-        ))
+                    active_task_id,
+                    active_task_generation,
+                )| {
+                    RunSampleProgress {
+                        active_task_generation,
+                        active_task_id,
+                        nr_produced_samples,
+                        nr_completed_samples,
+                        sampler_runner_uptime_ms,
+                    }
+                },
+            ))
+        })
+        .await
     }
 
     async fn save_aggregation(
@@ -1408,61 +1522,78 @@ impl AggregationStore for PgStore {
         let uptime: f64 =
             sqlx::query_scalar("SELECT sampler_runner_uptime_ms FROM runs WHERE id=$1")
                 .bind(run_id)
-                .fetch_one(&self.pool)
+                .fetch_one(traffic::read(&self.pool))
                 .await?;
-        self.save_aggregation_with_uptime(
+        self.publish_aggregation(
             run_id,
             task_id,
-            current_accumulator,
-            persisted_observable,
+            crate::core::AggregationPublication {
+                current: current_accumulator.clone(),
+                output: persisted_observable.cloned(),
+                publish_current: false,
+            },
             delta_batches_completed,
             uptime,
         )
         .await
     }
 
-    async fn save_aggregation_with_uptime(
+    async fn publish_aggregation(
         &self,
         run_id: i32,
         task_id: i64,
-        current_accumulator: &JsonValue,
-        persisted_observable: Option<&JsonValue>,
+        publication: crate::core::AggregationPublication,
         delta_batches_completed: i32,
         sampler_uptime_ms: f64,
     ) -> Result<(), StoreError> {
-        if delta_batches_completed < 0 {
-            return Ok(());
-        }
-
-        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
-        if let Some(persisted_observable) = persisted_observable {
-            let id = queries::insert_task_output_snapshot(
-                &mut *tx,
-                run_id,
-                task_id,
-                persisted_observable,
-            )
-            .await
-            .map_err(map_sqlx)?;
-            sqlx::query(
+        self.measured(
+            Some(task_id),
+            crate::database_traffic::PUBLICATIONS,
+            async {
+                if delta_batches_completed < 0 {
+                    return Ok(());
+                }
+                let mut tx = self.pool.begin().await?;
+                let current = crate::stores::publications::write(
+                    &mut tx,
+                    run_id,
+                    task_id,
+                    publication.current,
+                )
+                .await?;
+                let output = if let Some(output) = publication.output {
+                    Some(
+                        crate::stores::publications::write(&mut tx, run_id, task_id, output)
+                            .await?,
+                    )
+                } else {
+                    publication.publish_current.then(|| current.clone())
+                };
+                if let Some(output) = output {
+                    let id =
+                        queries::insert_task_output_snapshot(&mut *tx, run_id, task_id, &output)
+                            .await?;
+                    sqlx::query(
                 "UPDATE persisted_observable_snapshots SET sampler_uptime_ms=$2 WHERE id=$1",
             )
             .bind(id)
             .bind(sampler_uptime_ms)
-            .execute(&mut *tx)
+            .execute(traffic::write(&mut *tx))
             .await?;
-        }
-        queries::update_run_current_accumulator(
-            &mut *tx,
-            run_id,
-            current_accumulator,
-            delta_batches_completed,
+                }
+                queries::update_run_current_accumulator(
+                    &mut *tx,
+                    run_id,
+                    &current,
+                    delta_batches_completed,
+                )
+                .await?;
+                crate::stores::publications::collect(&mut tx, run_id).await?;
+                tx.commit().await?;
+                Ok(())
+            },
         )
         .await
-        .map_err(map_sqlx)?;
-
-        tx.commit().await.map_err(map_sqlx)?;
-        Ok(())
     }
 
     async fn save_sampler_checkpoint(
@@ -1471,14 +1602,23 @@ impl AggregationStore for PgStore {
         checkpoint: &SamplerAggregatorCheckpoint,
         stage: Option<&RunStageSnapshot>,
     ) -> Result<(), StoreError> {
-        match queries::upsert_run_sampler_checkpoint(&self.pool, run_id, checkpoint, stage).await {
-            Err(sqlx::Error::Protocol(message))
-                if message == "checkpoint belongs to an abandoned task generation" =>
-            {
-                Err(StoreError::retry_activation(message))
-            }
-            other => other.map_err(map_sqlx),
-        }
+        self.measured(
+            Some(checkpoint.task_id),
+            crate::database_traffic::PUBLICATIONS,
+            async {
+                match queries::upsert_run_sampler_checkpoint(&self.pool, run_id, checkpoint, stage)
+                    .await
+                {
+                    Err(sqlx::Error::Protocol(message))
+                        if message == "checkpoint belongs to an abandoned task generation" =>
+                    {
+                        Err(StoreError::retry_activation(message))
+                    }
+                    other => other.map_err(map_sqlx),
+                }
+            },
+        )
+        .await
     }
 
     async fn save_run_sample_progress(
@@ -1500,9 +1640,18 @@ impl AggregationStore for PgStore {
     }
 
     async fn save_run_stage_snapshot(&self, snapshot: &RunStageSnapshot) -> Result<(), StoreError> {
-        queries::insert_run_stage_snapshot(&self.pool, snapshot)
-            .await
-            .map_err(map_sqlx)
+        self.measured(
+            snapshot.task_id,
+            crate::database_traffic::PUBLICATIONS,
+            async {
+                let mut tx = self.pool.begin().await?;
+                queries::insert_run_stage_snapshot(&mut tx, snapshot).await?;
+                crate::stores::publications::collect(&mut tx, snapshot.run_id).await?;
+                tx.commit().await?;
+                Ok(())
+            },
+        )
+        .await
     }
 }
 
@@ -1525,7 +1674,7 @@ impl RunTaskStore for PgStore {
         Ok(
             sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM run_drain_requests WHERE run_id=$1)")
                 .bind(run)
-                .fetch_one(&self.pool)
+                .fetch_one(traffic::read(&self.pool))
                 .await?,
         )
     }
@@ -1533,7 +1682,7 @@ impl RunTaskStore for PgStore {
         Ok(
             sqlx::query_scalar("SELECT id FROM run_drain_requests WHERE run_id=$1")
                 .bind(run)
-                .fetch_optional(&self.pool)
+                .fetch_optional(traffic::read(&self.pool))
                 .await?,
         )
     }
@@ -1541,23 +1690,16 @@ impl RunTaskStore for PgStore {
         sqlx::query("UPDATE run_drain_requests SET acknowledged=true WHERE run_id=$1 AND id=$2")
             .bind(run)
             .bind(revision)
-            .execute(&self.pool)
+            .execute(traffic::write(&self.pool))
             .await?;
         Ok(())
     }
     async fn campaign_drain_targets(&self, task: i64) -> Result<Vec<i32>, StoreError> {
-        Ok(sqlx::query_scalar("SELECT r.id FROM runs r JOIN run_drain_requests d ON d.run_id=r.id WHERE r.parent_task_id=$1 AND NOT d.acknowledged ORDER BY r.id").bind(task).fetch_all(&self.pool).await?)
+        Ok(sqlx::query_scalar("SELECT r.id FROM runs r JOIN run_drain_requests d ON d.run_id=r.id WHERE r.parent_task_id=$1 AND NOT d.acknowledged ORDER BY r.id").bind(task).fetch_all(traffic::read(&self.pool)).await?)
     }
     async fn campaign_is_draining(&self, task: i64) -> Result<bool, StoreError> {
-        Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM run_drain_requests d JOIN runs r ON r.id=d.run_id WHERE r.parent_task_id=$1) OR EXISTS(SELECT 1 FROM campaign_child_edits WHERE campaign_task_id=$1 AND state='pending')").bind(task).fetch_one(&self.pool).await?)
+        Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM run_drain_requests d JOIN runs r ON r.id=d.run_id WHERE r.parent_task_id=$1) OR EXISTS(SELECT 1 FROM campaign_child_edits WHERE campaign_task_id=$1 AND state='pending')").bind(task).fetch_one(traffic::read(&self.pool)).await?)
     }
-    async fn campaign_removed_produced(&self, task: i64) -> Result<i64, StoreError> {
-        Ok(sqlx::query_scalar("SELECT COALESCE(sum(produced_samples),0)::bigint FROM campaign_removed_work WHERE campaign_task_id=$1").bind(task).fetch_one(&self.pool).await?)
-    }
-    async fn campaign_removed_samples(&self, task: i64) -> Result<i64, StoreError> {
-        Ok(sqlx::query_scalar("SELECT COALESCE(sum(completed_samples),0)::bigint FROM campaign_removed_work WHERE campaign_task_id=$1").bind(task).fetch_one(&self.pool).await?)
-    }
-
     async fn apply_campaign_queue_tuning(&self, task_id: i64) -> Result<(), StoreError> {
         self.apply_campaign_tuning_rules(task_id).await
     }
@@ -1592,15 +1734,21 @@ impl RunTaskStore for PgStore {
     }
 
     async fn list_run_tasks(&self, run_id: i32) -> Result<Vec<RunTask>, StoreError> {
-        queries::list_run_tasks(&self.pool, run_id)
-            .await
-            .map_err(map_sqlx)
+        self.measured(None, crate::database_traffic::DEFINITIONS, async {
+            queries::list_run_tasks(&self.pool, run_id)
+                .await
+                .map_err(map_sqlx)
+        })
+        .await
     }
 
     async fn load_run_task(&self, task_id: i64) -> Result<Option<RunTask>, StoreError> {
-        queries::load_run_task(&self.pool, task_id)
-            .await
-            .map_err(map_sqlx)
+        self.measured(None, crate::database_traffic::DEFINITIONS, async {
+            queries::load_run_task(&self.pool, task_id)
+                .await
+                .map_err(map_sqlx)
+        })
+        .await
     }
 
     async fn remove_pending_run_task(&self, run_id: i32, task_id: i64) -> Result<bool, StoreError> {
@@ -1630,9 +1778,12 @@ impl RunTaskStore for PgStore {
     }
 
     async fn load_active_run_task(&self, run_id: i32) -> Result<Option<RunTask>, StoreError> {
-        queries::load_active_run_task(&self.pool, run_id)
-            .await
-            .map_err(map_sqlx)
+        self.measured(None, crate::database_traffic::DEFINITIONS, async {
+            queries::load_active_run_task(&self.pool, run_id)
+                .await
+                .map_err(map_sqlx)
+        })
+        .await
     }
 
     async fn activate_next_run_task(&self, run_id: i32) -> Result<Option<RunTask>, StoreError> {

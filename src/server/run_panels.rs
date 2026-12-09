@@ -25,7 +25,7 @@ pub fn build_run_panel_response(
         None,
         panels,
         updates,
-        Some(5000),
+        Some(super::resources::polling::STATUS_MS),
     ))
 }
 

@@ -55,6 +55,9 @@ def checkout(tmp_path, monkeypatch):
     ops = repo / "ops/slurm"
     shutil.copytree(ROOT, ops, ignore=shutil.ignore_patterns("__pycache__", "local.toml"))
     shutil.copytree(ROOT.parents[1] / "resources/templates", repo / "resources/templates")
+    generation = repo / "tools/prepare-gammaloop/generation.toml"
+    generation.parent.mkdir(parents=True)
+    shutil.copy2(ROOT.parents[1] / "tools/prepare-gammaloop/generation.toml", generation)
     (repo / ".gitignore").write_text("ops/slurm/local.toml\n__pycache__/\n")
     command(["git", "init", str(repo)])
     commit(repo, "a")
@@ -91,6 +94,11 @@ if args[0]=='build':
         image.write_text(text)
         if os.environ.get('FAIL_BASE')==definition.name:sys.exit(19)
         sys.exit(0)
+    if definition.name=='provider-smoke.def':
+        assert '@PROVIDER_' not in text
+        assert 'python3-numpy' in text
+        image.write_text('provider fixture')
+        sys.exit(0)
     assert '@REVISION@' not in text and '@RUST_IMAGE@' not in text
     assert all(Path(path.strip()).is_file() for path in re.findall(r'^From: (.*)$',text,re.M))
     assert 'CARGO_TARGET_DIR="${build_cache}/target"' in text
@@ -102,7 +110,7 @@ if args[0]=='build':
     revision=re.search(r'GAMMABOARD_GIT_REVISION=([a-f0-9]+)',text).group(1)
     image.write_text(json.dumps({'revision':revision,'marker':(source/'marker').read_text()}))
 elif args[0]=='exec':
-    image=next(Path(arg) for arg in args if arg.endswith('.sif'))
+    image=next(Path(arg) for arg in args if arg.endswith('.sif') and Path(arg).is_file())
     if args[-1]=='build-info':
         data=json.loads(image.read_text());print(json.dumps({'git_revision':data['revision'],'build_id':data['revision'],'model_version':7}))
     elif args[-1]=='/smoke/smoke.sh':
@@ -249,7 +257,7 @@ def test_prepared_bases_are_reused_and_invalidated_independently(checkout):
     commit(repo, "new application")
     assert build() == first
     calls = [json.loads(line)["definition"] for line in Path(env["BUILD_CALLS"]).read_text().splitlines()]
-    assert calls == ["builder-base.def", "runtime-base.def", "service.def", "service.def"]
+    assert calls == ["builder-base.def", "runtime-base.def", "service.def", "provider-smoke.def", "service.def", "provider-smoke.def"]
 
     runtime = settings.OPS_ROOT / "jobs/runtime-base.def"
     runtime.write_text(runtime.read_text() + "\n# runtime dependency update\n")
@@ -258,7 +266,7 @@ def test_prepared_bases_are_reused_and_invalidated_independently(checkout):
     assert second["builder"] == first["builder"]
     assert second["runtime"] != first["runtime"]
     calls = [json.loads(line)["definition"] for line in Path(env["BUILD_CALLS"]).read_text().splitlines()]
-    assert calls[-2:] == ["runtime-base.def", "service.def"]
+    assert calls[-3:] == ["runtime-base.def", "service.def", "provider-smoke.def"]
 
     builder = settings.OPS_ROOT / "jobs/builder-base.def"
     builder.write_text(builder.read_text() + "\n# build dependency update\n")
@@ -267,7 +275,7 @@ def test_prepared_bases_are_reused_and_invalidated_independently(checkout):
     assert third["builder"] != second["builder"]
     assert third["runtime"] == second["runtime"]
     calls = [json.loads(line)["definition"] for line in Path(env["BUILD_CALLS"]).read_text().splitlines()]
-    assert calls[-2:] == ["builder-base.def", "service.def"]
+    assert calls[-3:] == ["builder-base.def", "service.def", "provider-smoke.def"]
 
 
 def test_failed_base_build_is_not_cached_or_published(checkout):
@@ -426,6 +434,25 @@ def test_compilation_cache_survives_revision_paths_and_cpu_changes(checkout, tmp
     assert namespace(render_definition(ops, tmp_path / "recipe")) != changed_image
 
 
+def test_native_helpers_and_provider_dependencies_are_packaged_separately(tmp_path):
+    definition = render_definition(ROOT, tmp_path / "board")
+    assert "--example prepare_gammaloop" in definition
+    assert "--example prepare_gammaloop_custom" not in definition
+    assert "ln -s prepare-gammaloop /usr/local/bin/prepare-gammaloop-custom" in definition
+    assert "python3-numpy" not in definition
+    runtime = (tmp_path / "board/runtime-base.def").read_text()
+    pin = json.loads((ROOT / "jobs/form.lock.json").read_text())
+    assert pin["version"] == "5.0.0"
+    assert pin["sha256"] in runtime and pin["url"] in runtime
+    assert runtime.index("sha256sum --check") < runtime.index("tar -xzf /tmp/form.tar.gz")
+    assert "python3-numpy" not in runtime
+    provider = (tmp_path / "board/provider-smoke.def").read_text()
+    assert "python3-numpy" in provider and "process_api/python/src" in provider
+    standalone = render_definition(ROOT, tmp_path / "loop", family="gammaloop")
+    assert "--features ufo-import" in standalone
+    assert "ufo_support" not in standalone
+
+
 def test_real_cargo_reuses_dependencies_but_updates_revision(tmp_path):
     # Run the definition's compilation commands on tiny offline/local sources.
     source = tmp_path / "source"
@@ -442,6 +469,9 @@ def test_real_cargo_reuses_dependencies_but_updates_revision(tmp_path):
         'fn main() { println!("{}:{}", env!("REVISION"), cache_dep::value()); }\n'
     )
     (source / "src/client.rs").write_text("fn main() {}\n")
+    (source / "examples").mkdir()
+    for helper in ("prepare_gammaloop",):
+        (source / "examples" / f"{helper}.rs").write_text("fn main() {}\n")
     (source / "build.rs").write_text(
         'fn main() { println!("cargo:rerun-if-env-changed=GAMMABOARD_GIT_REVISION"); println!("cargo:rustc-env=REVISION={}", std::env::var("GAMMABOARD_GIT_REVISION").unwrap()); }\n'
     )
@@ -480,6 +510,8 @@ def test_real_cargo_reuses_dependencies_but_updates_revision(tmp_path):
         )
         assert command([str(output / "gammaboard")]).stdout.strip() == revision + ":42"
         assert (output / "gb").is_file()
+        assert (output / "prepare_gammaloop").is_file()
+        assert not (output / "prepare_gammaloop_custom").exists()
 
     build("a" * 40, "first")
     dependency = next((tmp_path / "compiled").glob("**/target/release/deps/libcache_dep-*.rlib"))

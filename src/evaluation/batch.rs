@@ -403,7 +403,7 @@ mod tests {
                 .ingest_vector(&[1., 0.], &crate::Point::new(vec![], vec![], 1.))
                 .unwrap();
         }
-        BatchResult::new(None, AccumulatorState::Gammaloop(state))
+        BatchResult::new(None, AccumulatorState::Gammaloop(Box::new(state)))
             .validate_for_batch(1, false)
             .unwrap_err();
     }

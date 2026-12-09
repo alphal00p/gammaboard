@@ -625,6 +625,7 @@ mod tests {
             toml::from_str(include_str!("../config_defaults/run.toml")).unwrap();
         let metrics = json!({
             "epoch": "test", "node_uuid": "sampler", "task_id": "7",
+            "report_sequence":1,"task_generation":0,"epoch_started_at":Utc::now(),"progress_baseline":0,
             "busy": crate::core::WorkerBusyMetrics::default(),
             "engine_diagnostics": {},
             "queue_config": defaults.sampler_aggregator_runner_params.queue,

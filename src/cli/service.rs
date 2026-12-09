@@ -523,14 +523,6 @@ async fn serve(instance: Instance, args: StartArgs, allowed: bool) -> Result<()>
     ensure!(acquired, "another service owns this database");
     let owner = uuid::Uuid::new_v4().to_string();
     control::attach(&store, &owner).await?;
-    // One-way import for instances created before exports moved into PostgreSQL.
-    let legacy = instance.paths.state_dir.join("state.json");
-    if legacy.is_file() {
-        let value: Value = serde_json::from_slice(&fs::read(legacy)?)?;
-        for export in value["exports"].as_array().into_iter().flatten() {
-            control::import_export(&store, &serde_json::from_value(export.clone())?).await?;
-        }
-    }
 
     let dashboard = !args.api_only
         && Path::new(&instance.server.frontend.build_dir)

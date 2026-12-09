@@ -510,6 +510,7 @@ where
             .await?;
         self.consume_submitted_result(outcome).await?;
         self.flush_performance_snapshot_if_due(true).await?;
+        self.store.select_database_task(task_id);
         let task = self
             .store
             .load_run_task(task_id)
@@ -1002,6 +1003,9 @@ where
     }
 
     fn reset_reporting(&mut self, task: Option<i64>, generation: i64) {
+        if let Some(task) = task {
+            self.store.select_database_task(task);
+        }
         self.report_task_id = task;
         self.report_generation = generation;
         self.report_sequence = 0;
@@ -1027,6 +1031,7 @@ where
             node_name: self.node_name.clone(),
             metrics: EvaluatorPerformanceMetrics {
                 worker: crate::core::WorkerReportContext {
+                    database_traffic: task_id.and_then(|id| self.store.database_traffic(id)),
                     report_sequence: self.report_sequence + 1,
                     task_generation: self.report_generation,
                     epoch_started_at: Some(self.epoch_started_at),

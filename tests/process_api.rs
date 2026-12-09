@@ -29,7 +29,6 @@ fn config(role: &str, domain: &Domain, work: usize, stats: &Path) -> Value {
            "cwd":root, "args":{"work":work,"stats_path":stats}});
     if role == "evaluator" {
         definition["domain"] = json!(domain);
-        definition["output"] = json!({"kind":"values", "components":["value"]});
     }
     definition
 }
@@ -210,12 +209,12 @@ fn process_api_roundtrips() -> Result {
 }
 
 #[test]
-#[cfg(feature = "gammaloop")]
+#[cfg(feature = "symbolica")]
 #[ignore = "requires Python and NumPy; set GAMMABOARD_PROCESS_PYTHON"]
 fn gammaloop_process_preserves_weights_and_feedback_options() -> Result {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let config: EvaluatorConfig = serde_json::from_value(json!({
-        "kind": "process_evaluator", "output": {"kind": "gammaloop"}, "domain": Domain::continuous(1),
+        "kind": "process_evaluator", "domain": Domain::continuous(1),
         "cwd": root,
         "command": ["env", format!("PYTHONPATH={}:{}", root.join("process_api/python/src").display(),
             root.join("process_api/examples/python_observables/src").display()),
@@ -321,13 +320,18 @@ fn gammaloop_process_preserves_weights_and_feedback_options() -> Result {
             .abs()
             < 1e-12
     );
-    let estimates = gammalooprs::observables::ObservableSnapshotBundle::sum_independent_estimates(
-        &state.histograms,
-    )?;
+    use gammaboard::evaluation::observables::IndependentEstimateLayout;
+    let snapshots = state.conditional_histograms()?;
+    let mut estimates =
+        IndependentEstimateLayout::from_snapshots(&snapshots)?.into_accumulator()?;
+    for snapshot in &snapshots {
+        let contribution = estimates.layout().contribution(snapshot, 1.)?;
+        estimates.add_contribution(&contribution)?;
+    }
     for bin in 0..20 {
         let mut mean = 0.;
         let mut variance = 0.;
-        for k in 0..2 {
+        for (k, snapshot) in snapshots.iter().enumerate() {
             let values: Vec<_> = labels
                 .iter()
                 .zip(batch.points())
@@ -346,21 +350,18 @@ fn gammaloop_process_preserves_weights_and_feedback_options() -> Result {
             let m = values.iter().sum::<f64>() / n;
             mean += m;
             variance += values.iter().map(|v| (v - m).powi(2)).sum::<f64>() / (n * (n - 1.));
-            assert_eq!(
-                state.histograms[k].histograms["x"].sample_count,
-                values.len()
-            );
+            assert_eq!(snapshot.histograms["x"].sample_count, values.len());
         }
-        assert!((estimates.histograms["x"].bins[bin].mean.unwrap() - mean).abs() < 1e-12);
+        assert!((estimates.histograms()["x"].bin(bin)?.mean.unwrap() - mean).abs() < 1e-12);
         assert!(
-            (estimates.histograms["x"].bins[bin].error.unwrap() - variance.sqrt()).abs() < 1e-10
+            (estimates.histograms()["x"].bin(bin)?.error.unwrap() - variance.sqrt()).abs() < 1e-10
         );
     }
     assert!(state.covariance().is_some());
     Ok(())
 }
 
-#[cfg(feature = "gammaloop")]
+#[cfg(feature = "symbolica")]
 #[test]
 #[ignore = "requires Python and NumPy; set GAMMABOARD_PROCESS_PYTHON"]
 fn selected_python_evaluator_discovers_domain_and_switches_output_channels() -> Result {

@@ -27,7 +27,6 @@ pub struct PdfAdaptationRasterSnapshot {
     stride: usize,
     ingested_samples: usize,
     output_state: PdfAdaptationImageOutputState,
-    global_abs_integrand_norm: Option<f64>,
     source_sampler_snapshot: SavedSampler,
 }
 
@@ -120,7 +119,6 @@ pub struct PdfStrataOutput {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PdfAdaptationImagePersistedOutput {
     pub processed: usize,
-    pub global_abs_integrand_norm: Option<f64>,
     pub integrand_values: Vec<Option<f64>>,
     pub pdf_values: Vec<Option<f64>>,
     pub strata: Option<PdfStrataOutput>,
@@ -146,7 +144,6 @@ pub struct PdfAdaptationRasterSampler<G> {
     stride: usize,
     ingested_samples: usize,
     output_state: PdfAdaptationImageOutputState,
-    global_abs_integrand_norm: Option<f64>,
     source_sampler_snapshot: SavedSampler,
     source_sampler: Box<dyn Sampler>,
     evaluation_discrete: Vec<i64>,
@@ -271,7 +268,6 @@ impl<G: RasterGeometry> PdfAdaptationRasterSampler<G> {
     pub fn from_params_and_snapshot(
         params: RasterSamplerParams<G>,
         source_sampler_snapshot: SavedSampler,
-        global_abs_integrand_norm: Option<f64>,
         domain: &Domain,
     ) -> Result<Self, EngineError> {
         params.geometry.validate_domain(domain)?;
@@ -332,7 +328,6 @@ impl<G: RasterGeometry> PdfAdaptationRasterSampler<G> {
             stride: coprime_stride(total_samples),
             ingested_samples: 0,
             output_state,
-            global_abs_integrand_norm,
             source_sampler_snapshot,
             source_sampler,
             evaluation_discrete,
@@ -344,12 +339,8 @@ impl<G: RasterGeometry> PdfAdaptationRasterSampler<G> {
         snapshot: PdfAdaptationRasterSnapshot,
         domain: &Domain,
     ) -> Result<Self, EngineError> {
-        let sampler = Self::from_params_and_snapshot(
-            params,
-            snapshot.source_sampler_snapshot,
-            snapshot.global_abs_integrand_norm,
-            domain,
-        )?;
+        let sampler =
+            Self::from_params_and_snapshot(params, snapshot.source_sampler_snapshot, domain)?;
         Ok(Self {
             next_index: snapshot.next_index,
             stride: snapshot.stride,
@@ -373,14 +364,9 @@ impl PdfAdaptationImageOutputState {
         }
     }
 
-    fn persisted_output(
-        &self,
-        processed: usize,
-        global_abs_integrand_norm: Option<f64>,
-    ) -> PdfAdaptationImagePersistedOutput {
+    fn persisted_output(&self, processed: usize) -> PdfAdaptationImagePersistedOutput {
         PdfAdaptationImagePersistedOutput {
             processed,
-            global_abs_integrand_norm,
             integrand_values: self.integrand_values.clone(),
             pdf_values: self.pdf_values.clone(),
             strata: self.strata.clone(),
@@ -679,12 +665,9 @@ impl<G: RasterGeometry> Sampler for PdfAdaptationRasterSampler<G> {
     }
 
     fn persisted_output(&mut self) -> Result<Option<serde_json::Value>, EngineError> {
-        serde_json::to_value(
-            self.output_state
-                .persisted_output(self.ingested_samples, self.global_abs_integrand_norm),
-        )
-        .map(Some)
-        .engine_err()
+        serde_json::to_value(self.output_state.persisted_output(self.ingested_samples))
+            .map(Some)
+            .engine_err()
     }
 
     fn snapshot(&mut self) -> Result<serde_json::Value, EngineError> {
@@ -693,7 +676,6 @@ impl<G: RasterGeometry> Sampler for PdfAdaptationRasterSampler<G> {
             stride: self.stride,
             ingested_samples: self.ingested_samples,
             output_state: self.output_state.clone(),
-            global_abs_integrand_norm: self.global_abs_integrand_norm,
             source_sampler_snapshot: self.source_sampler_snapshot.clone(),
         })
         .engine_err()
@@ -815,14 +797,13 @@ mod tests {
                 discrete: vec![],
             },
         };
-        let raster = super::PdfAdaptationRasterLineSampler::from_params_and_snapshot(
-            params, saved, None, &domain,
-        )
-        .unwrap()
-        .with_target_config(Some(AccumulatorConfig::vector(
-            vec!["x".into()],
-            TrainingProjection::Norm,
-        )));
+        let raster =
+            super::PdfAdaptationRasterLineSampler::from_params_and_snapshot(params, saved, &domain)
+                .unwrap()
+                .with_target_config(Some(AccumulatorConfig::vector(
+                    vec!["x".into()],
+                    TrainingProjection::Norm,
+                )));
         let steps = raster.output_state.pdf_steps.as_ref().unwrap();
         assert_eq!(steps.edges, vec![0., 0.4999, 0.5, 0.8, 1.]);
         assert!(steps.densities[0][1].unwrap() > 2000.);
@@ -893,7 +874,6 @@ mod tests {
         let mut raster = super::PdfAdaptationRasterLineSampler::from_params_and_snapshot(
             params.clone(),
             saved,
-            None,
             &domain,
         )
         .unwrap();
@@ -1149,7 +1129,6 @@ mod tests {
                 },
             },
             source_snapshot,
-            None,
             &domain,
         )
         .expect("build pdf adaptation sampler");
@@ -1198,7 +1177,6 @@ mod tests {
                 },
             },
             source_snapshot,
-            None,
             &domain,
         )
         .expect("build pdf adaptation sampler");
@@ -1254,7 +1232,6 @@ mod tests {
                 },
             },
             source_snapshot,
-            None,
             &domain,
         )
         .expect("build pdf adaptation sampler");
@@ -1310,7 +1287,6 @@ mod tests {
                 },
             },
             source_snapshot,
-            None,
             &domain,
         )
         .expect("build pdf adaptation sampler");

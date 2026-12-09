@@ -11,7 +11,7 @@ import time
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from gammaboard_process import SampleBatch, run_evaluator, run_sampler
+from gammaboard_process import SampleBatch, EvaluationBatch, EvaluatorDescriptor, run_evaluator, run_sampler
 
 
 def timed(method):
@@ -38,6 +38,7 @@ class Fixture:
         benchmark=False,
         checkpoint_log_path=None,
     ):
+        self.domain = domain
         discrete_cardinalities, continuous_dims = domain.require_rectangular_shape()
         self.dims = continuous_dims
         self.cards = discrete_cardinalities
@@ -69,12 +70,15 @@ class Fixture:
             np.sin(values, out=values)
         return values
 
+    def descriptor(self):
+        return EvaluatorDescriptor(self.domain, ["value"])
+
     @timed
-    def eval(self, xs_discrete, xs_continuous):
+    def evaluate(self, xs_discrete, xs_continuous, request):
         values = self.transform(xs_continuous[:, 0])
         if self.cards:
             values += xs_discrete.sum(axis=1)
-        return values
+        return EvaluationBatch(values)
 
     @timed
     def generate(self, max_samples):
@@ -118,6 +122,7 @@ class Fixture:
 
     @classmethod
     def from_snapshot(cls, *, snapshot, domain, init_args, evaluator_metadata=None):
+        self.domain = domain
         discrete_cardinalities, continuous_dims = domain.require_rectangular_shape()
         instance = cls(
             domain=domain, evaluator_metadata=evaluator_metadata, **init_args

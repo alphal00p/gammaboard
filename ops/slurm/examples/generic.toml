@@ -27,5 +27,7 @@ mem = "128G"
 time = "02:00:00"
 
 [access]
-ssh_host = "login.YOUR_CLUSTER" # Login username is inferred; ssh_target overrides both.
+# Optional browser-tunnel destination; replace with your actual SSH login host.
+# This is not used for job submission or worker database connections.
+ssh_host = "login.example" # Username is inferred; ssh_target overrides both.
 local_port = 8080

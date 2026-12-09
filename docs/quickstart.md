@@ -78,10 +78,10 @@ just prepare-gammaloop resources/states/showcase/gg_hhh
 ```
 
 For your own generation cards, use the separate
-[`prepare-gammaloop-custom` helper](../tools/prepare-gammaloop-custom/README.md).
+[`prepare-gammaloop --card` helper](../tools/prepare-gammaloop/README.md).
 
 The [preparation tool](../tools/prepare-gammaloop/README.md) uses GammaBoard's pinned GammaLoop library, refuses to overwrite an
-existing state, and prepares the GL15 contribution to gg → HHH at the upstream
+existing state, and prepares the fixed pentagon (upstream GL15) contribution to gg → HHH at the upstream
 physical benchmark point. It includes threshold subtraction and native real/imaginary
 integral, graph and amplitude-weighted external Higgs-pT observables. This is an
 amplitude at fixed external kinematics, not a phase-space-integrated cross section.

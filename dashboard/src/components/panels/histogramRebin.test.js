@@ -5,7 +5,7 @@ import { parseUploadedHistogramBundle, buildCdfBins, writeHistogramBundlePanelVa
 test("imports derived campaign moments as the aggregate without mixing optional child observables", () => {
   const bundle = parseUploadedHistogramBundle({ statistics_kind: "derived_moments", histograms: {
     energy: { title: "Energy", sample_count: 4, bins: [
-      { x_min: 0, x_max: 1, sum_weights: 20, sum_weights_squared: 124, entry_count: 4 },
+      { x_min: 0, x_max: 1, sum_weights: 20, sum_weights_squared: 124, centered: {count: 4, mean_left: 5, mean_right: 5, co_moment: 24}, entry_count: 4 },
     ] },
   }, children: [{ bundle: { histograms: { unrelated: { bins: [] } } } }] });
   expect(Object.keys(bundle.histograms)).toEqual(["energy"]);

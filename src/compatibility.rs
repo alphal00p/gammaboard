@@ -1,10 +1,10 @@
 //! Versions of persisted contracts, independent of the package release number.
 use serde::{Deserialize, Deserializer};
 
-/// Fresh database schema; checkpoint and queue formats have independent versions.
-pub const DATABASE_MODEL_VERSION: u32 = 14;
+/// Database schema; checkpoint and queue formats have independent versions.
+pub const DATABASE_MODEL_VERSION: u32 = 21;
 
-pub const MODEL_VERSION: u32 = 6;
+pub const MODEL_VERSION: u32 = 10;
 pub const PERFORMANCE_SCHEMA_VERSION: u32 = 2;
 /// Existing packets retain their original format and prefetch behaviour.
 pub(crate) const GUIDED_QUEUE_MAGIC: &[u8; 4] = b"GBQ\x05";
@@ -72,9 +72,11 @@ mod tests {
             format_version: u32,
         }
         assert_eq!(
-            serde_json::from_str::<Envelope>("{\"format_version\":6}")
-                .unwrap()
-                .format_version,
+            serde_json::from_value::<Envelope>(
+                serde_json::json!({"format_version": MODEL_VERSION})
+            )
+            .unwrap()
+            .format_version,
             MODEL_VERSION
         );
         for value in ["{}", "{\"format_version\":0}", "{\"format_version\":99}"] {

@@ -135,10 +135,10 @@ fn metric_for_scalar(
         AccumulatorMetricName::AbsMean => state.mean_abs_stderr(),
         AccumulatorMetricName::Variance => variance_error,
         AccumulatorMetricName::Rsd => state.rsd_stderr(),
+        AccumulatorMetricName::Ess => state.ess_stderr(),
         AccumulatorMetricName::Error
         | AccumulatorMetricName::RelativeError
         | AccumulatorMetricName::RelativeVarianceError
-        | AccumulatorMetricName::Ess
         | AccumulatorMetricName::TimeNormalizedVariance => None,
     };
     Some(MeasurementResult {
@@ -206,8 +206,8 @@ mod stopping_tests {
             .ingest_vector(&[-1.0, 0.0], &Point::new(vec![], vec![], 1.0))
             .unwrap();
         state.training_projection =
-            Some(crate::evaluation::evaluator::gammaloop::TrainingProjection::Real);
-        let accumulator = AccumulatorState::Gammaloop(state);
+            crate::evaluation::evaluator::gammaloop::TrainingProjection::Real;
+        let accumulator = AccumulatorState::Gammaloop(Box::new(state));
         let norm = estimate_for_stop(&accumulator, None, None)
             .unwrap()
             .unwrap();

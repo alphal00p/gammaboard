@@ -728,7 +728,7 @@ pub(crate) async fn get_task_output_snapshots(
             s.id,
             s.run_id,
             s.task_id,
-            s.persisted_observable AS persisted_output,
+            read_publication(s.persisted_observable) AS persisted_output,
             s.created_at,
             s.sampler_uptime_ms AS sampler_uptime_ms
         FROM persisted_observable_snapshots s
@@ -760,7 +760,7 @@ pub(crate) async fn get_latest_task_stage_snapshot(
             id,
             run_id,
             task_id,
-            observable_state,
+            read_publication(observable_state) AS observable_state,
             created_at
         FROM run_stage_snapshots
         WHERE run_id = $1
@@ -1069,17 +1069,16 @@ async fn get_worker_performance_history<M: DeserializeOwned>(
     worker_id: Option<&str>,
 ) -> Result<Vec<crate::stores::read_models::WorkerPerformanceHistoryEntry<M>>, sqlx::Error> {
     let role = role.as_str();
-    let rows = sqlx::query_as::<_, WorkerPerformanceHistoryRow>(&format!(
+    let rows = sqlx::query_as::<_, WorkerPerformanceHistoryRow>(
         r#"
-        SELECT id, run_id, worker_id, metrics, rss_bytes, created_at FROM (
-            SELECT r.id,w.run_id,r.worker_id,r.report->'metrics' AS metrics,(r.report->>'rss_bytes')::bigint AS rss_bytes,r.created_at
-            FROM task_performance_reports r JOIN task_performance_workers w USING(task_id,role,worker_id)
-            WHERE w.run_id=$1 AND r.role=$4 AND ($2::text IS NULL OR r.worker_id=$2)
-            UNION ALL
-            SELECT id,run_id,worker_id,metrics,rss_bytes,created_at FROM {role}_performance_history WHERE run_id=$1 AND ($2::text IS NULL OR worker_id=$2)
-        ) reports ORDER BY created_at DESC,id DESC LIMIT $3
+        SELECT r.id,w.run_id,r.worker_id,r.report->'metrics' AS metrics,
+               (r.report->>'rss_bytes')::bigint AS rss_bytes,r.created_at
+        FROM task_performance_reports r
+        JOIN task_performance_workers w USING(task_id,role,worker_id)
+        WHERE w.run_id=$1 AND r.role=$4 AND ($2::text IS NULL OR r.worker_id=$2)
+        ORDER BY r.created_at DESC,r.id DESC LIMIT $3
         "#,
-    ))
+    )
     .bind(run_id)
     .bind(worker_id)
     .bind(limit)
@@ -1087,4 +1086,106 @@ async fn get_worker_performance_history<M: DeserializeOwned>(
     .fetch_all(pool)
     .await?;
     rows.into_iter().map(TryInto::try_into).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires an isolated fresh PostgreSQL schema"]
+    async fn worker_history_reads_only_current_task_tables() {
+        let pool = sqlx::PgPool::connect(&std::env::var("GAMMABOARD_TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        for table in [
+            "evaluator_performance_history",
+            "sampler_aggregator_performance_history",
+        ] {
+            let present: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+                .bind(table)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert!(
+                !present,
+                "this regression requires the fresh schema without {table}"
+            );
+        }
+        let mut runs = Vec::new();
+        for _ in 0..2 {
+            let run: i32 = sqlx::query_scalar(
+                "INSERT INTO runs(name,point_spec) VALUES($1,'{}') RETURNING id",
+            )
+            .bind(format!("history-{}", uuid::Uuid::new_v4()))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            let task: i64 = sqlx::query_scalar("INSERT INTO run_tasks(run_id,name,sequence_nr,task,task_toml,state) VALUES($1,'sample',0,'{\"kind\":\"sample\",\"stop_condition\":{\"max_samples\":100}}','', 'active') RETURNING id")
+                .bind(run).fetch_one(&pool).await.unwrap();
+            runs.push((run, task));
+        }
+        for role in [WorkerRole::Evaluator, WorkerRole::SamplerAggregator] {
+            let empty = get_worker_performance_history::<serde_json::Value>(
+                &pool, role, runs[0].0, 1, None,
+            )
+            .await
+            .unwrap();
+            assert!(empty.is_empty());
+            for (run, task) in &runs {
+                for worker in ["a", "b"] {
+                    sqlx::query("INSERT INTO task_performance_workers(task_id,run_id,role,worker_id,first_at,last_at,state) VALUES($1,$2,$3,$4,to_timestamp(0),to_timestamp(30),'{}')")
+                        .bind(task).bind(run).bind(role.as_str()).bind(worker).execute(&pool).await.unwrap();
+                }
+                for (worker, time) in [("a", 10.), ("a", 20.), ("b", 30.)] {
+                    sqlx::query("INSERT INTO task_performance_reports(task_id,role,worker_id,created_at,report) VALUES($1,$2,$3,to_timestamp($4),$5)")
+                        .bind(task).bind(role.as_str()).bind(worker).bind(time)
+                        .bind(serde_json::json!({"metrics":{"role":role.as_str(),"time":time},"rss_bytes":42}))
+                        .execute(&pool).await.unwrap();
+                }
+            }
+            let rows = get_worker_performance_history::<serde_json::Value>(
+                &pool, role, runs[0].0, 2, None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].worker_id, "b");
+            assert_eq!(rows[1].metrics["time"], 20.);
+            assert!(rows.iter().all(|row| row.run_id == runs[0].0
+                && row.metrics["role"] == role.as_str()
+                && row.rss_bytes == Some(42)));
+            let filtered = get_worker_performance_history::<serde_json::Value>(
+                &pool,
+                role,
+                runs[0].0,
+                1,
+                Some("a"),
+            )
+            .await
+            .unwrap();
+            assert_eq!(filtered.len(), 1);
+            assert_eq!(filtered[0].metrics["time"], 20.);
+            assert!(
+                get_worker_performance_history::<serde_json::Value>(
+                    &pool,
+                    role,
+                    runs[0].0,
+                    1,
+                    Some("absent")
+                )
+                .await
+                .unwrap()
+                .is_empty()
+            );
+        }
+        for (run, _) in runs {
+            sqlx::query("DELETE FROM runs WHERE id=$1")
+                .bind(run)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        pool.close().await;
+    }
 }

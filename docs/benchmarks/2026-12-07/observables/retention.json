@@ -1,0 +1,41 @@
+[
+  {
+    "experiment": "hepkit-pipeline-20261206",
+    "before_allocated_bytes": 913780736,
+    "after_allocated_bytes": 220583936,
+    "removed_files": 5653,
+    "archived_files": 5764,
+    "archive": "raw-evidence.tar.gz",
+    "archive_excludes": [
+      "bin/",
+      "python-deps/",
+      "__pycache__/"
+    ]
+  },
+  {
+    "experiment": "hepkit-pipeline-20261207-retained",
+    "before_allocated_bytes": 1963263488,
+    "after_allocated_bytes": 1124183040,
+    "removed_files": 11054,
+    "archived_files": 11710,
+    "archive": "raw-evidence.tar.gz",
+    "archive_excludes": [
+      "bin/",
+      "python-deps/",
+      "__pycache__/"
+    ]
+  },
+  {
+    "experiment": "hepkit-pipeline-20261207-upgrade",
+    "before_allocated_bytes": 741972992,
+    "after_allocated_bytes": 357520896,
+    "removed_files": 1436,
+    "archived_files": 1716,
+    "archive": "raw-evidence.tar.gz",
+    "archive_excludes": [
+      "bin/",
+      "python-deps/",
+      "__pycache__/"
+    ]
+  }
+]

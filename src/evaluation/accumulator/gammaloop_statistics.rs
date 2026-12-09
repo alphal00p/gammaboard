@@ -14,7 +14,20 @@ impl GammaLoopAccumulatorState {
                 "GammaLoop estimate must count every stratified attempt",
             ));
         }
-        #[cfg(feature = "gammaloop")]
+        // Live receivers advance with the checked estimate in one transaction.
+        // The upstream public sample_count excludes pending additions; obtaining
+        // a snapshot here would undo the benefit of retaining the receiver.
+        #[cfg(feature = "symbolica")]
+        if self
+            .observable_batch
+            .as_ref()
+            .is_some_and(|batch| batch.delta.sample_count() as i64 != expected)
+        {
+            return Err(crate::EngineError::eval(
+                "observable delta must count every attempt",
+            ));
+        }
+        #[cfg(feature = "symbolica")]
         if self
             .bundle
             .histograms
@@ -66,10 +79,37 @@ impl GammaLoopAccumulatorState {
     }
 
     pub(crate) fn validate_values(&self) -> Result<(), crate::core::EngineError> {
-        #[cfg(feature = "gammaloop")]
-        super::gammaloop::validate_histogram_bundle(&self.bundle)?;
+        #[cfg(feature = "symbolica")]
+        {
+            if self.observable_accumulator.is_some()
+                && (self.observable_batch.is_some() || !self.bundle.histograms.is_empty())
+                || self.observable_batch.is_some() && !self.bundle.histograms.is_empty()
+            {
+                return Err(crate::EngineError::eval(
+                    "mixed observable receiver representations",
+                ));
+            }
+            super::gammaloop::validate_histogram_bundle(&self.bundle)?;
+            if let Some(receiver) = &self.observable_accumulator
+                && receiver.histograms.values().any(|h| {
+                    h.total_sample_count() as i64 != self.estimate.projection().state.count
+                })
+            {
+                return Err(crate::EngineError::eval(
+                    "observable receiver and estimate sample counts differ",
+                ));
+            }
+            if let Some(batch) = &self.observable_batch {
+                batch.validate()?;
+                if batch.delta.sample_count() as i64 != self.estimate.projection().state.count {
+                    return Err(crate::EngineError::eval(
+                        "observable delta and estimate sample counts differ",
+                    ));
+                }
+            }
+        }
         self.estimate.validate()?;
-        if let Some(state) = &self.training_norm_sqr {
+        if let Some(state) = &self.training_auxiliary {
             state.validate()?;
             if state.count != self.estimate.projection().state.count {
                 return Err(crate::core::EngineError::eval(
@@ -87,14 +127,16 @@ impl GammaLoopAccumulatorState {
     }
 
     pub fn training_statistics(&self) -> Option<&ScalarAccumulatorState> {
-        match self.training_projection {
-            Some(TrainingProjection::Real) => self.estimate.component("real").map(|c| &c.state),
-            Some(TrainingProjection::Imag) => self.estimate.component("imag").map(|c| &c.state),
-            Some(TrainingProjection::AbsSq) => self.training_norm_sqr.as_deref().filter(|state| {
-                // A partial moment set cannot describe the complete accumulator.
-                state.count == self.norm_statistics().count
-            }),
-            Some(TrainingProjection::Abs) | None => Some(self.norm_statistics()),
+        match &self.training_projection {
+            TrainingProjection::Real => self.estimate.component("real").map(|c| &c.state),
+            TrainingProjection::Imag => self.estimate.component("imag").map(|c| &c.state),
+            TrainingProjection::AbsSq | TrainingProjection::Component(_) => {
+                self.training_auxiliary.as_deref().filter(|state| {
+                    // A partial moment set cannot describe the complete accumulator.
+                    state.count == self.norm_statistics().count
+                })
+            }
+            TrainingProjection::Abs => Some(self.norm_statistics()),
         }
     }
 
@@ -113,24 +155,24 @@ impl GammaLoopAccumulatorState {
         other: &Self,
     ) -> Result<(), crate::core::EngineError> {
         if self.training_projection != other.training_projection
-            || self.training_norm_sqr.is_some() != other.training_norm_sqr.is_some()
+            || self.training_auxiliary.is_some() != other.training_auxiliary.is_some()
         {
             return Err(crate::core::EngineError::engine(
                 "incompatible GammaLoop training statistics",
             ));
         }
-        if let (Some(left), Some(right)) = (&self.training_norm_sqr, &other.training_norm_sqr) {
+        if let (Some(left), Some(right)) = (&self.training_auxiliary, &other.training_auxiliary) {
             left.validate_merge(right)?;
         }
         Ok(())
     }
 
     pub(super) fn merge_training_statistics(&mut self, other: &Self) {
-        if let Some(incoming) = &other.training_norm_sqr {
-            if let Some(current) = &mut self.training_norm_sqr {
+        if let Some(incoming) = &other.training_auxiliary {
+            if let Some(current) = &mut self.training_auxiliary {
                 current.merge_plain(incoming.as_ref().clone());
             } else {
-                self.training_norm_sqr = Some(incoming.clone());
+                self.training_auxiliary = Some(incoming.clone());
             }
         }
     }

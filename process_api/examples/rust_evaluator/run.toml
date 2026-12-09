@@ -17,7 +17,6 @@ domain = { discrete = { axis_label = "d0", branches = [
     { index = 1, domain = { rectangular = { discrete_cardinalities = [5], continuous_dims = 5 } } },
   ] } } },
 ] } }
-output = {kind = "values", components = ["value"]}
 
 [[task_queue]]
 name = "accumulator"

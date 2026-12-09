@@ -2,15 +2,15 @@
 use super::AccumulatorState;
 use crate::core::StoreError;
 use flate2::{Compression, Decompress, FlushDecompress, Status, write::ZlibEncoder};
-#[cfg(feature = "gammaloop")]
+#[cfg(feature = "symbolica")]
 use serde::Deserialize;
 use serde::{Serialize, de::DeserializeOwned};
-#[cfg(feature = "gammaloop")]
+#[cfg(feature = "symbolica")]
 use sha2::{Digest, Sha256};
 use std::io::{Cursor, Write};
 use std::sync::Arc;
 
-const MAGIC: &[u8] = b"GBAC\x01";
+const MAGIC: &[u8] = b"GBAC\x03";
 const HEADER: usize = MAGIC.len() + 16;
 // PostgreSQL's varlena limit also bounds corrupt/untrusted decompression headers.
 const MAX_SIZE: u64 = 1 << 30;
@@ -19,7 +19,6 @@ const MAX_SIZE: u64 = 1 << 30;
 pub enum AccumulatorPayload {
     Decoded(Box<AccumulatorState>),
     Compact(Vec<u8>),
-    LegacyJson(String),
     Referenced {
         bytes: Vec<u8>,
         id: String,
@@ -52,8 +51,6 @@ impl AccumulatorPayload {
     pub fn decode(self) -> Result<AccumulatorState, StoreError> {
         match self {
             Self::Decoded(state) => Ok(*state),
-            Self::LegacyJson(json) => serde_json::from_str(&json)
-                .map_err(|e| StoreError::store(format!("invalid legacy batch accumulator: {e}"))),
             Self::Compact(bytes) => decode(&bytes),
             Self::Referenced { bytes, id, schema } => {
                 let schema = schema
@@ -65,10 +62,13 @@ impl AccumulatorPayload {
 }
 
 pub(crate) fn encode(state: &AccumulatorState) -> Result<Vec<u8>, StoreError> {
-    pack(state)
+    // Upstream settings may elide defaults under a global display flag. JSON
+    // buffers the actual fields instead of trusting a transient SerializeStruct length.
+    let value = serde_json::to_value(state).map_err(|e| StoreError::store(e.to_string()))?;
+    pack(&value)
 }
 
-fn pack<T: Serialize>(value: &T) -> Result<Vec<u8>, StoreError> {
+pub(crate) fn pack<T: Serialize>(value: &T) -> Result<Vec<u8>, StoreError> {
     // Internally tagged accumulators buffer nested values through Serde's
     // human-readable Content deserializer. Use matching enum representations,
     // while MessagePack still stores numbers as binary integers/floats.
@@ -104,7 +104,7 @@ fn decode(bytes: &[u8]) -> Result<AccumulatorState, StoreError> {
     unpack(bytes)
 }
 
-fn unpack<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, StoreError> {
+pub(crate) fn unpack<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, StoreError> {
     if bytes.len() < HEADER || !bytes.starts_with(MAGIC) {
         return Err(StoreError::store(
             "unsupported batch accumulator payload version",
@@ -161,8 +161,8 @@ fn unpack<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, StoreError> {
 
 #[derive(Debug)]
 pub struct AccumulatorSchema {
-    #[cfg(feature = "gammaloop")]
-    bundles: Vec<Arc<crate::evaluation::observables::ObservableSnapshotBundle>>,
+    #[cfg(feature = "symbolica")]
+    definitions: Vec<crate::evaluation::observables::ObservableBundleDefinition>,
 }
 
 #[derive(Debug, Clone)]
@@ -170,177 +170,135 @@ pub(crate) struct SchemaRecord {
     pub id: String,
     pub bytes: Vec<u8>,
 }
-
 pub(crate) struct EncodedAccumulator {
     pub bytes: Vec<u8>,
     pub schema: Option<Arc<SchemaRecord>>,
 }
 
-#[cfg(feature = "gammaloop")]
+#[cfg(feature = "symbolica")]
 #[derive(Serialize, Deserialize)]
-struct BundleData {
-    samples: Vec<usize>,
-    #[serde(with = "byte_blob")]
-    values: Vec<u8>,
+struct BatchData {
+    definition: usize,
+    #[serde(with = "crate::evaluation::observables::delta_bytes")]
+    delta: crate::evaluation::observables::ObservableBatchDelta,
 }
-
-#[cfg(feature = "gammaloop")]
+#[cfg(feature = "symbolica")]
 #[derive(Serialize, Deserialize)]
 struct SharedAccumulator {
     state: AccumulatorState,
-    bundles: Vec<BundleData>,
+    pooled: Option<BatchData>,
+    strata: Vec<BatchData>,
 }
 
-/// One recent layout per evaluator store; cloning the store shares this bounded cache.
+#[cfg(feature = "symbolica")]
+fn binary_bytes<S: serde::Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_bytes(bytes)
+}
+#[cfg(feature = "symbolica")]
+#[derive(Serialize)]
+struct BatchBytes<'a> {
+    definition: usize,
+    #[serde(serialize_with = "binary_bytes")]
+    delta: &'a [u8],
+}
+#[cfg(feature = "symbolica")]
+#[derive(Serialize)]
+struct SharedBytes<'a> {
+    state: &'a AccumulatorState,
+    pooled: Option<BatchBytes<'a>>,
+    strata: Vec<BatchBytes<'a>>,
+}
+
 #[derive(Default)]
 pub(crate) struct QueueEncoder {
-    #[cfg(feature = "gammaloop")]
-    cached: Option<CachedLayout>,
+    #[cfg(feature = "symbolica")]
+    scratch: Vec<Vec<u8>>,
+    #[cfg(feature = "symbolica")]
+    cached: Option<(
+        Vec<crate::evaluation::observables::ObservableBundleDefinition>,
+        Arc<SchemaRecord>,
+    )>,
 }
-#[cfg(feature = "gammaloop")]
-struct CachedLayout {
-    layouts: Vec<crate::evaluation::observables::ObservableSnapshotBundle>,
-    record: Arc<SchemaRecord>,
-}
-
 impl QueueEncoder {
     pub(crate) fn encode(
         &mut self,
         state: &AccumulatorState,
     ) -> Result<EncodedAccumulator, StoreError> {
-        #[cfg(feature = "gammaloop")]
+        #[cfg(feature = "symbolica")]
         {
-            use crate::evaluation::observable_wire::{append_statistics, same_layout};
-            let bundles: Vec<_> = match state {
-                AccumulatorState::Gammaloop(g) if !g.bundle.histograms.is_empty() => {
-                    vec![&g.bundle]
-                }
-                AccumulatorState::Stratified(g)
-                    if g.pooled
-                        .as_ref()
-                        .is_some_and(|p| !p.bundle.histograms.is_empty()) =>
-                {
-                    std::iter::once(&g.pooled.as_ref().unwrap().bundle)
-                        .chain(g.histograms.iter())
-                        .collect()
-                }
-                _ => Vec::new(),
+            let mut stripped = state.clone();
+            let (pooled, strata) = match &mut stripped {
+                AccumulatorState::Gammaloop(g) => (g.observable_batch.take(), Vec::new()),
+                AccumulatorState::Stratified(g) => (
+                    g.pooled.as_mut().and_then(|p| p.observable_batch.take()),
+                    std::mem::take(&mut g.histogram_batches),
+                ),
+                _ => (None, Vec::new()),
             };
-            if !bundles.is_empty() {
-                if !self.cached.as_ref().is_some_and(|c| {
-                    c.layouts.len() == bundles.len()
-                        && c.layouts
-                            .iter()
-                            .zip(&bundles)
-                            .all(|(layout, bundle)| same_layout(layout, bundle))
-                }) {
-                    let layouts: Vec<_> = bundles
+            if pooled.is_some() || !strata.is_empty() {
+                let mut definitions = Vec::new();
+                let mut capture = |batch: crate::evaluation::observables::BatchContribution| {
+                    let index = definitions
                         .iter()
-                        .map(|b| crate::GammaLoopAccumulatorState::cleared_bundle(b))
-                        .collect();
-                    let bytes = pack(&layouts)?;
-                    let id = format!("{:x}", Sha256::digest(&bytes));
-                    self.cached = Some(CachedLayout {
-                        layouts,
-                        record: Arc::new(SchemaRecord { id, bytes }),
-                    });
-                }
-                let mut data = Vec::with_capacity(bundles.len());
-                for bundle in bundles {
-                    let samples = bundle.histograms.values().map(|h| h.sample_count).collect();
-                    let mut values = Vec::new();
-                    append_statistics(bundle, &mut values)
+                        .position(|d| d == &batch.definition)
+                        .unwrap_or_else(|| {
+                            definitions.push(batch.definition);
+                            definitions.len() - 1
+                        });
+                    BatchData {
+                        definition: index,
+                        delta: batch.delta,
+                    }
+                };
+                let pooled = pooled.map(&mut capture);
+                let strata = strata.into_iter().map(&mut capture).collect::<Vec<_>>();
+                if self
+                    .cached
+                    .as_ref()
+                    .is_none_or(|(old, _)| old != &definitions)
+                {
+                    let bytes = serde_json::to_vec(&definitions)
                         .map_err(|e| StoreError::store(e.to_string()))?;
-                    data.push(BundleData { samples, values });
+                    let id = format!("{:x}", Sha256::digest(&bytes));
+                    self.cached = Some((definitions, Arc::new(SchemaRecord { id, bytes })));
                 }
+                let count = usize::from(pooled.is_some()) + strata.len();
+                self.scratch.resize_with(count, Vec::new);
+                for (batch, buffer) in pooled.iter().chain(&strata).zip(&mut self.scratch) {
+                    buffer.clear();
+                    batch
+                        .delta
+                        .write_to(&mut *buffer)
+                        .map_err(|e| StoreError::store(e.to_string()))?;
+                }
+                let mut buffers = self.scratch.iter();
+                let pooled = pooled.as_ref().map(|batch| BatchBytes {
+                    definition: batch.definition,
+                    delta: buffers.next().unwrap(),
+                });
+                let strata = strata
+                    .iter()
+                    .zip(buffers)
+                    .map(|(batch, bytes)| BatchBytes {
+                        definition: batch.definition,
+                        delta: bytes,
+                    })
+                    .collect();
                 return Ok(EncodedAccumulator {
-                    bytes: pack(&SharedAccumulator {
-                        state: without_histograms(state),
-                        bundles: data,
+                    bytes: pack(&SharedBytes {
+                        state: &stripped,
+                        pooled,
+                        strata,
                     })?,
-                    schema: Some(self.cached.as_ref().unwrap().record.clone()),
+                    schema: Some(self.cached.as_ref().unwrap().1.clone()),
                 });
             }
         }
+        // Already accumulated snapshots retain all upstream covariance/provenance fields.
         Ok(EncodedAccumulator {
             bytes: encode(state)?,
             schema: None,
         })
-    }
-}
-
-#[cfg(feature = "gammaloop")]
-fn without_histograms(state: &AccumulatorState) -> AccumulatorState {
-    use crate::evaluation::accumulator::StratifiedAccumulatorState;
-    fn pooled(g: &crate::GammaLoopAccumulatorState) -> crate::GammaLoopAccumulatorState {
-        let crate::GammaLoopAccumulatorState {
-            bundle: _,
-            estimate,
-            training_projection,
-            training_norm_sqr,
-            diagnostics,
-        } = g;
-        crate::GammaLoopAccumulatorState {
-            bundle: Default::default(),
-            estimate: estimate.clone(),
-            training_projection: *training_projection,
-            training_norm_sqr: training_norm_sqr.clone(),
-            diagnostics: diagnostics.clone(),
-        }
-    }
-    match state {
-        AccumulatorState::Gammaloop(g) => AccumulatorState::Gammaloop(pooled(g)),
-        AccumulatorState::Stratified(s) => {
-            let StratifiedAccumulatorState {
-                plan,
-                config,
-                strata,
-                pooled: reference,
-                histograms: _,
-            } = s.as_ref();
-            AccumulatorState::Stratified(Box::new(StratifiedAccumulatorState {
-                plan: plan.clone(),
-                config: config.clone(),
-                strata: strata.clone(),
-                pooled: reference.as_ref().map(|p| Box::new(pooled(p))),
-                histograms: Vec::new(),
-            }))
-        }
-        _ => unreachable!("only histogram accumulators use shared layouts"),
-    }
-}
-
-#[cfg(feature = "gammaloop")]
-mod byte_blob {
-    use serde::{
-        Deserializer, Serializer,
-        de::{Error, SeqAccess, Visitor},
-    };
-    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_bytes(bytes)
-    }
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
-        struct Bytes;
-        impl<'de> Visitor<'de> for Bytes {
-            type Value = Vec<u8>;
-            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("a byte blob or a legacy byte sequence")
-            }
-            fn visit_bytes<E: Error>(self, v: &[u8]) -> Result<Vec<u8>, E> {
-                Ok(v.to_vec())
-            }
-            fn visit_byte_buf<E: Error>(self, v: Vec<u8>) -> Result<Vec<u8>, E> {
-                Ok(v)
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<u8>, A::Error> {
-                let mut bytes = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(1 << 20));
-                while let Some(byte) = seq.next_element()? {
-                    bytes.push(byte)
-                }
-                Ok(bytes)
-            }
-        }
-        deserializer.deserialize_byte_buf(Bytes)
     }
 }
 
@@ -350,68 +308,53 @@ pub(crate) fn encode_for_queue(state: &AccumulatorState) -> Result<EncodedAccumu
 }
 
 pub(crate) fn load_schema(id: &str, bytes: &[u8]) -> Result<AccumulatorSchema, StoreError> {
-    #[cfg(feature = "gammaloop")]
+    #[cfg(feature = "symbolica")]
     {
-        let actual = format!("{:x}", Sha256::digest(bytes));
-        if actual != id {
+        if format!("{:x}", Sha256::digest(bytes)) != id {
             return Err(StoreError::store("accumulator schema hash mismatch"));
         }
-        let layouts: Vec<crate::evaluation::observables::ObservableSnapshotBundle> = unpack(bytes)?;
-        for layout in &layouts {
-            if crate::GammaLoopAccumulatorState::cleared_bundle(layout) != *layout {
-                return Err(StoreError::store("accumulator schema contains sample data"));
-            }
-        }
         Ok(AccumulatorSchema {
-            bundles: layouts.into_iter().map(Arc::new).collect(),
+            definitions: serde_json::from_slice(bytes).map_err(|e| {
+                StoreError::store(format!("invalid observable definition schema: {e}"))
+            })?,
         })
     }
-    #[cfg(not(feature = "gammaloop"))]
+    #[cfg(not(feature = "symbolica"))]
     {
         let _ = (id, bytes);
         Err(StoreError::store(
-            "histogram batch payload requires the gammaloop feature",
+            "histogram batch payload requires the symbolica feature",
         ))
     }
 }
 
 fn decode_shared(bytes: &[u8], schema: &AccumulatorSchema) -> Result<AccumulatorState, StoreError> {
-    #[cfg(feature = "gammaloop")]
+    #[cfg(feature = "symbolica")]
     {
-        use crate::evaluation::{observable_wire::Decoder, wire::Input};
         let mut payload: SharedAccumulator = unpack(bytes)?;
-        if payload.bundles.len() != schema.bundles.len() || payload.bundles.is_empty() {
-            return Err(StoreError::store(
-                "accumulator schema layout count mismatch",
-            ));
-        }
-        let mut bundles = Vec::new();
-        for (data, layout) in payload.bundles.into_iter().zip(&schema.bundles) {
-            let decoder = Decoder::with_cached_schema(layout.clone());
-            let mut input = Input(&data.values);
-            let mut bundle = decoder
-                .read_bundle(&mut input)
-                .map_err(|e| StoreError::store(e.to_string()))?;
-            if !input.0.is_empty() || data.samples.len() != bundle.histograms.len() {
-                return Err(StoreError::store("invalid accumulated histogram row"));
-            }
-            for (h, count) in bundle.histograms.values_mut().zip(data.samples) {
-                h.sample_count = count;
-            }
-            bundles.push(bundle);
-        }
-        let mut bundles = bundles.into_iter();
+        let restore = |data: BatchData| -> Result<crate::evaluation::observables::BatchContribution, StoreError> {
+            let definition = schema.definitions.get(data.definition).ok_or_else(|| StoreError::store("missing observable definition"))?.clone();
+            let batch = crate::evaluation::observables::BatchContribution { definition, delta: data.delta };
+            batch.validate().map_err(|e|StoreError::store(e.to_string()))?;
+            Ok(batch)
+        };
+        let pooled = payload.pooled.map(restore).transpose()?;
+        let strata = payload
+            .strata
+            .into_iter()
+            .map(restore)
+            .collect::<Result<Vec<_>, _>>()?;
         match &mut payload.state {
-            AccumulatorState::Gammaloop(g) if schema.bundles.len() == 1 => {
-                g.bundle = bundles.next().unwrap()
+            AccumulatorState::Gammaloop(g) if pooled.is_some() && strata.is_empty() => {
+                g.observable_batch = pooled
             }
-            AccumulatorState::Stratified(g) if g.pooled.is_some() => {
-                g.pooled.as_mut().unwrap().bundle = bundles.next().unwrap();
-                g.histograms = bundles.collect();
+            AccumulatorState::Stratified(g) if g.pooled.is_some() && pooled.is_some() => {
+                g.pooled.as_mut().unwrap().observable_batch = pooled;
+                g.histogram_batches = strata;
             }
             _ => {
                 return Err(StoreError::store(
-                    "accumulator schema does not match accumulator kind",
+                    "observable schema does not match accumulator kind",
                 ));
             }
         }
@@ -421,11 +364,11 @@ fn decode_shared(bytes: &[u8], schema: &AccumulatorSchema) -> Result<Accumulator
             .map_err(|e| StoreError::store(e.to_string()))?;
         Ok(payload.state)
     }
-    #[cfg(not(feature = "gammaloop"))]
+    #[cfg(not(feature = "symbolica"))]
     {
         let _ = (bytes, schema);
         Err(StoreError::store(
-            "histogram batch payload requires the gammaloop feature",
+            "histogram batch payload requires the symbolica feature",
         ))
     }
 }
@@ -439,35 +382,253 @@ pub(crate) fn queue_roundtrip(state: &AccumulatorState) -> AccumulatorState {
         payload.attach_schema(Arc::new(load_schema(&schema.id, &schema.bytes).unwrap()));
     }
     let decoded = payload.decode().unwrap();
-    assert_eq!(decoded.to_json().unwrap(), state.to_json().unwrap());
+    assert_eq!(semantic_json(&decoded), semantic_json(state));
     decoded
+}
+
+#[cfg(test)]
+fn semantic_json(state: &AccumulatorState) -> serde_json::Value {
+    fn normalize(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Object(fields) => {
+                #[cfg(feature = "symbolica")]
+                if let Some(definition) = fields.get_mut("definition")
+                    && definition.is_object()
+                    && let Ok(parsed) = serde_json::from_value::<
+                        crate::evaluation::observables::ObservableBundleDefinition,
+                    >(definition.clone())
+                {
+                    *definition = serde_json::json!(parsed.id());
+                }
+                fields.values_mut().for_each(normalize);
+            }
+            serde_json::Value::Array(values) => values.iter_mut().for_each(normalize),
+            _ => (),
+        }
+    }
+    let mut value = state.to_json().unwrap();
+    normalize(&mut value);
+    value
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(feature = "gammaloop")]
-    fn histogram_state() -> AccumulatorState {
+    #[cfg(feature = "symbolica")]
+    fn histogram_state_with(weight: f64, bins: usize) -> AccumulatorState {
+        use crate::evaluation::observables::*;
         use serde_json::json;
-        let empty = json!({"x_min":null,"x_max":null,"bin_id":null,"label":null,"entry_count":0,"sum_weights":0.0,"sum_weights_squared":0.0,"mitigated_fill_count":0});
-        let histogram = json!({"kind":"continuous","title":"H E","type_description":"AL","phase":"real","value_transform":"identity","supports_misbinning_mitigation":true,"x_min":0.0,"x_max":1.0,"sample_count":2,"log_x_axis":false,"log_y_axis":false,"discrete_min_bin_id":null,"discrete_ordering":null,"bins":[{"x_min":0.0,"x_max":1.0,"bin_id":null,"label":null,"entry_count":2,"sum_weights":3.0,"sum_weights_squared":5.0,"mitigated_fill_count":0}],"underflow_bin":empty,"overflow_bin":empty,"statistics":{"in_range_entry_count":2,"nan_value_count":0,"mitigated_pair_count":0}});
-        let mut state = crate::GammaLoopAccumulatorState {
-            bundle: serde_json::from_value(
-                json!({"histograms":{"h_002":histogram,"h_010":histogram}}),
+        let histogram = json!({"quantity":"x","title":"H E","x_min":0.0,"x_max":1.0,"n_bins":bins,"covariance":{"type":"full"}});
+        let settings = serde_json::from_value(json!({"quantities":{"x":{"type":"particle","pdgs":[1],"quantity":"Px"}},"observables":{"h_002":histogram,"h_010":histogram}})).unwrap();
+        let definition = ObservableBundleDefinition::new(&settings).unwrap();
+        let mut worker = definition.worker();
+        let mut state = crate::GammaLoopAccumulatorState::default();
+        for (x, w) in [(0.25, 1.0), (0.75, weight)] {
+            let event = Event::<f64>::new(
+                vec![],
+                vec![[4., x, 0., 0.].into()],
+                vec![],
+                vec![1],
+                w.into(),
+                Default::default(),
             )
-            .unwrap(),
-            ..Default::default()
-        };
-        for value in [1., 2.] {
+            .unwrap();
+            worker.accumulate_sample(&[vec![event]], &1.0).unwrap();
             state
                 .estimate
-                .ingest_vector(&[value, 0.], &crate::Point::new(vec![0.5], vec![], 1.))
+                .ingest_vector(&[w, 0.], &crate::Point::new(vec![x], vec![], 1.))
                 .unwrap();
         }
-        AccumulatorState::Gammaloop(state)
+        state.observable_batch = Some(BatchContribution {
+            definition,
+            delta: worker.take_delta(),
+        });
+        AccumulatorState::Gammaloop(Box::new(state))
+    }
+    #[cfg(feature = "symbolica")]
+    fn histogram_state() -> AccumulatorState {
+        histogram_state_with(2.0, 2)
     }
 
-    #[cfg(feature = "gammaloop")]
+    #[cfg(feature = "symbolica")]
+    #[test]
+    fn receiver_reuses_storage_across_merges_and_snapshot_recovery() {
+        let batch = histogram_state();
+        let mut receiver = crate::AccumulatorState::empty_gammaloop();
+        receiver.merge(batch.clone()).unwrap();
+        let pointer = |state: &crate::AccumulatorState| {
+            state
+                .gammaloop()
+                .unwrap()
+                .observable_accumulator
+                .as_ref()
+                .unwrap()
+                .histograms["h_002"]
+                .bins()
+                .as_ptr()
+        };
+        let bins = pointer(&receiver);
+        for _ in 0..7 {
+            receiver.merge(batch.clone()).unwrap();
+            assert_eq!(
+                pointer(&receiver),
+                bins,
+                "retained bin allocation must survive a merge"
+            );
+            assert!(receiver.gammaloop().unwrap().bundle.histograms.is_empty());
+        }
+        let saved = receiver.to_json().unwrap();
+        assert!(saved.get("observable_accumulator").is_none());
+        assert_eq!(
+            saved["observable_receiver"]["statistics"]["histograms"]["h_002"]["sample_count"],
+            16
+        );
+        assert_eq!(
+            saved["observable_receiver"]["statistics"]["histograms"]["h_002"]["bins"][1]["sum_weights"],
+            16.
+        );
+        let mut restored = crate::AccumulatorState::from_json(&saved).unwrap();
+        restored.merge(batch.clone()).unwrap();
+        receiver.merge(batch).unwrap();
+        assert_eq!(semantic_json(&restored), semantic_json(&receiver));
+        queue_roundtrip(&receiver);
+        let before = semantic_json(&receiver);
+        assert!(receiver.merge(histogram_state_with(2., 3)).is_err());
+        assert_eq!(semantic_json(&receiver), before);
+    }
+
+    #[cfg(feature = "symbolica")]
+    #[test]
+    fn stratified_receivers_retain_storage_and_conditional_weighting() {
+        use crate::{Batch, EvalBatchOptions, EvaluatorBatch, EvaluatorConfig, Point};
+        let config: EvaluatorConfig = serde_json::from_value(serde_json::json!({
+            "kind":"unit", "continuous_dims":1, "value_coordinate":0,
+            "observables":{"histograms":2,"bins":8,"filled_bins_per_sample":2}
+        }))
+        .unwrap();
+        let mut evaluator = config.build().unwrap();
+        let plan = crate::core::StratificationPlan {
+            proposal_id: "receiver-test".into(),
+            partition: crate::core::StratificationConfig::Voronoi {
+                domain: crate::Domain::strata(vec![2]),
+                centers: [(vec![0], vec![0.1, 0.]), (vec![1], vec![0.9, 0.])].into(),
+                scales: None,
+            },
+            probabilities: Some(vec![0.25, 0.75]),
+            components: vec!["real".into(), "imag".into()],
+        };
+        let points = Batch::new(vec![
+            Point::new(vec![0.1], vec![], 4.),
+            Point::new(vec![0.9], vec![], 4. / 3.),
+        ]);
+        let batch = evaluator
+            .eval_batch(
+                &points,
+                &crate::AccumulatorConfig::Gammaloop,
+                EvalBatchOptions {
+                    require_training_values: false,
+                    stratification: Some((&plan, &[0, 1])),
+                },
+            )
+            .unwrap()
+            .accumulator;
+        let mut receiver = AccumulatorState::Stratified(Box::new(
+            crate::evaluation::accumulator::StratifiedAccumulatorState::new(
+                plan,
+                crate::AccumulatorConfig::Gammaloop,
+            )
+            .unwrap(),
+        ));
+        receiver.merge(batch.clone()).unwrap();
+        let pointers = |state: &AccumulatorState| {
+            let AccumulatorState::Stratified(state) = state else {
+                panic!()
+            };
+            state
+                .histogram_accumulators
+                .iter()
+                .map(|r| r.histograms.values().next().unwrap().bins().as_ptr())
+                .collect::<Vec<_>>()
+        };
+        let bins = pointers(&receiver);
+        for _ in 0..5 {
+            receiver.merge(batch.clone()).unwrap();
+            assert_eq!(pointers(&receiver), bins);
+        }
+        let saved = receiver.to_json().unwrap();
+        let mut restored = AccumulatorState::from_json(&saved).unwrap();
+        restored.merge(batch.clone()).unwrap();
+        receiver.merge(batch.clone()).unwrap();
+        // Restoring conditional snapshots reverses their allocation factor.
+        // Permit rounding from that rescaling, but keep counts/layout exact.
+        fn same(a: &serde_json::Value, b: &serde_json::Value, path: &str) {
+            use serde_json::Value;
+            match (a, b) {
+                (Value::Object(a), Value::Object(b)) => {
+                    assert_eq!(
+                        a.keys().collect::<Vec<_>>(),
+                        b.keys().collect::<Vec<_>>(),
+                        "{path}"
+                    );
+                    for (key, a) in a {
+                        same(a, &b[key], &format!("{path}/{key}"));
+                    }
+                }
+                (Value::Array(a), Value::Array(b)) => {
+                    assert_eq!(a.len(), b.len(), "{path}");
+                    for (i, (a, b)) in a.iter().zip(b).enumerate() {
+                        same(a, b, &format!("{path}/{i}"));
+                    }
+                }
+                (Value::Number(a), Value::Number(b)) if a.is_f64() && b.is_f64() => {
+                    let (a, b) = (a.as_f64().unwrap(), b.as_f64().unwrap());
+                    assert!(
+                        (a - b).abs() <= 16. * f64::EPSILON * a.abs().max(b.abs()),
+                        "{path}: {a} != {b}"
+                    );
+                }
+                _ => assert_eq!(a, b, "{path}"),
+            }
+        }
+        same(
+            &semantic_json(&restored),
+            &semantic_json(&receiver),
+            "restored",
+        );
+        queue_roundtrip(&receiver);
+
+        // A bad late stratum must not commit the earlier stratum or pooled data.
+        let mut bad = batch;
+        let AccumulatorState::Stratified(state) = &mut bad else {
+            panic!()
+        };
+        let mut config = serde_json::to_value(config).unwrap();
+        config["observables"]["bins"] = 16.into();
+        let config: EvaluatorConfig = serde_json::from_value(config).unwrap();
+        let replacement = config
+            .build()
+            .unwrap()
+            .eval_batch(
+                &points,
+                &crate::AccumulatorConfig::Gammaloop,
+                EvalBatchOptions {
+                    require_training_values: false,
+                    stratification: Some((&state.plan, &[0, 1])),
+                },
+            )
+            .unwrap()
+            .accumulator;
+        let AccumulatorState::Stratified(mut replacement) = replacement else {
+            panic!()
+        };
+        state.histogram_batches[1] = replacement.histogram_batches.pop().unwrap();
+        state.validate().unwrap();
+        let before = receiver.to_json().unwrap();
+        assert!(receiver.merge(bad).is_err());
+        assert_eq!(receiver.to_json().unwrap(), before);
+    }
+
+    #[cfg(feature = "symbolica")]
     fn unpack_queue(encoded: &EncodedAccumulator) -> AccumulatorState {
         let schema = encoded.schema.as_ref().unwrap();
         decode_shared(
@@ -477,81 +638,63 @@ mod tests {
         .unwrap()
     }
 
-    #[cfg(feature = "gammaloop")]
+    #[cfg(feature = "symbolica")]
     #[test]
-    fn byte_blobs_preserve_both_directions_of_v1_compatibility() {
-        #[derive(Serialize, Deserialize)]
-        struct LegacyBundle {
-            samples: Vec<usize>,
-            values: Vec<u8>,
-        }
-        #[derive(Serialize, Deserialize)]
-        struct LegacyShared {
-            state: AccumulatorState,
-            bundles: Vec<LegacyBundle>,
-        }
+    fn sparse_payload_preserves_covariance_and_rejects_wrong_definitions() {
         let state = histogram_state();
-        let mut encoded = QueueEncoder::default().encode(&state).unwrap();
-        // Old Vec<u8> readers accept binary blobs. New readers accept old arrays.
-        let legacy: LegacyShared = unpack(&encoded.bytes).unwrap();
-        assert!(!legacy.bundles[0].values.is_empty());
-        assert_eq!(
-            unpack_queue(&encoded).to_json().unwrap(),
-            state.to_json().unwrap()
-        );
-        encoded.bytes = pack(&legacy).unwrap();
-        assert_eq!(
-            unpack_queue(&encoded).to_json().unwrap(),
-            state.to_json().unwrap()
+        let encoded = QueueEncoder::default().encode(&state).unwrap();
+        let mut decoded = unpack_queue(&encoded);
+        assert_eq!(semantic_json(&decoded), semantic_json(&state));
+        let AccumulatorState::Gammaloop(g) = &mut decoded else {
+            unreachable!()
+        };
+        assert!(g.bundle.histograms.is_empty());
+        g.materialize_observables().unwrap();
+        assert_eq!(g.bundle.histograms["h_002"].covariance(0, 1).unwrap(), -0.5);
+        queue_roundtrip(&decoded);
+        let changed = QueueEncoder::default()
+            .encode(&histogram_state_with(2.0, 3))
+            .unwrap();
+        let wrong = changed.schema.unwrap();
+        assert!(
+            decode_shared(
+                &encoded.bytes,
+                &load_schema(&wrong.id, &wrong.bytes).unwrap()
+            )
+            .is_err()
         );
     }
 
-    #[cfg(feature = "gammaloop")]
+    #[cfg(feature = "symbolica")]
     #[test]
-    fn schema_cache_reuses_numeric_updates_and_detects_layout_changes() {
-        let original = histogram_state();
+    fn schema_cache_reuses_numeric_updates_and_detects_definition_changes() {
         let mut encoder = QueueEncoder::default();
-        let first = encoder.encode(&original).unwrap();
-        let mut changed = original.clone();
-        let AccumulatorState::Gammaloop(state) = &mut changed else {
-            unreachable!()
-        };
-        state.bundle.histograms.get_mut("h_002").unwrap().bins[0].sum_weights = 4.;
-        let second = encoder.encode(&changed).unwrap();
+        let first = encoder.encode(&histogram_state()).unwrap();
+        let second = encoder.encode(&histogram_state_with(3.0, 2)).unwrap();
         assert!(Arc::ptr_eq(
             first.schema.as_ref().unwrap(),
             second.schema.as_ref().unwrap()
         ));
-        assert_eq!(
-            unpack_queue(&second).to_json().unwrap(),
-            changed.to_json().unwrap()
-        );
-        for change in 0..5 {
-            let mut changed = original.clone();
-            let AccumulatorState::Gammaloop(state) = &mut changed else {
-                unreachable!()
-            };
-            let histogram = state.bundle.histograms.get_mut("h_002").unwrap();
-            match change {
-                0 => histogram.title = "new title".into(),
-                1 => histogram.log_y_axis = true,
-                2 => histogram.bins[0].label = Some("new label".into()),
-                3 => histogram.bins[0].x_max = Some(0.5),
-                _ => {
-                    let h = state.bundle.histograms.remove("h_002").unwrap();
-                    state.bundle.histograms.insert("h_020".into(), h);
+        queue_roundtrip(&unpack_queue(&second));
+        let changed = encoder.encode(&histogram_state_with(2.0, 3)).unwrap();
+        assert_ne!(first.schema.unwrap().id, changed.schema.unwrap().id);
+    }
+
+    #[cfg(feature = "gammaloop")]
+    #[test]
+    fn concurrent_metadata_default_display_cannot_corrupt_queue_schemas() {
+        let state = histogram_state();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..500 {
+                    let _display = gammalooprs::utils::serde_utils::ShowDefaultsGuard::new(true);
+                    std::thread::yield_now();
                 }
+            });
+            for _ in 0..100 {
+                queue_roundtrip(&state);
             }
-            let encoded = encoder.encode(&changed).unwrap();
-            assert_ne!(
-                encoded.schema.as_ref().unwrap().id,
-                first.schema.as_ref().unwrap().id
-            );
-            assert_eq!(
-                unpack_queue(&encoded).to_json().unwrap(),
-                changed.to_json().unwrap()
-            );
-        }
+        });
     }
 
     #[test]
@@ -574,13 +717,10 @@ mod tests {
         let mut invalid = encoded.clone();
         invalid[4] = 99;
         assert!(decode(&invalid).is_err());
-        assert_eq!(
-            state.to_json().unwrap(),
-            AccumulatorPayload::LegacyJson(state.to_json().unwrap().to_string())
+        assert!(
+            AccumulatorPayload::Compact(state.to_json().unwrap().to_string().into_bytes())
                 .decode()
-                .unwrap()
-                .to_json()
-                .unwrap()
+                .is_err()
         );
     }
 

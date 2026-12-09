@@ -221,7 +221,7 @@ args = {{ training = {training}, window = 8191, offset = {offset} }}
             "invalid task accounting: {completed} <= {produced} <= {SAMPLES}"
         );
         let observable: Option<JsonValue> =
-            sqlx::query_scalar("SELECT current_observable FROM runs WHERE id=$1")
+            sqlx::query_scalar("SELECT read_publication(current_observable) FROM runs WHERE id=$1")
                 .bind(self.run)
                 .fetch_one(&mut *tx)
                 .await?;
@@ -229,7 +229,7 @@ args = {{ training = {training}, window = 8191, offset = {offset} }}
             check_prefix(&value, self.offset)?;
         }
         let value: JsonValue = sqlx::query_scalar(
-            "SELECT sampler_checkpoint FROM run_sampler_checkpoints WHERE run_id=$1",
+            "SELECT jsonb_set(sampler_checkpoint,'{observable_state}',read_publication(sampler_checkpoint->'observable_state')) FROM run_sampler_checkpoints WHERE run_id=$1",
         )
         .bind(self.run)
         .fetch_one(&mut *tx)

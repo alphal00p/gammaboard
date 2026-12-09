@@ -4,6 +4,8 @@ pub(crate) mod gammaloop;
 #[path = "gammaloop_disabled.rs"]
 pub(crate) mod gammaloop;
 mod gammaloop_config;
+#[cfg(feature = "gammaloop")]
+mod gammaloop_metadata;
 pub(crate) mod process;
 #[cfg(feature = "symbolica")]
 mod symbolica;
@@ -21,7 +23,7 @@ use self::process::ProcessEvaluator;
 use self::symbolica::SymbolicaEngine;
 use self::unit::UnitEvaluator;
 pub use gammaloop::GammaLoopParams;
-pub use process::{ProcessEvaluatorParams, ProcessOutput};
+pub use process::ProcessEvaluatorParams;
 pub use symbolica_config::SymbolicaParams;
 pub use unit::{UnitEvaluatorParams, UnitObservablesParams};
 
@@ -80,7 +82,19 @@ impl EvaluatorConfig {
         }
     }
 
+    pub fn resolve_metadata(&self) -> Result<serde_json::Value, EngineError> {
+        #[cfg(feature = "gammaloop")]
+        if let Self::Gammaloop { params } = self {
+            return Ok(gammaloop_metadata::inspect(params)?.metadata(params));
+        }
+        Ok(self.build()?.metadata())
+    }
+
     pub fn resolve_descriptor(&self) -> Result<crate::EvaluatorDescriptor, EngineError> {
+        #[cfg(feature = "gammaloop")]
+        if let Self::Gammaloop { params } = self {
+            return gammaloop_metadata::inspect(params)?.descriptor(params);
+        }
         if let Self::ProcessEvaluator { params } = self {
             return params.resolve_descriptor();
         }
@@ -88,14 +102,22 @@ impl EvaluatorConfig {
     }
 
     /// Reuse an already validated run domain when checking output capabilities.
-    /// This must not reload a native physics state for every task preflight.
+    /// This must not reload a native physics state for every task preflight, so
+    /// GammaLoop observable components are only checked against the state's
+    /// observable definition by [`Self::resolve_descriptor`] and by workers.
     pub fn descriptor_for_domain(
         &self,
         domain: Domain,
     ) -> Result<crate::EvaluatorDescriptor, EngineError> {
         let d = match self {
             Self::Gammaloop { params } => {
-                let mut d = crate::EvaluatorDescriptor::complex(domain, params.training_projection);
+                params
+                    .validate_outputs()
+                    .map_err(EngineError::invalid_input)?;
+                let mut d =
+                    crate::EvaluatorDescriptor::complex(domain, params.training_projection.clone());
+                d.components
+                    .extend(params.observable_components.keys().cloned());
                 d.observables = true;
                 d.details = true;
                 d.diagnostics = true;
@@ -122,12 +144,9 @@ impl EvaluatorConfig {
     pub fn discover(&mut self) -> Result<crate::EvaluatorDescriptor, EngineError> {
         let descriptor = self.resolve_descriptor()?;
         if let Self::ProcessEvaluator { params } = self {
-            // Explicit legacy output cards remain offline-validatable. Modern
-            // cards cache discovery so each task does not spawn another probe.
-            if params.output.is_none() {
-                params.domain = Some(descriptor.domain.clone());
-                params.descriptor = Some(descriptor.clone());
-            }
+            // Cache discovery so tasks do not spawn repeated metadata probes.
+            params.domain = Some(descriptor.domain.clone());
+            params.descriptor = Some(descriptor.clone());
         }
         Ok(descriptor)
     }
@@ -137,10 +156,10 @@ impl EvaluatorConfig {
         domain: &Domain,
     ) -> Result<(), EngineError> {
         self.descriptor_for_domain(domain.clone())?.plan(config)?;
-        #[cfg(not(feature = "gammaloop"))]
+        #[cfg(not(feature = "symbolica"))]
         if matches!(config, AccumulatorConfig::Gammaloop) {
             return Err(EngineError::build(
-                "observable accumulation requires gammaloop feature",
+                "observable accumulation requires symbolica feature",
             ));
         }
         Ok(())
@@ -192,7 +211,7 @@ mod output_tests {
         let evaluator: EvaluatorConfig = serde_json::from_value(serde_json::json!({
             "kind": "process_evaluator", "command": ["worker"],
             "domain": Domain::continuous(1),
-            "output": {"kind": "values", "components": ["value"]}
+            "descriptor": {"domain": Domain::continuous(1), "components": ["value"]}
         }))
         .unwrap();
         for config in [

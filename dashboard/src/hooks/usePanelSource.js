@@ -232,7 +232,7 @@ const panelValueEquals = (left, right) => {
   return leftEntries.every(([key, value]) => Object.is(value, right[key]));
 };
 
-export const usePanelSource = ({ enabled = true, pollMs = 2000, fetchPanels, useCursor = true, refreshKey = null, paused = false, cacheKey = null, persistValues = true, retainOnCacheChange = false } = {}) => {
+export const usePanelSource = ({ enabled = true, pollMs = 5000, fetchPanels, useCursor = true, refreshKey = null, paused = false, cacheKey = null, persistValues = true, retainOnCacheChange = false, initialSourceId = null } = {}) => {
   const resetSourceRef = useRef(null);
   const lastUpdateRef = useRef(null);
   const revision = useResourceRevision();
@@ -275,6 +275,7 @@ export const usePanelSource = ({ enabled = true, pollMs = 2000, fetchPanels, use
             cursor: useCursor ? cursorRef.current : null,
             panelState: panelValuesRef.current,
             panelActions: pendingActionsRef.current,
+            revision: stateRef.current.resource?.revision ?? null,
           },
           signal,
         );
@@ -284,6 +285,15 @@ export const usePanelSource = ({ enabled = true, pollMs = 2000, fetchPanels, use
           response && Object.prototype.hasOwnProperty.call(response, "poll_after_ms")
             ? response.poll_after_ms
             : undefined;
+
+        if (response?.not_modified) {
+          if (!stateRef.current.resource?.revision) throw new Error("Cached panel revision is unavailable; reload the view.");
+          if (stateRef.current.error) {
+            stateRef.current = { ...stateRef.current, error: null };
+            setState(stateRef.current);
+          }
+          return nextPollAfterMs;
+        }
 
         const nextState = (() => {
           const previous = stateRef.current;
@@ -301,7 +311,7 @@ export const usePanelSource = ({ enabled = true, pollMs = 2000, fetchPanels, use
             ? persistValues ? readStoredPanelValues(nextSourceId) : {}
             : panelValuesRef.current;
           const panelValues = reconcilePanelValues(seededPanelValues, panelSpecs, resetRequired && !sourceChanged);
-          if (shouldSeedFromStorage && Object.keys(panelValues).length > 0) {
+          if (shouldSeedFromStorage && nextSourceId !== initialSourceId && Object.keys(panelValues).length > 0) {
             refreshSeededPanelValuesRef.current = true;
           }
           panelValuesRef.current = panelValues;
@@ -315,7 +325,7 @@ export const usePanelSource = ({ enabled = true, pollMs = 2000, fetchPanels, use
             previous.panelValues === panelValues &&
             previous.cursor === cursor &&
             previous.availableSections === availableSections &&
-            previous.error == null
+            previous.error == null && previous.resource?.revision === response?.resource?.revision
           ) {
             return previous;
           }
@@ -327,6 +337,7 @@ export const usePanelSource = ({ enabled = true, pollMs = 2000, fetchPanels, use
             cursor,
             error: null,
             availableSections,
+            resource: response?.resource ?? null,
           };
         })();
         stateRef.current = nextState;
@@ -350,11 +361,12 @@ export const usePanelSource = ({ enabled = true, pollMs = 2000, fetchPanels, use
         const next = { ...(invalid ? emptyState : stateRef.current), error: err?.message || "Failed to fetch panels" };
         stateRef.current = next;
         setState(next);
+        return { retry: true };
       } finally {
         if (!signal.aborted && isResourceCurrent(revision)) { revalidating.current = false; setIsFetching(false); }
       }
     },
-    [enabled, fetchPanels, useCursor, cacheKey, persistValues, revision],
+    [enabled, fetchPanels, useCursor, cacheKey, persistValues, revision, initialSourceId],
   );
 
   const reset = useCallback(() => {
@@ -365,7 +377,7 @@ export const usePanelSource = ({ enabled = true, pollMs = 2000, fetchPanels, use
     resetSourceRef.current = { fetch: fetchPanels, key: cacheKey, discarded: revision.discarded };
     const restored = saved?.state ?? (retain ? stateRef.current : emptyState);
     cursorRef.current = restored.cursor;
-    panelValuesRef.current = persistValues && restored.sourceId ? { ...restored.panelValues, ...readStoredPanelValues(restored.sourceId) } : restored.panelValues;
+    panelValuesRef.current = persistValues && (restored.sourceId || initialSourceId) ? { ...restored.panelValues, ...readStoredPanelValues(restored.sourceId || initialSourceId) } : restored.panelValues;
     pendingActionsRef.current = [];
     stateRef.current = { ...restored, panelValues: panelValuesRef.current, error: null };
     refreshSeededPanelValuesRef.current = false;
@@ -375,7 +387,7 @@ export const usePanelSource = ({ enabled = true, pollMs = 2000, fetchPanels, use
     setLastUpdate(updated);
     setIsFetching(false);
     revalidating.current = true;
-  }, [cacheKey, persistValues, retainOnCacheChange, fetchPanels, revision]);
+  }, [cacheKey, persistValues, retainOnCacheChange, fetchPanels, revision, initialSourceId]);
 
   const triggerPoll = usePolling({ enabled, intervalMs: pollMs, poll, reset, paused });
   useEffect(() => {

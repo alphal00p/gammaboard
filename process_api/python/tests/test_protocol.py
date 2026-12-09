@@ -249,7 +249,7 @@ def test_sampler_snapshot_and_partial_pdf_contract():
 
 def test_observable_outputs_are_unweighted_and_one_per_input(monkeypatch):
     import numpy as np
-    from gammaboard_process import ObservableBatch, Evaluator
+    from gammaboard_process import ObservableBatch, Evaluator, EvaluatorDescriptor, RectangularDomain
     from gammaboard_process import runners
     from gammaboard_process.protocol import PROTOCOL
 
@@ -257,7 +257,10 @@ def test_observable_outputs_are_unweighted_and_one_per_input(monkeypatch):
         def __init__(self, **kwargs):
             pass
 
-        def eval(self, discrete, continuous):
+        def descriptor(self):
+            return EvaluatorDescriptor(RectangularDomain((), 1), ["real", "imag"], observables=True)
+
+        def evaluate(self, discrete, continuous, request):
             assert all(
                 a.flags.writeable and a.flags.owndata for a in (discrete, continuous)
             )
@@ -273,7 +276,6 @@ def test_observable_outputs_are_unweighted_and_one_per_input(monkeypatch):
         {
             "protocol": PROTOCOL,
             "role": "evaluator",
-            "output": {"kind": "gammaloop"},
             "domain": {
                 "rectangular": {"discrete_cardinalities": [], "continuous_dims": 1}
             },
@@ -281,14 +283,14 @@ def test_observable_outputs_are_unweighted_and_one_per_input(monkeypatch):
         },
     )
     binary = np.array([0.25, 0.75], dtype="<f8").tobytes()
-    result = worker.handle("eval_batch", {"nr_samples": 2}, binary)
-    assert len(result["observables"]) == 2
+    result = worker.handle("evaluate", {"nr_samples": 2, "encoding": "json", "outputs": {"components": ["real", "imag"], "observables": True}}, binary)
+    assert len(result["samples"]) == 2
     np.testing.assert_array_equal(
-        np.frombuffer(result["__binary__"], dtype="<f8"), [0.25, 0, 0.75, 0]
+        [v for row in result["samples"] for v in row["values"]], [0.25, 0, 0.75, 0]
     )
     with pytest.raises(ValueError, match="input length"):
-        worker.handle("eval_batch", {"nr_samples": 2}, binary + binary)
-    original = worker.evaluator.eval
+        worker.handle("evaluate", {"nr_samples": 2, "encoding": "json", "outputs": {"components": ["real", "imag"], "observables": True}}, binary + binary)
+    original = worker.evaluator.evaluate
     for invalid in ["missing", "aggregate", "nonfinite"]:
 
         def broken(*args, invalid=invalid):
@@ -301,9 +303,9 @@ def test_observable_outputs_are_unweighted_and_one_per_input(monkeypatch):
                 result.values[0, 0] = np.nan
             return result
 
-        worker.evaluator.eval = broken
+        worker.evaluator.evaluate = broken
         with pytest.raises(ValueError):
-            worker.handle("eval_batch", {"nr_samples": 2}, binary)
+            worker.handle("evaluate", {"nr_samples": 2, "encoding": "json", "outputs": {"components": ["real", "imag"], "observables": True}}, binary)
 
 
 def test_sampler_requires_restoration_at_initialization(monkeypatch):

@@ -157,7 +157,7 @@ impl VectorAccumulatorState {
             )))
     }
 
-    #[cfg(all(test, feature = "gammaloop"))]
+    #[cfg(all(test, feature = "symbolica"))]
     pub(crate) fn projection_mut(&mut self) -> &mut NamedScalarAccumulator {
         match &mut self.projection {
             ProjectionState::Component { name } => self

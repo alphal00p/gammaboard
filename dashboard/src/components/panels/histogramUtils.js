@@ -159,14 +159,16 @@ export const writeHistogramBundlePanelValue = (
 };
 
 const computeGammaLoopBinAverage = (bin, sampleCount) => {
+  if (bin && Object.hasOwn(bin, "value")) return bin.value == null ? NaN : numberOrNaN(bin.value);
   if (bin?.estimate) return bin.estimate.mean == null ? NaN : numberOrNaN(bin.estimate.mean);
   const n = Number(sampleCount);
   const sumWeights = Number(bin?.sum_weights);
-  if (!Number.isFinite(n) || n <= 0 || !Number.isFinite(sumWeights)) return 0;
+  if (!Number.isFinite(n) || n <= 0 || !Number.isFinite(sumWeights)) return NaN;
   return sumWeights / n;
 };
 
 const computeGammaLoopBinError = (bin, sampleCount) => {
+  if (bin && Object.hasOwn(bin, "error")) return bin.error == null ? null : numberOrNaN(bin.error);
   if (bin?.estimate) return bin.estimate.error == null ? null : numberOrNaN(bin.estimate.error);
   const n = Number(sampleCount);
   const sumWeights = Number(bin?.sum_weights);
@@ -174,9 +176,12 @@ const computeGammaLoopBinError = (bin, sampleCount) => {
   if (!Number.isFinite(n) || n <= 1 || bin?.sum_weights == null || bin?.sum_weights_squared == null || !Number.isFinite(sumWeights) || !Number.isFinite(sumWeightsSquared)) {
     return null;
   }
-  const varianceNumerator = sumWeightsSquared - (sumWeights * sumWeights) / n;
-  if (!Number.isFinite(varianceNumerator) || varianceNumerator <= 0) return 0;
-  return Math.sqrt(varianceNumerator / (n * (n - 1)));
+  if (bin.centered) {
+    const { count, mean_left: mean, co_moment: spread } = bin.centered;
+    if (!Number.isInteger(count) || count < 0 || count > n || !Number.isFinite(mean) || !(spread >= 0)) return null;
+    return Math.sqrt((spread + mean * mean * (count / n) * (n - count)) / n / (n - 1));
+  }
+  return null;
 };
 
 export const normalizeGammaLoopHistogramBins = (histogram) => {
@@ -205,9 +210,11 @@ export const normalizeGammaLoopHistogramBins = (histogram) => {
 
 export const buildHistogramData = (bins) =>
   asArray(bins)
-    .map((bin) => {
-      const start = Number(bin?.start);
-      const stop = Number(bin?.stop);
+    .map((bin, index) => {
+      const discrete = bin?.bin_id != null || bin?.label != null;
+      const binId = bin?.bin_id ?? index;
+      const start = numberOrNaN(bin?.start ?? bin?.x_min ?? (discrete ? binId : NaN));
+      const stop = numberOrNaN(bin?.stop ?? bin?.x_max ?? (discrete ? Number(binId) + 1 : NaN));
       const value = bin?.value == null ? NaN : numberOrNaN(bin.value);
       const error = bin?.error == null ? NaN : numberOrNaN(bin.error);
       const x = Number.isFinite(start) && Number.isFinite(stop) ? (start + stop) / 2 : Number.NaN;

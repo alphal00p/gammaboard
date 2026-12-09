@@ -19,7 +19,7 @@ class Evaluator(ABC):
     """Optional base class for process evaluators.
 
     Inheritance is not required. ``run_evaluator`` accepts any class with a
-    compatible ``descriptor`` and ``evaluate`` methods; legacy ``eval`` is supported.
+    ``descriptor`` and ``evaluate`` methods.
     Fresh workers construct evaluators as ``ClassName(domain=..., **args)``;
     domain is None during discovery.
     """
@@ -31,19 +31,15 @@ class Evaluator(ABC):
     def diagnostics(self) -> dict[str, Any]:
         return {}
 
-    def descriptor(self) -> EvaluatorDescriptor | None:
-        """Return EvaluatorDescriptor; None selects the legacy eval adapter."""
-        return None
+    @abstractmethod
+    def descriptor(self) -> EvaluatorDescriptor:
+        """Describe the domain, components and available result channels."""
 
+    @abstractmethod
     def evaluate(
         self, xs_discrete, xs_continuous, request: EvaluationRequest
     ) -> EvaluationBatch:
-        """Return EvaluationBatch with requested components and per-sample channels."""
-        raise NotImplementedError("implement evaluate for a descriptor-based evaluator")
-
-    def eval(self, xs_discrete, xs_continuous):
-        """Legacy fixed-output hook; prefer descriptor() and evaluate()."""
-        raise NotImplementedError("implement eval for a legacy evaluator")
+        """Return EvaluationBatch containing the requested per-sample outputs."""
 
 
 class Sampler(ABC):

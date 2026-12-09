@@ -4,9 +4,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+pub(super) mod observables;
 pub(super) mod performance;
+pub(super) mod task;
 
-pub(super) const VERSION: i32 = 2;
+pub(super) const VERSION: i32 = 7;
+pub(crate) mod polling;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -45,19 +48,16 @@ pub(super) struct Metadata {
     pub scope: Scope,
     pub revision: String,
     pub recorded_until_ms: Option<i64>,
+    pub poll_after_ms: Option<u64>,
     pub sources: usize,
     pub published_sources: usize,
 }
-
-static RESPONSE_EPOCH: std::sync::LazyLock<uuid::Uuid> =
-    std::sync::LazyLock::new(uuid::Uuid::new_v4);
 
 pub(super) fn revision(value: &impl Serialize) -> String {
     format!(
         "{:x}",
         Sha256::digest(
-            serde_json::to_vec(&(&*RESPONSE_EPOCH, value))
-                .expect("resource identity is serializable")
+            serde_json::to_vec(&(VERSION, value)).expect("resource identity is serializable")
         )
     )
 }
@@ -73,3 +73,9 @@ pub(super) fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, 
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, feature = "symbolica"))]
+mod observables_tests;
+
+#[cfg(all(test, feature = "symbolica"))]
+mod retention_tests;

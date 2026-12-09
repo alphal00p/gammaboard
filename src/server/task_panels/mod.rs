@@ -5,7 +5,7 @@ mod controller_output;
 mod full_accumulator;
 mod hyperparameter_tuning;
 mod integration_campaign;
-mod observable;
+pub(crate) mod observable;
 mod parameter_scan;
 pub(super) mod pdf_adaptation;
 pub(crate) mod sample;
@@ -108,6 +108,7 @@ pub struct TaskPanelSource {
 pub struct TaskPanelCursor {
     pub snapshot_id: Option<i64>,
     pub downsample_level: u8,
+    pub history_revision: i64,
 }
 
 impl TaskPanelProjector {
@@ -752,9 +753,13 @@ impl TaskPanelSource {
     pub fn for_campaign(
         workers: &[crate::core::RegisteredNode],
         publishing_core_hours: std::collections::BTreeMap<i32, f64>,
+        child_targets: std::collections::BTreeMap<i32, crate::core::target::RunTarget>,
     ) -> Self {
-        let mut projectors =
-            integration_campaign::projectors_for_workers(workers, publishing_core_hours);
+        let mut projectors = integration_campaign::projectors_for_workers(
+            workers,
+            publishing_core_hours,
+            child_targets,
+        );
         projectors.push(task_summary_projector(None));
         Self { projectors }
     }
@@ -862,6 +867,7 @@ impl TaskPanelSource {
         let cursor = format_cursor(TaskPanelCursor {
             snapshot_id: cursor_snapshot_id,
             downsample_level: target_level,
+            history_revision: requested_cursor.history_revision,
         });
 
         Ok(PanelResponse::new(
@@ -874,7 +880,11 @@ impl TaskPanelSource {
             },
             updates,
             if should_poll_task_output(task.state) {
-                Some(3000)
+                Some(super::resources::polling::task_ms(
+                    "result",
+                    matches!(task.task, RunTaskSpec::IntegrationCampaign { .. }),
+                    false,
+                ))
             } else {
                 None
             },
@@ -1150,19 +1160,32 @@ pub fn parse_cursor(cursor: Option<&str>) -> Result<TaskPanelCursor, String> {
             .map_err(|_| format!("invalid after_cursor={cursor:?}"))?,
         _ => 0,
     };
-    if parts.next().is_some() {
+    let history_revision = parts
+        .next()
+        .map(|value| {
+            value
+                .parse::<i64>()
+                .map_err(|_| format!("invalid after_cursor={cursor:?}"))
+        })
+        .transpose()?
+        .unwrap_or(0);
+    if parts.next().is_some() || history_revision < 0 {
         return Err(format!("invalid after_cursor={cursor:?}"));
     }
     Ok(TaskPanelCursor {
         snapshot_id: Some(snapshot_id),
         downsample_level,
+        history_revision,
     })
 }
 
 fn format_cursor(cursor: TaskPanelCursor) -> Option<String> {
-    cursor
-        .snapshot_id
-        .map(|snapshot_id| format!("{snapshot_id}:{}", cursor.downsample_level))
+    cursor.snapshot_id.map(|snapshot_id| {
+        format!(
+            "{snapshot_id}:{}:{}",
+            cursor.downsample_level, cursor.history_revision
+        )
+    })
 }
 
 #[cfg(test)]
@@ -1251,10 +1274,92 @@ mod tests {
             source.available_sections(true),
             vec!["result", "strata", "diagnostics", "summary"]
         );
-        let source = TaskPanelSource::for_campaign(&[], Default::default());
+        let source = TaskPanelSource::for_campaign(&[], Default::default(), Default::default());
         assert_eq!(
             source.available_sections(true),
             vec!["result", "observables", "summary"]
+        );
+    }
+
+    #[test]
+    fn campaign_child_table_adds_matching_pulls_without_misaligning_other_columns() {
+        let mut task = run_task(RunTaskSpec::IntegrationCampaign {
+            children: vec![],
+            measurement: Default::default(),
+            stop_condition: Default::default(),
+            allocation: Default::default(),
+        });
+        let children = [2, 3].into_iter().map(|id| serde_json::json!({
+            "name": format!("child-{id}"), "coefficient": -3.0,
+            "child_run_id": id, "status": "failed", "selected": false,
+            "measurement": {"status":"completed", "results": [
+                {"name":"mean", "estimator":"pooled", "component":"real", "value":1.3, "uncertainty":0.3, "sample_count":10},
+                {"name":"mean", "estimator":"pooled", "component":"imag", "value":-0.5, "uncertainty":0.2, "sample_count":10}
+            ]}
+        })).collect::<Vec<_>>();
+        task.controller_output = Some(
+            serde_json::from_value(serde_json::json!({
+                "completed_children":0, "running_children":0, "total_children":2,
+                "total_samples":20, "selected_child_run_ids":[], "max_active_runs":2,
+                "sampler_workers":0, "evaluator_workers":0, "worker_capacity":0,
+                "draining":false, "children":children
+            }))
+            .unwrap(),
+        );
+        let target = crate::core::target::RunTarget::parse(
+            Some(&serde_json::json!({"components":{"real":0.3,"imag":-0.9}})),
+            Some(&serde_json::json!({"real":0.4})),
+        )
+        .unwrap()
+        .unwrap();
+        let source = TaskPanelSource::for_campaign(&[], Default::default(), [(2, target)].into());
+        let empty = serde_json::json!({});
+        let ctx = TaskPanelContext {
+            task: &task,
+            source: TaskPanelCurrentSource::Empty,
+            panel_state: &empty,
+            run_target: None,
+            run_target_error: None,
+            completed_samples_per_second: None,
+            eta_seconds: None,
+            sampler_engine_diagnostics: None,
+        };
+        let panel = source
+            .projectors
+            .iter()
+            .find(|p| p.spec().panel_id == "campaign_children")
+            .unwrap()
+            .current(&ctx)
+            .unwrap()
+            .unwrap();
+        let PanelState::Table {
+            columns,
+            rows,
+            payload,
+            ..
+        } = panel
+        else {
+            panic!("expected table")
+        };
+        for name in ["real pull (σ)", "imag pull (σ)"] {
+            let index = columns.iter().position(|c| c == name).unwrap();
+            assert!((rows[0][index].as_f64().unwrap() - 2.0).abs() < 1e-12);
+            assert!(rows[1][index].is_null());
+        }
+        assert!(rows.iter().all(|r| r.len() == columns.len()));
+        assert_eq!(columns.last().unwrap(), "coeff");
+        assert_eq!(rows[0].last().unwrap(), &serde_json::json!(-3.0));
+        let payload = payload.unwrap();
+        assert_eq!(
+            payload["column_formats"]["real pull (σ)"],
+            "comparison_decimal"
+        );
+        assert!(
+            payload["absolute_components"]["columns"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|c| !c.as_str().unwrap().contains("pull"))
         );
     }
 
@@ -1411,6 +1516,9 @@ mod tests {
             [
                 "Campaign Progress",
                 "Result",
+                "Campaign component means",
+                "Campaign RSD",
+                "Campaign training ESS (sample-weighted)",
                 "Campaign Sub-runs",
                 "Combined Observables",
                 "Task Summary"
@@ -1533,7 +1641,6 @@ mod tests {
             task_id: "1".to_string(),
             persisted_output: serde_json::json!({
                 "processed": 4,
-                "global_abs_integrand_norm": null,
                 "integrand_values": [-1.0, 2.0, -3.0, 4.0],
                 "pdf_values": [1.0, 2.0, 3.0, 4.0],
             }),
@@ -1630,6 +1737,7 @@ mod tests {
             TaskPanelCursor {
                 snapshot_id: Some(42),
                 downsample_level: 3,
+                history_revision: 0,
             }
         );
     }
@@ -1700,7 +1808,7 @@ mod tests {
             )
             .expect("build response");
 
-        assert_eq!(response.cursor.as_deref(), Some("0:0"));
+        assert_eq!(response.cursor.as_deref(), Some("0:0:0"));
     }
 
     #[test]
@@ -1734,7 +1842,7 @@ mod tests {
             )
             .expect("build response");
 
-        assert_eq!(response.poll_after_ms, Some(3000));
+        assert_eq!(response.poll_after_ms, Some(10000));
     }
 
     #[test]

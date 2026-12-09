@@ -73,7 +73,8 @@ describe("App Component", () => {
     expect(screen.getByRole("tab", { name: /System/i })).toBeInTheDocument();
     expect(screen.queryByRole("tab", { name: "Performance" })).not.toBeInTheDocument();
     expect(screen.getByRole("tab", { name: /Logs/i })).toBeInTheDocument();
-    expect(await screen.findByText(/No runs available/i)).toBeInTheDocument();
+    // The first Runs view loads its workspace chunk asynchronously.
+    expect(await screen.findByText(/No runs available/i, {}, { timeout: 5000 })).toBeInTheDocument();
     const header = within(screen.getByRole("banner"));
     expect(header.getByText("Connected to local")).toBeVisible();
     expect(header.getByText(/^Last update: \d{2}:\d{2}:\d{2}$/)).toBeVisible();

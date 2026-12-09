@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 pub(crate) mod measurements;
+pub(crate) mod traffic;
 pub(crate) use measurements::Measurements;
 pub(crate) trait Combine {
     fn combine(&mut self, other: &Self);
@@ -186,8 +187,21 @@ pub(crate) fn same_stream(a: &Value, b: &Value) -> bool {
         && data(a)["task_id"].is_string()
 }
 
-/// New publishers provide a real epoch baseline. Legacy data without it retains
-/// the existing coverage gap before its first recorded report.
+pub(crate) fn valid_context(metrics: &Value) -> bool {
+    ["epoch", "node_uuid", "task_id"]
+        .iter()
+        .all(|key| metrics[key].as_str().is_some_and(|s| !s.is_empty()))
+        && metrics["report_sequence"].as_u64().is_some_and(|n| n > 0)
+        && metrics["task_generation"].as_i64().is_some_and(|n| n >= 0)
+        && metrics["progress_baseline"]
+            .as_i64()
+            .is_some_and(|n| n >= 0)
+        && metrics["epoch_started_at"]
+            .as_str()
+            .is_some_and(|s| s.parse::<DateTime<Utc>>().is_ok())
+}
+
+/// Current task reports carry an explicit epoch boundary and counter baseline.
 pub(crate) fn baseline(report: &Value) -> Option<Value> {
     let m = data(report);
     let start = m["epoch_started_at"]
@@ -293,6 +307,8 @@ pub(crate) struct WorkerState {
     pub level: u32,
     pub previous: Value,
     pub all: Measurements,
+    #[serde(default, with = "traffic::storage")]
+    pub traffic: traffic::Ledger,
 }
 impl WorkerState {
     pub fn new(report: &Value) -> Self {
@@ -304,9 +320,13 @@ impl WorkerState {
             level: 0,
             previous: Value::Null,
             all: Default::default(),
+            traffic: Default::default(),
         }
     }
     pub fn accepts(&self, report: &Value) -> bool {
+        if !valid_context(data(report)) {
+            return false;
+        }
         if self.previous.is_null() {
             return true;
         }
@@ -324,7 +344,7 @@ impl WorkerState {
         if same_stream(&self.previous, report) {
             let old = data(&self.previous)["report_sequence"].as_u64();
             let next = data(report)["report_sequence"].as_u64();
-            if old.zip(next).is_some_and(|(a, b)| a > 0 && b > 0 && b <= a) {
+            if old.zip(next).is_some_and(|(a, b)| b <= a) {
                 return false;
             }
         }
@@ -368,11 +388,20 @@ impl WorkerState {
                 Some(&mut self.all),
             );
         }
+        self.traffic.observe(
+            data(&report),
+            evaluator,
+            timestamp(&report).unwrap().timestamp_millis(),
+        );
         self.previous = report;
     }
 }
 
 pub(crate) fn namespace(measurement: &mut Measurements, run: i32) {
+    measurement.traffic = std::mem::take(&mut measurement.traffic)
+        .into_iter()
+        .map(|((r, n), v)| ((r, format!("{run}:{n}")), v))
+        .collect();
     measurement.workers = std::mem::take(&mut measurement.workers)
         .into_iter()
         .map(|((role, name), v)| ((role, format!("{run}:{name}")), v))
@@ -381,3 +410,6 @@ pub(crate) fn namespace(measurement: &mut Measurements, run: i32) {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod traffic_tests;

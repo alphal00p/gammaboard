@@ -8,10 +8,15 @@ use serde::{Deserialize, Serialize};
 struct Event {
     // Five numerators, five weights, and reporting worker-seconds per ms.
     rates: [f64; 11],
+    #[serde(default)]
+    traffic: [crate::performance::traffic::Stats; 2],
     invalid: [i64; 5],
 }
 impl Combine for Event {
     fn combine(&mut self, b: &Self) {
+        for (a, b) in self.traffic.iter_mut().zip(&b.traffic) {
+            a.combine(b);
+        }
         for (a, b) in self.rates.iter_mut().zip(b.rates) {
             *a += b;
         }
@@ -24,11 +29,14 @@ impl Event {
     fn negative(&self) -> Self {
         Self {
             rates: self.rates.map(|v| -v),
+            traffic: self.traffic.each_ref().map(|v| v.scaled(-1.)),
             invalid: self.invalid.map(|v| -v),
         }
     }
     fn empty(&self) -> bool {
-        self.rates.iter().all(|v| v.abs() < 1e-15) && self.invalid.iter().all(|v| *v == 0)
+        self.traffic.iter().all(|v| v.empty())
+            && self.rates.iter().all(|v| v.abs() < 1e-15)
+            && self.invalid.iter().all(|v| *v == 0)
     }
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -38,6 +46,16 @@ pub(crate) struct Recent {
     children: BTreeMap<i64, usize>,
 }
 impl Recent {
+    pub fn add_traffic(&mut self, ledger: &crate::performance::traffic::Ledger, evaluator: bool) {
+        for s in &ledger.recent {
+            let mut event = Event::default();
+            event.traffic[usize::from(!evaluator)] =
+                s.stats.scaled(1. / (s.to - s.from).max(1) as f64);
+            self.event(s.from, &event);
+            self.event(s.to, &event.negative());
+        }
+    }
+
     fn event(&mut self, at: i64, value: &Event) {
         self.events.entry(at).or_default().combine(value);
     }
@@ -84,10 +102,14 @@ impl Recent {
             current.combine(event);
         }
         let mut sums = [0.; 11];
+        let mut traffic: [crate::performance::traffic::Stats; 2] = Default::default();
         let mut invalid = [false; 5];
         let mut at = start;
         let mut integrate = |event: &Event, dt: i64| {
             if dt > 0 {
+                for (a, b) in traffic.iter_mut().zip(&event.traffic) {
+                    a.combine(&b.scaled(dt as f64));
+                }
                 for (a, b) in sums.iter_mut().zip(event.rates) {
                     *a += b * dt as f64;
                 }
@@ -102,6 +124,12 @@ impl Recent {
             at = next;
         }
         integrate(&current, end - at);
+        for value in &mut traffic {
+            value.samples = value.samples.max(0.);
+            for counter in value.categories.iter_mut().flatten() {
+                *counter = counter.max(0.);
+            }
+        }
         let workers = self
             .workers
             .each_ref()
@@ -114,7 +142,7 @@ impl Recent {
             .collect();
         let rate = (workers[1] > 0 && !invalid[4] && sums[9] > 0. && end > start)
             .then(|| sums[4].max(0.) / ((end - start) as f64 / 1000.));
-        json!({"rate":rate,"busy":values,"selection":[start,end],"worker_seconds":sums[10].max(0.),
+        json!({"database_traffic_selected":traffic,"rate":rate,"busy":values,"selection":[start,end],"worker_seconds":sums[10].max(0.),
             "reporting_workers":workers.iter().sum::<usize>(),
             "reporting_children":self.children.range(start+1..).map(|(_,n)|n).sum::<usize>()})
     }

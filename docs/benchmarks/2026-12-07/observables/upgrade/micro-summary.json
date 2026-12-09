@@ -1,0 +1,44 @@
+{
+  "nlo-os": {
+    "previous": {
+      "evaluation": 1.651106656,
+      "merge": 3.7635e-05,
+      "snapshot": 0.002000819,
+      "json": 0.000833524
+    },
+    "current": {
+      "evaluation": 1.628123314,
+      "merge": 3.66605e-05,
+      "snapshot": 0.001978348,
+      "json": 0.000837213
+    }
+  },
+  "large": {
+    "previous": {
+      "evaluation": 0.041598802,
+      "merge": 0.000724798,
+      "snapshot": 0.077336861,
+      "json": 0.026349389
+    },
+    "current": {
+      "evaluation": 0.025360195,
+      "merge": 0.000704068,
+      "snapshot": 0.067816401,
+      "json": 0.027327434
+    }
+  },
+  "dense": {
+    "previous": {
+      "evaluation": 0.464973047,
+      "merge": 5.948e-05,
+      "snapshot": 0.00481742,
+      "json": 0.001738568
+    },
+    "current": {
+      "evaluation": 0.169579092,
+      "merge": 5.64705e-05,
+      "snapshot": 0.004368758,
+      "json": 0.001736716
+    }
+  }
+}

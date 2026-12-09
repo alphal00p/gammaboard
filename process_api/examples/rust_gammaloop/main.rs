@@ -6,8 +6,7 @@ mod wire;
 
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, ValueEnum};
-use gammaboard::evaluation::observable_wire::{ENCODING, Encoder, ObservableResponse};
-use gammaboard::evaluation::{GammaLoopParams, ProcessOutput};
+use gammaboard::evaluation::GammaLoopParams;
 use gammaboard::{Domain, Evaluator, EvaluatorConfig};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -36,12 +35,10 @@ enum Reply {
     Initialized {
         ok: bool,
         metadata: Value,
-        observable_encodings: Vec<&'static str>,
         evaluation_protocol: &'static str,
         descriptor: gammaboard::EvaluatorDescriptor,
         evaluation_encodings: Vec<&'static str>,
     },
-    Evaluation(ObservableResponse),
     Selected(gammaboard::evaluation::wire::EvaluationResponse),
     Diagnostics {
         diagnostics: Value,
@@ -55,18 +52,13 @@ struct Initialize {
     role: String,
     #[serde(default)]
     domain: Option<Domain>,
-    #[serde(default)]
-    output: ProcessOutput,
     args: GammaLoopParams,
 }
 
 struct Worker {
     evaluator: Box<dyn Evaluator>,
-    output: ProcessOutput,
     domain: Domain,
     binary_enabled: bool,
-    encoder: Encoder,
-    schema_sent: bool,
     selected_encoder: gammaboard::evaluation::wire::Encoder,
 }
 
@@ -88,12 +80,6 @@ impl Worker {
         if let Some(domain) = &params.domain {
             domain.validate().map_err(anyhow::Error::msg)?;
         }
-        if let ProcessOutput::Values { components } = &params.output {
-            ensure!(
-                components == &["value"] || components == &["real", "imag"],
-                "GammaLoop output requires [value] or [real, imag] components"
-            );
-        }
         let evaluator = build(params.args)?;
         let domain = evaluator.domain();
         ensure!(
@@ -106,11 +92,8 @@ impl Worker {
         );
         Ok(Self {
             evaluator,
-            output: params.output,
             domain,
             binary_enabled,
-            encoder: Default::default(),
-            schema_sent: false,
             selected_encoder: Default::default(),
         })
     }
@@ -133,7 +116,6 @@ impl Worker {
                 || (self.binary_enabled && encoding == gammaboard::evaluation::wire::ENCODING),
             "unsupported evaluation encoding"
         );
-        fields.insert("components".into(), json!(outputs.components));
         let params: batch::EvalBatch = serde_json::from_value(params)?;
         let batch = params.decode(binary, &self.domain)?;
         let mut samples = Vec::new();
@@ -156,90 +138,6 @@ impl Worker {
         };
         Ok((Reply::Selected(response), bytes))
     }
-
-    fn evaluate(&mut self, params: Value, binary: &[u8]) -> Result<(Reply, Vec<u8>)> {
-        let params: batch::EvalBatch = serde_json::from_value(params)?;
-        let components = match &self.output {
-            ProcessOutput::Values { components } => components.clone(),
-            ProcessOutput::Gammaloop { .. } => vec!["real".into(), "imag".into()],
-        };
-        ensure!(
-            params.components == components,
-            "components differ from initialization"
-        );
-        let compact = match params.observable_encoding.as_deref() {
-            None => false,
-            Some(ENCODING)
-                if self.binary_enabled
-                    && matches!(self.output, ProcessOutput::Gammaloop { .. }) =>
-            {
-                true
-            }
-            Some(_) => anyhow::bail!("unsupported observable encoding"),
-        };
-        let batch = params.decode(binary, &self.domain)?;
-        let include_observables = matches!(self.output, ProcessOutput::Gammaloop { .. });
-        let mut values = Vec::with_capacity(batch.len() * components.len());
-        let mut observables = Vec::new();
-        let mut binary_output = Vec::new();
-        let mut emitted = 0;
-        let outputs = gammaboard::EvaluationRequest {
-            components: components.clone(),
-            observables: include_observables,
-            details: false,
-            diagnostics: false,
-        };
-        gammaboard::evaluate_requested(self.evaluator.as_mut(), &batch, &outputs, &mut |sample| {
-            emitted += 1;
-            if compact {
-                return self.encoder.append(
-                    &sample.values,
-                    sample.observables.as_ref().ok_or_else(|| {
-                        gammaboard::EngineError::eval("missing GammaLoop observable bundle")
-                    })?,
-                    &mut binary_output,
-                );
-            }
-            values.extend(sample.values);
-            if include_observables {
-                observables.push(sample.observables.ok_or_else(|| {
-                    gammaboard::EngineError::eval("missing GammaLoop observable bundle")
-                })?);
-            }
-            Ok(())
-        })?;
-        ensure!(emitted == batch.len(), "incorrect result sample count");
-        if compact {
-            let schema = (!self.schema_sent)
-                .then(|| self.encoder.schema().cloned())
-                .flatten();
-            self.schema_sent |= schema.is_some();
-            return Ok((
-                Reply::Evaluation(ObservableResponse {
-                    observable_encoding: Some(ENCODING.into()),
-                    observable_schema: schema,
-                    ..Default::default()
-                }),
-                binary_output,
-            ));
-        }
-        let result = Reply::Evaluation(ObservableResponse {
-            observables: include_observables.then_some(observables),
-            ..Default::default()
-        });
-        ensure!(
-            values.len() == batch.len() * components.len(),
-            "incorrect result size"
-        );
-        ensure!(
-            values.iter().all(|v| v.is_finite()),
-            "non-finite evaluation result"
-        );
-        Ok((
-            result,
-            values.into_iter().flat_map(f64::to_le_bytes).collect(),
-        ))
-    }
 }
 
 fn serve(writer: &mut impl Write, binary_enabled: bool) -> Result<()> {
@@ -256,20 +154,12 @@ fn serve(writer: &mut impl Write, binary_enabled: bool) -> Result<()> {
                         binary_enabled,
                     )?;
                     let metadata = initialized.evaluator.metadata();
-                    let observable_encodings = if binary_enabled
-                        && matches!(initialized.output, ProcessOutput::Gammaloop { .. })
-                    {
-                        vec![ENCODING]
-                    } else {
-                        vec![]
-                    };
                     let descriptor = initialized.evaluator.descriptor();
                     worker = Some(initialized);
                     Ok((
                         Reply::Initialized {
                             ok: true,
                             metadata,
-                            observable_encodings,
                             evaluation_protocol:
                                 gammaboard::evaluation::contract::EVALUATION_PROTOCOL,
                             descriptor,
@@ -286,10 +176,6 @@ fn serve(writer: &mut impl Write, binary_enabled: bool) -> Result<()> {
                     .as_mut()
                     .context("worker not initialized")?
                     .evaluate_selected(request.params, &request.binary),
-                "eval_batch" => worker
-                    .as_mut()
-                    .context("worker not initialized")?
-                    .evaluate(request.params, &request.binary),
                 "diagnostics" => Ok((
                     Reply::Diagnostics {
                         diagnostics: worker
@@ -342,11 +228,18 @@ fn main() -> Result<()> {
     let args = Args::parse();
     let mut writer = protocol_stdout()?;
     if let Some(path) = args.describe {
-        let evaluator = build(serde_json::from_slice(&std::fs::read(path)?)?)?;
+        let params: GammaLoopParams = serde_json::from_slice(&std::fs::read(path)?)?;
+        ensure!(
+            params.state_folder.is_absolute(),
+            "state_folder must be absolute"
+        );
+        let evaluator = EvaluatorConfig::Gammaloop { params };
+        let descriptor = evaluator.resolve_descriptor()?;
+        let metadata = evaluator.resolve_metadata()?;
         serde_json::to_writer_pretty(
             &mut writer,
             &json!({
-                "domain": evaluator.domain(), "metadata": evaluator.metadata(), "descriptor": evaluator.descriptor(), "evaluation_protocol": gammaboard::evaluation::contract::EVALUATION_PROTOCOL,
+                "domain": descriptor.domain, "metadata": metadata, "descriptor": descriptor, "evaluation_protocol": gammaboard::evaluation::contract::EVALUATION_PROTOCOL,
             }),
         )?;
         writeln!(writer)?;

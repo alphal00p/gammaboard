@@ -1,6 +1,8 @@
+import { databaseTrafficRows, trafficCategories, workerKey, workerLabel } from "./databaseTraffic";
 import SearchableSelect from "../common/SearchableSelect";
 import {
   Alert,
+  MenuItem,
   IconButton,
   TextField,
   Tooltip,
@@ -24,11 +26,12 @@ import {
 } from "@mui/material";
 import ChevronLeftIcon from "@mui/icons-material/ChevronLeft";
 import ChevronRightIcon from "@mui/icons-material/ChevronRight";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { apiUrl } from "../../services/api";
 import { asArray } from "../../utils/collections";
 import { estimatorLabel, formatCentralValueWithError, formatComparisonDecimal, formatScientific } from "../../utils/formatters";
 import DisclosureField from "../common/DisclosureField";
+import FieldDetails, { hasNumericPrecision } from "../common/FieldDetails";
 import { fieldHelp } from "./fieldHelp";
 import { formatF64Full } from "../../utils/formatters";
 import { EstimateValueBlock, renderStructuredValue } from "./BasicPanels";
@@ -43,7 +46,7 @@ import { readHistogramBundleSelectedValue, writeHistogramBundlePanelValue } from
 
 const requestHistogramBundleExport = async (payload, format, includeChildren) => {
   const source = payload?.export_source;
-  const response = await fetch(apiUrl(source ? "/histogram-bundle/campaign-export" : "/histogram-bundle/export"), {
+  const response = await fetch(apiUrl(source?.publication_id ? "/histogram-bundle/publication-export" : source ? "/histogram-bundle/campaign-export" : "/histogram-bundle/export"), {
     method: "POST",
     credentials: "include",
     headers: { "content-type": "application/json" },
@@ -156,6 +159,8 @@ const TablePanel = ({
 }) => {
   const uploadInputRef = useRef(null);
   const [sort, setSort] = useState(null);
+  const [trafficSelection, setTrafficSelection] = useState(null);
+  const [trafficCategory, setTrafficCategory] = useState("all");
   const [absolute, setAbsolute] = useState(false);
   const [exporting, setExporting] = useState(null);
   const [includeComparisons, setIncludeComparisons] = useState(false);
@@ -171,12 +176,19 @@ const TablePanel = ({
   const absoluteComponents = payload?.absolute_components;
   const activeData = absolute && absoluteComponents ? absoluteComponents : state;
   const columns = asArray(activeData?.columns);
-  const rows = asArray(activeData?.rows);
+  const databaseTraffic = payload?.traffic;
+  const trafficWorkers = databaseTraffic?.workers || [];
+  const trafficKeys = trafficWorkers.map(workerKey);
+  const rows = databaseTraffic ? databaseTrafficRows(databaseTraffic, trafficSelection, trafficCategory) : asArray(activeData?.rows);
+  const sortKey = (column) => absoluteComponents ? String(column).replace(/^abs /, "") : String(column);
+  const sortColumn = sort ? columns.findIndex((column) => sortKey(column) === sort.column) : -1;
   const displayRows = rows.map((row, rowIndex) => ({ row, rowIndex }));
-  if (payload?.sortable && sort) {
-    displayRows.sort((a, b) => compareTableValues(a.row[sort.column], b.row[sort.column], sort.direction));
+  if (payload?.sortable && sortColumn >= 0) {
+    displayRows.sort((a, b) => compareTableValues(a.row[sortColumn], b.row[sortColumn], sort.direction));
   }
   const isHistogramBundle = payload?.histograms && typeof payload.histograms === "object" && !Array.isArray(payload.histograms);
+  const optionKey = JSON.stringify(Object.entries(isHistogramBundle ? payload.histogram_catalog ?? payload.histograms : {}).map(([name,h]) => [name,h.title || name]));
+  const observableOptions = useMemo(() => JSON.parse(optionKey).map(([name,title]) => ({ name,title,label:observableLabel(name,title) })),[optionKey]);
   const actions = payload?.actions && typeof payload.actions === "object" ? payload.actions : {};
   const supportsBundleExport = actions.export === true || actions.export_json === true;
   const supportsBundleUpload = actions.upload_bundle === true;
@@ -189,7 +201,7 @@ const TablePanel = ({
       ? columns.findIndex((column) => String(column || "").toLowerCase() === String(rowAction.column || "").toLowerCase())
       : -1;
   const hasRows = columns.length > 0 && rows.length > 0;
-  if (!hasRows && !isHistogramBundle) return null;
+  if (!hasRows && !isHistogramBundle && !databaseTraffic) return null;
   const bundleNotes = [weightBasis, payload?.estimator_note, payload?.description, payload?.help?.text];
 
   const columnKeys = columns.map((column) =>
@@ -218,14 +230,11 @@ const TablePanel = ({
   const selectableRows = rowKeys.length === rows.length;
   const rowsSelectRuns = typeof onSelectRun === "function" && rowActionColumnIndex >= 0;
 
-  const observableOptions = Object.entries(isHistogramBundle ? payload.histograms : {}).map(([name, histogram]) => ({
-    name, title: histogram.title || name, label: observableLabel(name, histogram.title),
-  }));
   const requestedObservable = readHistogramBundleSelectedValue(state?.selected_value) ?? payload?.primary_histogram_name;
   const selectedObservable = observableOptions.find((option) => option.name === requestedObservable) ?? observableOptions[0] ?? null;
   const observableIndex = observableOptions.indexOf(selectedObservable);
   const selectObservable = (name) => state?.onValueChange?.(state.panel_id,
-    writeHistogramBundlePanelValue(state.selected_value, { selectedHistogram: name }), false);
+    writeHistogramBundlePanelValue(state.selected_value, { selectedHistogram: name }), Boolean(payload.histogram_catalog));
 
   const handleDownload = async (format) => {
     if (!isHistogramBundle || exporting) return;
@@ -266,7 +275,10 @@ const TablePanel = ({
     try {
       const { renderHistogramBundlePdf } = await import("./histogramPdf");
       if (request.signal.aborted) return false;
-      const blob = await renderHistogramBundlePdf({ payload, panelId: state.panel_id, value: state.selected_value,
+      const fullPayload = payload.histogram_catalog
+        ? JSON.parse((await requestHistogramBundleExport(payload, "json", false)).contents) : payload;
+      if (request.signal.aborted) return false;
+      const blob = await renderHistogramBundlePdf({ payload: fullPayload, panelId: state.panel_id, value: state.selected_value,
         uploadedBundles, includeComparisons, signal: request.signal,
         onProgress: (page, total) => setPdfProgress(`Rendering observable ${page} of ${total}…`),
       });
@@ -292,22 +304,18 @@ const TablePanel = ({
     else if (columnFormat === "scientific" && typeof value === "number") displayed = formatScientific(value, payload?.column_precision?.[columns[columnIndex]] ?? 6);
     else if (columnFormat === "comparison_decimal" && typeof value === "number") displayed = formatComparisonDecimal(value);
     else if (columnIndex === centralValueIndex && errorIndex >= 0) displayed = formatCentralValueWithError(value, row?.[errorIndex], "n/a");
-    const precise = typeof value === "number" && (!Number.isInteger(value)
+    const precise = typeof value === "number" && Number.isFinite(value) && (hasNumericPrecision(value)
       || (["scientific", "comparison_decimal"].includes(columnFormat) && Number(displayed) !== value));
     const numericStyle = typeof value === "number" ? { "& .field-value": { whiteSpace: "nowrap" } } : undefined;
     if (maxWeightPoints && columnKeys[columnIndex] === "max weighted value") {
       const point = row[columnKeys.indexOf("point")];
-      const legacyJacobian = row[columnKeys.findIndex((key) => ["top-level jacobian", "jacobian"].includes(key))];
-      const jacobian = point?.parameterization_jacobian ?? legacyJacobian;
+      const jacobian = point?.parameterization_jacobian;
       return <DisclosureField inline label="Max Weighted Value details" value={displayed} sx={numericStyle}>
         <Typography component="pre" variant="caption">{`Jacobian = ${formatF64Full(jacobian)}\nSampling weight = ${formatF64Full(point?.sampling_weight)}`}</Typography>
       </DisclosureField>;
     }
     return <DisclosureField inline label={`${columns[columnIndex]} details`} value={displayed} sx={numericStyle}>
-      {help || precise ? <>
-        {help && <Typography variant="body2" sx={{ mb: precise ? 1 : 0 }}>{help}</Typography>}
-        {precise && <Typography component="pre" variant="caption">{formatF64Full(value)}</Typography>}
-      </> : null}
+      {help || precise ? <FieldDetails help={help} value={value} precise={precise} /> : null}
     </DisclosureField>;
   };
 
@@ -319,16 +327,16 @@ const TablePanel = ({
                 {visibleColumnIndices.map((columnIndex) => (
                   <TableCell
                     key={`${columns[columnIndex]}-${columnIndex}`}
-                    sortDirection={payload?.sortable && sort?.column === columnIndex ? sort.direction : false}
+                    sortDirection={payload?.sortable && sortColumn === columnIndex ? sort.direction : false}
                     sx={{ fontWeight: 600, whiteSpace: "nowrap" }}
                   >
                     {payload?.sortable ? (
                       <TableSortLabel
-                        active={sort?.column === columnIndex}
-                        direction={sort?.column === columnIndex ? sort.direction : "desc"}
+                        active={sortColumn === columnIndex}
+                        direction={sortColumn === columnIndex ? sort.direction : "desc"}
                         onClick={() => setSort((previous) => ({
-                          column: columnIndex,
-                          direction: previous?.column === columnIndex && previous.direction === "desc" ? "asc" : "desc",
+                          column: sortKey(columns[columnIndex]),
+                          direction: previous?.column === sortKey(columns[columnIndex]) && previous.direction === "desc" ? "asc" : "desc",
                         }))}
                       >
                         {columns[columnIndex]}
@@ -418,7 +426,7 @@ const TablePanel = ({
       onExport={(format) => format === "pdf" ? handleDownloadPdf() : handleDownload(format)}>
       {(format, busy) => <>
         <Typography variant="body2" color="text.secondary">Exports all observables. {format === "pdf" ? "Plots use the current display settings." : "Data retains the original binning."}</Typography>
-        {payload?.export_source && format !== "pdf" && <>
+        {payload?.export_source && payload.export_source.kind !== "task" && format !== "pdf" && <>
           <FormControlLabel label="Include child observables" sx={{ m: 0 }}
             control={<Checkbox size="small" checked={includeChildren} disabled={busy}
               onChange={(event) => setIncludeChildren(event.target.checked)} />} />
@@ -437,8 +445,6 @@ const TablePanel = ({
         {payload?.coverage?.partial && <Typography variant="subtitle2" sx={{mb:1}}>Partial result — {payload.coverage.contributing?.length ?? 0}/{payload.coverage.total_children} children</Typography>}
         {isHistogramBundle && payload?.histograms?.[selectedObservable?.name]?.coverage?.partial && <Typography variant="body2" sx={{mb:1}}>Selected observable: partial result — {payload.histograms[selectedObservable.name].coverage.contributing_count}/{payload.histograms[selectedObservable.name].coverage.total_children} children</Typography>}
 
-        {!isHistogramBundle && weightBasis && <Typography variant="caption" color="text.secondary" sx={{ display: "block", mb: 1 }}>{weightBasis}</Typography>}
-        {!isHistogramBundle && payload?.estimator_note && <Typography variant="caption" color="text.secondary" sx={{ display: "block", mb: 1 }}>{payload.estimator_note}</Typography>}
         <PanelHeader title={title}>
           {!isHistogramBundle && <FigureExportActions baseName={state?.panel_id || title} payload={{ kind: "table", state: { ...state, columns, rows } }} imageFormat={null} />}
           {absoluteComponents ? (
@@ -447,8 +453,20 @@ const TablePanel = ({
               <Typography variant="caption">Means of |real| and |imag|, with their own errors. Variance contribution still refers to the signed campaign result.</Typography>
             </DisclosureField>
           ) : null}
-          {isHistogramBundle && <PanelInfo title={title} notes={bundleNotes} />}
+          <PanelInfo title={title} notes={bundleNotes} />
         </PanelHeader>
+        {databaseTraffic && <Stack direction="row" spacing={1} sx={{ mb: 1 }}>
+          {trafficWorkers.length > 0 && <SearchableSelect multiple disableCloseOnSelect limitTags={2} size="small" sx={{ flex: 1, minWidth: 240 }}
+            options={trafficKeys} value={trafficSelection === null ? trafficKeys : trafficSelection.filter(k => trafficKeys.includes(k))}
+            getOptionLabel={key => workerLabel(trafficWorkers.find(w => workerKey(w) === key) || { worker: key })}
+            onChange={(_, value) => setTrafficSelection(value)}
+            renderInput={params => <TextField {...params} label="Workers for traffic estimate" placeholder="Choose remote workers explicitly" />} />}
+          {trafficWorkers.length > 0 && <Button onClick={() => setTrafficSelection(null)}>All workers</Button>}
+          <TextField select size="small" label="Payload category" value={trafficCategory} onChange={e => setTrafficCategory(e.target.value)} sx={{ minWidth: 220 }}>
+            <MenuItem value="all">All payloads</MenuItem>
+            {trafficCategories.map((label, i) => <MenuItem key={label} value={String(i)}>{label}</MenuItem>)}
+          </TextField>
+        </Stack>}
         {supportsBundleUpload ? (
           <BundleUploadControls
             state={state}
@@ -460,14 +478,9 @@ const TablePanel = ({
             inputRef={uploadInputRef}
           >{bundleExports}</BundleUploadControls>
         ) : bundleExports && <Stack direction="row" spacing={1} alignItems="center" useFlexGap flexWrap="wrap" sx={{ mb: 1.5, justifyContent: "flex-end" }}>{bundleExports}</Stack>}
-        {!isHistogramBundle && payload?.description && <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>{payload.description}</Typography>}
-        {!isHistogramBundle && payload?.help && <DisclosureField section label={payload.help.title} sx={{ mb: 2 }}>
-          <Typography variant="body2" color="text.secondary" sx={{ whiteSpace: "pre-line" }}>{payload.help.text}</Typography>
-        </DisclosureField>}
         {omittedHistogramCount > 0 ? (
           <Alert severity="warning" sx={{ mb: 2 }}>
-            {omittedHistogramCount} incompatible {omittedHistogramCount === 1 ? "observable was" : "observables were"}
-            omitted from the combined result.
+            {`${omittedHistogramCount} incompatible ${omittedHistogramCount === 1 ? "observable was" : "observables were"} omitted from the combined result.`}
           </Alert>
         ) : null}
         {isHistogramBundle && observableOptions.length === 0 && omittedHistogramCount === 0 &&

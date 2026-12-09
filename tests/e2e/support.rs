@@ -445,7 +445,7 @@ persist_runtime_logs=true
     ) -> anyhow::Result<Option<JsonValue>> {
         let accumulator: Option<JsonValue> = sqlx::query_scalar(
             r#"
-            SELECT current_observable
+            SELECT read_publication(current_observable)
             FROM runs
             WHERE id = $1
             "#,
@@ -462,7 +462,7 @@ persist_runtime_logs=true
     ) -> anyhow::Result<Option<JsonValue>> {
         let checkpoint: Option<JsonValue> = sqlx::query_scalar(
             r#"
-            SELECT sampler_checkpoint
+            SELECT jsonb_set(sampler_checkpoint,'{observable_state}',read_publication(sampler_checkpoint->'observable_state'))
             FROM run_sampler_checkpoints
             WHERE run_id = $1
             "#,
@@ -581,7 +581,7 @@ persist_runtime_logs=true
 
         let persisted: JsonValue = sqlx::query_scalar(
             r#"
-            SELECT persisted_observable
+            SELECT read_publication(persisted_observable)
             FROM persisted_observable_snapshots
             WHERE run_id = $1
               AND task_id = $2

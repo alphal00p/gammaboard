@@ -91,7 +91,7 @@ decimal strings; browsers should use strings to preserve bigint precision.
 Campaign actions carry a `settings` object. `run_results` with `task` inspects a task.
 
 `run_export` requires `kind: "definition"` (returns `{toml}`) or `"results"`
-(returns a versioned archive). `run_import_results` accepts a format-2 `bundle`
+(returns a versioned archive). `run_import_results` accepts a format-4 `bundle`
 and optional `name`, creating a read-only run without evaluator execution.
 Uploads are limited to 64 MiB. Archives contain terminal-task definitions and
 latest snapshots, not restart state or complete history.

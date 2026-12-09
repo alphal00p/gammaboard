@@ -36,13 +36,6 @@ fn main() {
                             format!("expected evaluator role, got {}", params.role),
                         )));
                     }
-                    let protocol::EvaluatorOutput::Values { components } = &params.output;
-                    if components != &["value"] {
-                        return Err(serde_json::Error::io(std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            "rust ragged-domain evaluator example returns exactly one component",
-                        )));
-                    }
                     fixed_widths = Some(domain_fixed_widths(&params.domain));
                     evaluator = Some(BranchingDomainEvaluator::from_args(&params.args).map_err(
                         |error| {
@@ -52,7 +45,7 @@ fn main() {
                             ))
                         },
                     )?);
-                    Ok((serde_json::json!({ "ok": true }), Vec::new()))
+                    Ok((serde_json::json!({"ok":true,"evaluation_protocol":"gammaboard-evaluation-v3","evaluation_encodings":["json"],"descriptor":{"domain":params.domain,"components":["value"]}}),Vec::new()))
                 }) {
                     Ok(value) => Ok(value),
                     Err(error) => Err(error.to_string()),
@@ -61,7 +54,7 @@ fn main() {
             "diagnostics" if evaluator.is_some() => {
                 Ok((serde_json::json!({"diagnostics": {}}), Vec::new()))
             }
-            "eval_batch" => {
+            "evaluate" => {
                 let params: Result<EvalBatchParams, _> = serde_json::from_value(request.params);
                 match (evaluator.as_ref(), fixed_widths, params) {
                     (None, _, _) | (_, None, _) => Err("worker not initialized".to_string()),
@@ -83,11 +76,7 @@ fn main() {
                                         nr_samples,
                                     )
                                     .map(|values| {
-                                        let binary = values
-                                            .iter()
-                                            .flat_map(|value| value.to_le_bytes())
-                                            .collect();
-                                        (serde_json::json!({}), binary)
+                                        (serde_json::json!({"samples":values.iter().map(|value|serde_json::json!({"values":[value]})).collect::<Vec<_>>()}), Vec::new())
                                     })
                             },
                         )
@@ -122,6 +111,14 @@ fn decode_eval_batch(
     binary: &[u8],
     fixed_widths: (Option<usize>, Option<usize>),
 ) -> Result<DecodedBatch, String> {
+    if params.encoding != "json"
+        || params.outputs["components"] != serde_json::json!(["value"])
+        || ["observables", "details", "diagnostics"]
+            .iter()
+            .any(|key| params.outputs[key].as_bool().unwrap_or(false))
+    {
+        return Err("unsupported evaluation request".into());
+    }
     let discrete_offsets = resolve_offsets(
         params.xs_discrete_offsets,
         params.nr_samples,

@@ -4,6 +4,83 @@ use serde_json::Value;
 use std::fmt::Write;
 
 #[derive(serde::Deserialize)]
+pub(super) struct PublicationExportRequest {
+    run_id: i32,
+    task_id: String,
+    publication_id: String,
+    format: String,
+    #[serde(default)]
+    include_children: bool,
+}
+
+pub(super) async fn export_publication(
+    axum::extract::State(state): axum::extract::State<super::AppState>,
+    axum::Json(request): axum::Json<PublicationExportRequest>,
+) -> Result<axum::Json<Value>, ApiError> {
+    let task = request
+        .task_id
+        .parse::<i64>()
+        .map_err(|_| ApiError::BadRequest("invalid task id".into()))?;
+    let publication = request
+        .publication_id
+        .parse::<i64>()
+        .map_err(|_| ApiError::BadRequest("invalid publication id".into()))?;
+    let mut tx = state
+        .store
+        .pool()
+        .begin()
+        .await
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    let data:Option<Value>=sqlx::query_scalar("SELECT expand_publication_fields(body,id) FROM task_publications WHERE id=$1 AND run_id=$2 AND task_id=$3")
+        .bind(publication).bind(request.run_id).bind(task).fetch_optional(&mut *tx).await.map_err(|e|ApiError::Internal(e.to_string()))?;
+    let data = data
+        .ok_or_else(|| ApiError::NotFound("observable source expired; refresh the view".into()))?;
+    let mut bundle = if let Some(bundle) = data.get("observables") {
+        bundle.clone()
+    } else {
+        let accumulator = crate::evaluation::AccumulatorState::from_json(&data)
+            .map_err(|e| ApiError::Internal(e.to_string()))?;
+        crate::services::results::observable_payload(&accumulator)
+            .ok_or_else(|| ApiError::NotFound("observable result unavailable".into()))?
+    };
+    if request.include_children {
+        let sources = data["child_sources"].as_array().ok_or_else(|| {
+            ApiError::BadRequest("publication has no campaign child sources".into())
+        })?;
+        let mut exported = Vec::new();
+        for source in sources {
+            let reference: crate::core::ResultSourceRef =
+                serde_json::from_value(source["source"].clone())
+                    .map_err(|e| ApiError::Internal(e.to_string()))?;
+            let value = crate::stores::campaign_resources::source::load_exact(&mut tx, &reference)
+                .await
+                .map_err(|e| ApiError::Internal(e.to_string()))?
+                .ok_or_else(|| {
+                    ApiError::NotFound(
+                        "a captured child source was removed; refresh the campaign".into(),
+                    )
+                })?;
+            if let Some(value) = crate::services::results::observable_payload(&value) {
+                exported.push(serde_json::json!({"name":source["name"],"coefficient":source["coefficient"],"source":reference,"bundle":value}));
+            }
+        }
+        bundle["children"] = serde_json::json!(exported);
+    }
+    tx.commit()
+        .await
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    super::export_histogram_bundle(axum::Json(super::HistogramBundleExportRequest {
+        payload: bundle,
+        format: request.format,
+    }))
+    .await
+}
+
+#[derive(serde::Deserialize)]
 pub(super) struct CampaignExportRequest {
     run_id: i32,
     task_id: String,
@@ -20,107 +97,40 @@ pub(super) async fn export_campaign(
         .task_id
         .parse::<i64>()
         .map_err(|_| ApiError::BadRequest("invalid task id".into()))?;
-    let task = super::load_run_task(&state.store, request.run_id, task_id).await?;
-    let crate::core::RunTaskSpec::IntegrationCampaign { children, .. } = &task.task else {
-        return Err(ApiError::BadRequest(
-            "This task is not an integration campaign".into(),
-        ));
-    };
-    let runs = crate::runners::controller_child::load_controller_children(
-        &state.store,
+    let publication = crate::stores::campaign_resources::observables::latest(
+        state.store.pool(),
         request.run_id,
-        &task,
+        task_id,
     )
-    .await?;
-    // Read each published accumulator once. Both aggregate and optional child
-    // exports are constructed from these same snapshots, without persisting copies.
-    let mut inputs = Vec::with_capacity(children.len());
-    let mut exported_children = Vec::new();
-    for child in children {
-        let Some(run) = runs.get(&child.name) else {
-            inputs.push((child.name.as_str(), child.coefficient, None));
-            continue;
-        };
-        let (published, _, _) =
-            crate::runners::controller_child::load_published_child_result(&state.store, *run)
-                .await?;
-        if request.include_children
-            && let Some(bundle) = published
-                .accumulator
-                .as_ref()
-                .and_then(crate::services::results::observable_payload)
-        {
-            exported_children.push(serde_json::json!({"name":child.name,"coefficient":child.coefficient,"source":published.source,"bundle":bundle}));
-        }
-        inputs.push((
-            child.name.as_str(),
-            child.coefficient,
-            published.accumulator,
-        ));
-    }
-    let references = inputs
-        .iter()
-        .map(|(name, coefficient, accumulator)| (*name, *coefficient, accumulator.as_ref()))
-        .collect::<Vec<_>>();
-    let observables = crate::services::results::combine_independent_observables(&references)
-        .ok_or_else(|| {
-            ApiError::BadRequest("Children do not yet have usable observable bundles".into())
-        })?;
-    // An absent bundle must not prevent exporting the available child bundles.
-    exported_children.retain(|child| {
-        observables["coverage"]["contributing"]
-            .as_array()
-            .is_some_and(|names| names.contains(&child["name"]))
-    });
-    let result =
-        serde_json::json!({"observables": observables, "observable_children": exported_children});
-    let format = request.format.trim().to_ascii_lowercase();
-    let payload = prepare_campaign_export(&result, request.include_children, &format)?;
-    super::export_histogram_bundle(axum::Json(super::HistogramBundleExportRequest {
-        payload,
-        format,
-    }))
+    .await
+    .map_err(|e| ApiError::Internal(e.to_string()))?
+    .ok_or_else(|| {
+        ApiError::BadRequest("Children do not yet have usable observable bundles".into())
+    })?;
+    export_publication(
+        axum::extract::State(state),
+        axum::Json(PublicationExportRequest {
+            run_id: request.run_id,
+            task_id: request.task_id,
+            publication_id: publication.to_string(),
+            format: request.format,
+            include_children: request.include_children,
+        }),
+    )
     .await
 }
 
+#[cfg(test)]
 fn prepare_campaign_export(
     result: &Value,
     include_children: bool,
-    format: &str,
+    _format: &str,
 ) -> Result<Value, ApiError> {
     let mut bundle = result
         .get("observables")
         .filter(|value| value.get("histograms").is_some())
         .cloned()
         .ok_or_else(|| ApiError::BadRequest("This result has no campaign observables".into()))?;
-    let unavailable_errors = bundle["histograms"].as_object().is_some_and(|histograms| {
-        histograms.values().any(|histogram| {
-            histogram["bins"].as_array().is_some_and(|bins| {
-                bins.iter()
-                    .chain(
-                        ["underflow_bin", "overflow_bin"]
-                            .into_iter()
-                            .filter_map(|key| histogram.get(key)),
-                    )
-                    .any(|bin| bin.get("error").is_none_or(Value::is_null))
-            })
-        })
-    });
-    // Normalized JSON can preserve unavailable errors. Do not manufacture raw
-    // moments (or zero errors) until all uncertainties can be represented.
-    if format == "json" && !unavailable_errors {
-        let histograms = bundle["histograms"]
-            .as_object_mut()
-            .ok_or_else(|| ApiError::BadRequest("invalid histogram bundle".into()))?;
-        for (name, histogram) in histograms {
-            *histogram = derived_histogram(name, histogram)?;
-        }
-        bundle["statistics_kind"] = serde_json::json!("derived_moments");
-        bundle["estimator_note"] = serde_json::json!(
-            "Independent child contributions combined with campaign coefficients. Bin moments encode the combined estimates and are not pooled raw samples; do not use them to resume sampling or merge with ordinary accumulators."
-        );
-    }
-
     if include_children {
         let children = result["observable_children"]
             .as_array()
@@ -131,89 +141,6 @@ fn prepare_campaign_export(
         bundle["children"] = Value::Array(children.clone());
     }
     Ok(bundle)
-}
-
-fn derived_histogram(name: &str, original: &Value) -> Result<Value, ApiError> {
-    let invalid = |reason: &str| {
-        ApiError::BadRequest(format!(
-            "Cannot encode aggregate histogram '{name}' as GammaLoop JSON: {reason}. HwU retains the values and errors directly."
-        ))
-    };
-    let n = original["sample_count"]
-        .as_u64()
-        .filter(|n| *n > 0)
-        .ok_or_else(|| invalid("missing positive sample count"))? as f64;
-    let mut histogram = original.clone();
-    let convert_bin = |bin: &mut Value| -> Result<(), ApiError> {
-        let value = bin["value"]
-            .as_f64()
-            .filter(|v| v.is_finite())
-            .ok_or_else(|| invalid("missing finite value"))?;
-        let error = bin["error"]
-            .as_f64()
-            .filter(|e| e.is_finite() && *e >= 0.0)
-            .ok_or_else(|| invalid("missing finite nonnegative error"))?;
-        for key in ["entry_count", "mitigated_fill_count"] {
-            if bin[key].as_u64().is_none() {
-                return Err(invalid("raw entry counters unavailable"));
-            }
-        }
-        let sum = n * value;
-        // Use the same floating-point centering expression as GammaLoop's reader.
-        let centered = sum * sum / n;
-        let second = centered + n * (n - 1.0) * error * error;
-        let decoded_error = if n > 1.0 {
-            ((second - centered).max(0.0) / (n * (n - 1.0))).sqrt()
-        } else {
-            0.0
-        };
-        let close = |a: f64, b: f64, tolerance: f64| {
-            a.is_finite()
-                && b.is_finite()
-                && (a == b || (a - b).abs() <= tolerance * a.abs().max(b.abs()))
-        };
-        if !sum.is_finite()
-            || !second.is_finite()
-            || !close(sum / n, value, 1e-12)
-            || !close(decoded_error, error, 1e-6)
-        {
-            return Err(invalid(
-                "derived moments cannot reproduce the uncertainty at float64 precision",
-            ));
-        }
-        let object = bin.as_object_mut().ok_or_else(|| invalid("invalid bin"))?;
-        object.insert("sum_weights".into(), serde_json::json!(sum));
-        object.insert("sum_weights_squared".into(), serde_json::json!(second));
-        for key in ["start", "stop", "value", "error"] {
-            object.remove(key);
-        }
-        for key in ["x_min", "x_max", "bin_id", "label"] {
-            object.entry(key).or_insert(Value::Null);
-        }
-        Ok(())
-    };
-    for bin in histogram["bins"]
-        .as_array_mut()
-        .ok_or_else(|| invalid("missing bins"))?
-    {
-        convert_bin(bin)?;
-    }
-    for key in ["underflow_bin", "overflow_bin"] {
-        convert_bin(&mut histogram[key])?;
-    }
-    for key in [
-        "in_range_entry_count",
-        "nan_value_count",
-        "mitigated_pair_count",
-    ] {
-        if histogram["statistics"][key].as_u64().is_none() {
-            return Err(invalid("raw diagnostic counters unavailable"));
-        }
-    }
-    #[cfg(feature = "gammaloop")]
-    serde_json::from_value::<crate::evaluation::observables::HistogramSnapshot>(histogram.clone())
-        .map_err(|err| invalid(&format!("{err}")))?;
-    Ok(histogram)
 }
 
 /// Campaign results already contain estimates. Export these directly, without
@@ -272,8 +199,17 @@ pub(super) fn write_hwu(bundle: &Value) -> Result<String, ApiError> {
         .unwrap();
         for (index, bin) in bins.iter().enumerate() {
             let number = |key: &str| {
-                bin[key]
-                    .as_f64()
+                bin.get(key)
+                    .and_then(Value::as_f64)
+                    .or_else(|| match key {
+                        "start" => bin["x_min"]
+                            .as_f64()
+                            .or_else(|| bin["bin_id"].as_i64().map(|v| v as f64 - 0.5)),
+                        "stop" => bin["x_max"]
+                            .as_f64()
+                            .or_else(|| bin["bin_id"].as_i64().map(|v| v as f64 + 0.5)),
+                        _ => None,
+                    })
                     .filter(|value| value.is_finite())
                     .ok_or_else(|| {
                         ApiError::BadRequest(format!(
@@ -434,7 +370,7 @@ mod tests {
         assert!(write_hwu(&bundle).is_err());
     }
 
-    #[cfg(feature = "gammaloop")]
+    #[cfg(feature = "symbolica")]
     fn example_campaign() -> Value {
         use crate::evaluation::observables::{
             HistogramAccumulatorState, ObservablePhase, ObservableValueTransform,
@@ -442,16 +378,20 @@ mod tests {
         use crate::evaluation::{AccumulatorState, accumulator::GammaLoopAccumulatorState};
         let make = |samples: &[f64]| {
             let mut histogram = HistogramAccumulatorState::continuous(
-                "Energy".into(),
-                "LO".into(),
-                ObservablePhase::Real,
-                ObservableValueTransform::Identity,
-                0.0,
-                2.0,
-                false,
-                false,
-                2,
-            );
+                feynkit_observables::ContinuousHistogramConfig {
+                    title: "Energy".into(),
+                    type_description: "LO".into(),
+                    phase: ObservablePhase::Real,
+                    value_transform: ObservableValueTransform::Identity,
+                    x_min: 0.0,
+                    x_max: 2.0,
+                    log_x_axis: false,
+                    log_y_axis: false,
+                    include_upper_edge: false,
+                    n_bins: 2,
+                },
+            )
+            .unwrap();
             for weight in samples {
                 histogram
                     .fill_continuous_sample(&[
@@ -468,7 +408,7 @@ mod tests {
                 .bundle
                 .histograms
                 .insert("energy".into(), histogram.snapshot());
-            AccumulatorState::Gammaloop(state)
+            AccumulatorState::Gammaloop(Box::new(state))
         };
         let mut left = make(&[1.0, 3.0]);
         let mut right = make(&[2.0, 4.0, 6.0]);
@@ -486,8 +426,25 @@ mod tests {
                 .insert("different_bins".into(), original);
         }
         if let AccumulatorState::Gammaloop(state) = &mut right {
-            let mut incompatible = state.bundle.histograms["energy"].clone();
-            incompatible.bins[0].x_max = Some(0.75);
+            let mut different = HistogramAccumulatorState::continuous(
+                feynkit_observables::ContinuousHistogramConfig {
+                    title: "Energy".into(),
+                    type_description: "LO".into(),
+                    phase: ObservablePhase::Real,
+                    value_transform: ObservableValueTransform::Identity,
+                    x_min: 0.,
+                    x_max: 3.,
+                    log_x_axis: false,
+                    log_y_axis: false,
+                    include_upper_edge: false,
+                    n_bins: 3,
+                },
+            )
+            .unwrap();
+            for weight in [2., 4., 6.] {
+                different.fill_continuous_sample(&[(0.5, weight)]).unwrap();
+            }
+            let incompatible = different.snapshot();
             state
                 .bundle
                 .histograms
@@ -505,37 +462,26 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg(feature = "gammaloop")]
-    async fn derived_campaign_json_roundtrips_through_gammaloop_and_children_are_optional() {
+    #[cfg(feature = "symbolica")]
+    async fn campaign_json_preserves_estimates_and_children_are_optional() {
         use crate::evaluation::observables::ObservableSnapshotBundle;
         let result = example_campaign();
         let aggregate = prepare_campaign_export(&result, false, "json").unwrap();
         assert!(aggregate.get("children").is_none());
-        assert_eq!(aggregate["statistics_kind"], "derived_moments");
+        assert_eq!(aggregate["statistics_kind"], "independent_estimates");
         assert_eq!(
             aggregate["omitted_incompatible_histograms"],
             json!(["different_bins"])
         );
-        let decoded: ObservableSnapshotBundle = serde_json::from_value(aggregate.clone()).unwrap();
-        assert_eq!(decoded.histograms.len(), 2);
-        let histogram = &decoded.histograms["energy"];
-        assert_eq!(histogram.sample_count, 5);
-        assert_eq!(histogram.bins[0].entry_count, 5);
-        assert_eq!(histogram.statistics.in_range_entry_count, 10);
-        assert!((histogram.bins[0].average(5) - 2.0).abs() < 1e-12);
-        assert!((histogram.bins[0].error(5).powi(2) - (4.0 + 1.0 / 3.0)).abs() < 1e-12);
-        for (bin, normalized) in histogram.bins.iter().zip(
-            result["observables"]["histograms"]["energy"]["bins"]
-                .as_array()
-                .unwrap(),
-        ) {
-            assert!((bin.average(5) - normalized["value"].as_f64().unwrap()).abs() < 1e-12);
-            assert!((bin.error(5) - normalized["error"].as_f64().unwrap()).abs() < 1e-12);
-        }
-        assert_eq!(histogram.underflow_bin.entry_count, 5);
-        assert_eq!(histogram.overflow_bin.entry_count, 5);
-        assert!((histogram.underflow_bin.average(5) - 4.0).abs() < 1e-12);
-        assert!((histogram.overflow_bin.average(5) - 6.0).abs() < 1e-12);
+        assert!(serde_json::from_value::<ObservableSnapshotBundle>(aggregate.clone()).is_err());
+        let histogram = &aggregate["histograms"]["energy"];
+        assert_eq!(histogram["bins"][0]["value"], 2.0);
+        assert!(
+            (histogram["bins"][0]["error"].as_f64().unwrap().powi(2) - (4.0 + 1.0 / 3.0)).abs()
+                < 1e-12
+        );
+        assert_eq!(histogram["underflow_bin"]["value"], 4.0);
+        assert_eq!(histogram["overflow_bin"]["value"], 6.0);
         let full = prepare_campaign_export(&result, true, "json").unwrap();
         assert_eq!(full["histograms"], aggregate["histograms"]);
         assert_eq!(full["children"], result["observable_children"]);
@@ -565,14 +511,18 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "gammaloop")]
-    fn derived_export_rejects_lost_errors_and_overflow_but_hwu_still_works() {
+    #[cfg(feature = "symbolica")]
+    fn estimate_export_preserves_tiny_errors_without_synthesizing_moments() {
         for (value, error) in [(1.0, 1e-100), (1e308, 1.0)] {
             let mut result = example_campaign();
             let bin = &mut result["observables"]["histograms"]["energy"]["bins"][0];
             bin["value"] = json!(value);
             bin["error"] = json!(error);
-            assert!(prepare_campaign_export(&result, false, "json").is_err());
+            assert_eq!(
+                prepare_campaign_export(&result, false, "json").unwrap()["histograms"]["energy"]["bins"]
+                    [0],
+                result["observables"]["histograms"]["energy"]["bins"][0]
+            );
             assert!(write_hwu(&prepare_campaign_export(&result, false, "hwu").unwrap()).is_ok());
         }
         let mut result = example_campaign();
@@ -581,44 +531,16 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "gammaloop")]
-    fn derived_discrete_bins_and_small_sample_counts_preserve_their_meaning() {
-        use crate::evaluation::observables::{HistogramSnapshot, HistogramSnapshotKind};
-        let mut histogram = example_campaign()["observables"]["histograms"]["energy"].clone();
+    #[cfg(feature = "symbolica")]
+    fn discrete_estimate_export_keeps_labels_and_unknown_errors() {
+        let mut result = example_campaign();
+        let histogram = &mut result["observables"]["histograms"]["energy"];
         histogram["kind"] = json!("discrete");
-        histogram["x_min"] = Value::Null;
-        histogram["x_max"] = Value::Null;
-        histogram["discrete_min_bin_id"] = json!(-2);
-        for (index, bin) in histogram["bins"]
-            .as_array_mut()
-            .unwrap()
-            .iter_mut()
-            .enumerate()
-        {
-            bin["x_min"] = Value::Null;
-            bin["x_max"] = Value::Null;
-            bin["bin_id"] = json!(index as i64 - 2);
-            bin["label"] = json!(format!("channel {index}"));
-        }
-        let derived = derived_histogram("discrete", &histogram).unwrap();
-        let decoded: HistogramSnapshot = serde_json::from_value(derived).unwrap();
-        assert_eq!(decoded.kind, HistogramSnapshotKind::Discrete);
-        assert_eq!(decoded.bins[0].bin_id, Some(-2));
-        assert_eq!(decoded.bins[1].label.as_deref(), Some("channel 1"));
-        assert_eq!(decoded.bins[0].average(5), 2.0);
-        histogram["sample_count"] = json!(0);
-        assert!(derived_histogram("empty", &histogram).is_err());
-        histogram["sample_count"] = json!(1);
-        assert!(derived_histogram("one", &histogram).is_err());
-        for bin in histogram["bins"].as_array_mut().unwrap() {
-            bin["error"] = json!(0.0);
-        }
-        histogram["underflow_bin"]["error"] = json!(0.0);
-        histogram["overflow_bin"]["error"] = json!(0.0);
-        let decoded: HistogramSnapshot =
-            serde_json::from_value(derived_histogram("one", &histogram).unwrap()).unwrap();
-        assert_eq!(decoded.bins[0].average(1), 2.0);
-        assert_eq!(decoded.bins[0].error(1), 0.0);
+        histogram["bins"][0]["bin_id"] = json!(-2);
+        histogram["bins"][0]["label"] = json!("channel 0");
+        histogram["bins"][0]["error"] = Value::Null;
+        let output = prepare_campaign_export(&result, false, "json").unwrap();
+        assert_eq!(output["histograms"], result["observables"]["histograms"]);
     }
 }
 

@@ -139,7 +139,6 @@ pub async fn database(instance: &Instance, args: DbArgs) -> Result<()> {
                 if socket.is_dir() && fs::read_dir(socket)?.next().is_none() {
                     fs::remove_dir(socket)?;
                 }
-                archive_export_state(instance)?;
                 shared::print_json(
                     &serde_json::json!({"purged":instance.runtime.local_postgres.data_dir}),
                 );
@@ -184,10 +183,6 @@ pub async fn database(instance: &Instance, args: DbArgs) -> Result<()> {
                     url,
                 )?;
             }
-            let replaces_data = matches!(
-                &operation,
-                DbCommand::Delete { .. } | DbCommand::Reset { .. } | DbCommand::Restore { .. }
-            );
             let result: Result<()> = async {
                 target.set_path("postgres");
                 let mut admin=sqlx::PgConnection::connect(target.as_str()).await?;
@@ -217,25 +212,8 @@ pub async fn database(instance: &Instance, args: DbArgs) -> Result<()> {
                 gammaboard::local_db::stop_instance_database(&instance.runtime.local_postgres)?;
             }
             result?;
-            if replaces_data {
-                archive_export_state(instance)?;
-            }
             shared::print_json(&serde_json::json!({"success":true,"database":name}));
             Ok(())
         }
     }
-}
-
-fn archive_export_state(instance: &Instance) -> Result<()> {
-    let state = instance.paths.state_dir.join("state.json");
-    if state.exists() {
-        fs::rename(
-            &state,
-            instance
-                .paths
-                .state_dir
-                .join(format!("state-before-reset-{}.json", uuid::Uuid::new_v4())),
-        )?;
-    }
-    Ok(())
 }

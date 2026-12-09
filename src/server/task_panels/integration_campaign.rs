@@ -23,9 +23,11 @@ pub(super) fn projectors() -> Vec<TaskPanelProjector> {
 pub(super) fn projectors_for_workers(
     workers: &[crate::core::RegisteredNode],
     publishing_core_hours: BTreeMap<i32, f64>,
+    child_targets: BTreeMap<i32, crate::core::target::RunTarget>,
 ) -> Vec<TaskPanelProjector> {
     let mut runtime = CampaignRuntime::from_live_nodes(workers);
     runtime.publishing_core_hours = publishing_core_hours;
+    runtime.child_targets = child_targets;
     projectors_with_workers(Some(runtime))
 }
 
@@ -34,6 +36,7 @@ struct CampaignRuntime {
     desired_samplers: BTreeSet<i32>,
     active_samplers: BTreeSet<i32>,
     publishing_core_hours: BTreeMap<i32, f64>,
+    child_targets: BTreeMap<i32, crate::core::target::RunTarget>,
 }
 
 impl CampaignRuntime {
@@ -54,6 +57,7 @@ impl CampaignRuntime {
                 .filter_map(|node| sampler_run(node.current_assignment.as_ref()))
                 .collect(),
             publishing_core_hours: BTreeMap::new(),
+            child_targets: BTreeMap::new(),
         }
     }
 
@@ -83,9 +87,85 @@ fn projectors_with_workers(workers: Option<CampaignRuntime>) -> Vec<TaskPanelPro
             campaign_max_samples,
         ),
         summary_projector(),
+        sampling_history_projector("campaign_mean_history", "Campaign component means", 0),
+        sampling_history_projector("campaign_rsd_history", "Campaign RSD", 1),
+        sampling_history_projector(
+            "campaign_ess_history",
+            "Campaign training ESS (sample-weighted)",
+            2,
+        ),
         children_projector(workers),
         histograms_projector(),
     ]
+}
+
+fn sampling_history_projector(
+    id: &'static str,
+    label: &'static str,
+    metric: u8,
+) -> TaskPanelProjector {
+    panel_projector_with_source(
+        sized_panel_spec(
+            id,
+            label,
+            PanelKind::MultiTimeseries,
+            PanelHistoryMode::Append,
+            PanelWidth::Full,
+        ),
+        TaskPanelCurrentSourcePolicy::PersistedAlways,
+        move |ctx| {
+            Ok(ctx
+                .source
+                .persisted()
+                .and_then(|v| sampling_history_panel(v, id, metric)))
+        },
+        move |ctx| {
+            Ok(sampling_history_panel(
+                &ctx.snapshot.persisted_output,
+                id,
+                metric,
+            ))
+        },
+    )
+}
+
+fn sampling_history_panel(
+    value: &JsonValue,
+    id: &str,
+    metric: u8,
+) -> Option<crate::server::panels::PanelState> {
+    use crate::evaluation::accumulator::SamplingStatistics;
+    use crate::server::panels::{PlotPoint, PlotSeries, PlotXAxis, multi_timeseries_panel};
+    let s: SamplingStatistics =
+        serde_json::from_value(value.get("sampling_statistics")?.clone()).ok()?;
+    if s.samples < crate::runners::queue::MIN_BATCH_SIZE as i64 {
+        return None;
+    }
+    let make = |name: &str, y: f64, error| PlotSeries {
+        id: name.into(),
+        label: name.into(),
+        color: None,
+        smooth: Some(false),
+        points: vec![PlotPoint::timeseries(s.samples as f64, y, error)],
+    };
+    let series = if metric == 2 {
+        vec![make("Training ESS", s.ess()?, s.ess_stderr())]
+    } else {
+        s.components
+            .iter()
+            .filter_map(|(name, c)| {
+                if metric == 0 {
+                    c.mean
+                        .is_finite()
+                        .then(|| make(name, c.mean, c.variance.map(f64::sqrt)))
+                } else {
+                    Some(make(name, c.rsd(s.samples)?, c.rsd_stderr(s.samples)))
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    (!series.is_empty())
+        .then(|| multi_timeseries_panel(id, series).with_x_axis(PlotXAxis::CompletedSamples))
 }
 
 fn histograms_projector() -> TaskPanelProjector {
@@ -278,6 +358,11 @@ fn summary_projector() -> TaskPanelProjector {
                     ),
                 ]);
             }
+            entries.push(key_value(
+                "campaign_statistics",
+                "Sampling diagnostics",
+                "Independent child estimates",
+            ));
             Ok(Some(key_value_panel(SUMMARY_ID, entries)))
         },
         |_ctx| Ok(None),
@@ -308,7 +393,7 @@ fn children_projector(workers: Option<CampaignRuntime>) -> TaskPanelProjector {
             let total_variance = children
                 .iter()
                 .try_fold(0.0, |sum, child| Some(sum + child_variance(child)?));
-            let rows = children
+            let mut rows = children
                 .iter()
                 .map(|child| {
                     child_row(
@@ -321,7 +406,7 @@ fn children_projector(workers: Option<CampaignRuntime>) -> TaskPanelProjector {
                     )
                 })
                 .collect::<Vec<_>>();
-            let columns = child_columns(&result_keys, false);
+            let mut columns = child_columns(&result_keys, false);
             let absolute_columns = child_columns(&result_keys, true);
             let absolute_rows = children
                 .iter()
@@ -351,6 +436,34 @@ fn children_projector(workers: Option<CampaignRuntime>) -> TaskPanelProjector {
                 }
             }
             formats.insert("var ctrb (%)".into(), json!("comparison_decimal"));
+            if let Some(runtime) = &workers {
+                // Insert after each signed component; absolute moments have no
+                // corresponding signed-integral target and keep their own columns.
+                for (index, key) in result_keys.iter().enumerate().rev() {
+                    if key.0 != crate::core::AccumulatorMetricName::Mean {
+                        continue;
+                    }
+                    let targets: Vec<_> = children
+                        .iter()
+                        .map(|child| {
+                            runtime
+                                .child_targets
+                                .get(&child.child.child_run_id?)?
+                                .integrand_component(key.1.as_deref().unwrap_or("value"))
+                        })
+                        .collect();
+                    if targets.iter().all(Option::is_none) {
+                        continue;
+                    }
+                    let label = format!("{} pull (σ)", result_key_label(key, result_keys.len()));
+                    let column = 6 + 3 * index;
+                    columns.insert(column, label.clone());
+                    formats.insert(label, json!("comparison_decimal"));
+                    for ((row, child), target) in rows.iter_mut().zip(children).zip(targets) {
+                        row.insert(column, json!(child_pull(child, key, target)));
+                    }
+                }
+            }
             payload["column_formats"] = json!(formats);
             payload["column_precision"] = json!(precision);
             if result_keys
@@ -379,6 +492,20 @@ fn children_projector(workers: Option<CampaignRuntime>) -> TaskPanelProjector {
 }
 
 type ResultKey = (crate::core::AccumulatorMetricName, Option<String>);
+
+fn child_pull(
+    child: &crate::core::IntegrationCampaignChildOutput,
+    key: &ResultKey,
+    target: Option<crate::core::target::TargetComponent>,
+) -> Option<f64> {
+    let target = target?;
+    let result = measurement_results(&child.child)?
+        .iter()
+        .find(|result| result.name == key.0 && result.component == key.1)?;
+    let error = result.uncertainty?.hypot(target.error);
+    let pull = (result.value - target.value) / error;
+    (error > 0.0 && error.is_finite() && pull.is_finite()).then_some(pull)
+}
 
 fn child_columns(result_keys: &[ResultKey], absolute: bool) -> Vec<String> {
     let mut columns = ["name", "status", "run"].map(str::to_string).to_vec();
@@ -544,6 +671,58 @@ fn child_row(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn campaign_progression_projects_components_rsd_ess_and_optional_bands() {
+        use crate::evaluation::accumulator::{ComponentStatistics, SamplingStatistics};
+        use crate::server::panels::{PanelState, PlotXAxis};
+        use crate::{Point, ScalarAccumulatorState, core::AccumulatorMomentConfig};
+        let mut s = ScalarAccumulatorState::from_config(None, AccumulatorMomentConfig::MaxOrder4);
+        for i in 0..64 {
+            s.add_sample([1., 2., 4., 6.][i % 4], &Point::new(vec![], vec![], 1.))
+                .unwrap();
+        }
+        let stats = SamplingStatistics {
+            samples: 64,
+            contributors: 1,
+            components: [("real".into(), ComponentStatistics::from_scalar(&s))].into(),
+            effective_samples: Some(64. * s.ess()),
+            effective_samples_variance: s.ess_stderr().map(|v| (64. * v).powi(2)),
+        };
+        for (metric, expected) in [(0, s.mean()), (1, s.rsd()), (2, s.ess())] {
+            let value = serde_json::json!({"sampling_statistics":stats});
+            let PanelState::MultiTimeseries { series, x_axis, .. } =
+                super::sampling_history_panel(&value, "test", metric).unwrap()
+            else {
+                panic!("plot");
+            };
+            assert!(matches!(x_axis, PlotXAxis::CompletedSamples));
+            assert_eq!(series.len(), 1);
+            assert_eq!(series[0].points[0].x, 64.);
+            assert!((series[0].points[0].y - expected).abs() < 1e-12);
+            assert!(series[0].points[0].error.unwrap() > 0.);
+        }
+        assert!(
+            super::sampling_history_panel(&serde_json::json!({"metrics":[]}), "old", 1).is_none()
+        );
+        let mut no_higher = stats;
+        no_higher
+            .components
+            .get_mut("real")
+            .unwrap()
+            .variance_variance = None;
+        no_higher.effective_samples_variance = None;
+        for metric in [1, 2] {
+            let PanelState::MultiTimeseries { series, .. } = super::sampling_history_panel(
+                &serde_json::json!({"sampling_statistics":no_higher}),
+                "test",
+                metric,
+            )
+            .unwrap() else {
+                panic!("plot");
+            };
+            assert!(series[0].points[0].error.is_none());
+        }
+    }
     use super::*;
     use crate::core::{
         AccumulatorMetricName, ControllerChildOutput, ControllerChildState,
@@ -595,6 +774,41 @@ mod tests {
                 },
             ],
         }
+    }
+
+    #[test]
+    fn child_pull_uses_own_signed_estimate_and_independent_target_error() {
+        use crate::core::target::TargetComponent;
+        let mut child = child(Some(complex_measurement((1.3, 0.3), (-0.5, 0.2), 10)));
+        child.coefficient = -20.0;
+        let real = (AccumulatorMetricName::Mean, Some("real".into()));
+        let imag = (AccumulatorMetricName::Mean, Some("imag".into()));
+        let target = Some(TargetComponent {
+            value: 0.3,
+            error: 0.4,
+        });
+        assert!((child_pull(&child, &real, target).unwrap() - 2.0).abs() < 1e-12);
+        assert!(child_pull(&child, &imag, target).unwrap() < 0.0);
+        assert!(child_pull(&child, &real, None).is_none());
+        // Failed children retain their last usable result and comparison.
+        child.child.status = ControllerChildState::Failed;
+        assert!(child_pull(&child, &real, target).is_some());
+        if let Some(TaskMeasurementOutput::Completed { results }) = &mut child.child.measurement {
+            results[0].uncertainty = None;
+        }
+        assert!(child_pull(&child, &real, target).is_none());
+        let zero = super::tests::child(Some(complex_measurement((0.0, 0.0), (0.0, 0.0), 10)));
+        assert!(
+            child_pull(
+                &zero,
+                &real,
+                Some(TargetComponent {
+                    value: 0.0,
+                    error: 0.0
+                })
+            )
+            .is_none()
+        );
     }
 
     #[test]

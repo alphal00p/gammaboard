@@ -1,7 +1,6 @@
 use crate::core::EngineError;
 use crate::preprocess::RunDefinition;
 use crate::process_runtime::build_process_worker_command;
-use crate::resources::resolve_resource_path;
 use serde_json::Value;
 use std::path::Path;
 
@@ -49,71 +48,12 @@ fn validate_value(value: &Value, field: &str) -> Result<(), EngineError> {
             )
             .map_err(|err| EngineError::build(format!("{field}.command[0]: {err}")))?;
         }
-        if kind == "gammaloop"
-            && let Some(folder) = value.get("state_folder").and_then(Value::as_str)
-        {
-            let folder = resolve_resource_path(Path::new(folder))
-                .map_err(|err| EngineError::build(format!("{field}.state_folder: {err}")))?;
-            for file in ["state_manifest.toml", "model.json", "symbolica_state.bin"] {
-                require_file(&folder.join(file), field)?;
-            }
-            // State loading visits all saved integrands, including partial output
-            // left behind by an interrupted generation of a different integrand.
-            let mut selected_found = value
-                .get("integrand_name")
-                .and_then(Value::as_str)
-                .is_none();
-            for family in ["cross_sections", "amplitudes"] {
-                let processes = folder.join("processes").join(family);
-                if !processes.is_dir() {
-                    continue;
-                }
-                for process in std::fs::read_dir(&processes)
-                    .map_err(|err| EngineError::build(format!("{}: {err}", processes.display())))?
-                {
-                    let process = process
-                        .map_err(|err| EngineError::build(err.to_string()))?
-                        .path();
-                    if !process.is_dir() {
-                        continue;
-                    }
-                    for integrand in std::fs::read_dir(&process)
-                        .map_err(|err| EngineError::build(err.to_string()))?
-                    {
-                        let integrand = integrand
-                            .map_err(|err| EngineError::build(err.to_string()))?
-                            .path();
-                        if !integrand.is_dir() {
-                            continue;
-                        }
-                        let selected = value
-                            .get("integrand_name")
-                            .and_then(Value::as_str)
-                            .is_some_and(|name| {
-                                integrand.file_name().is_some_and(|file| file == name)
-                            });
-                        if integrand.join("integrand").exists() || selected {
-                            require_file(&integrand.join("integrand/integrand.bin"), field)?;
-                            require_file(
-                                &integrand.join(if family == "cross_sections" {
-                                    "cs.bin"
-                                } else {
-                                    "amp.bin"
-                                }),
-                                field,
-                            )?;
-                            selected_found |= selected;
-                        }
-                    }
-                }
-            }
-            if !selected_found {
-                return Err(EngineError::build(format!(
-                    "{field}: integrand {} has no generated state under {}",
-                    value["integrand_name"],
-                    folder.display()
-                )));
-            }
+        if kind == "gammaloop" && value.get("state_folder").is_some() {
+            let evaluator: crate::EvaluatorConfig = serde_json::from_value(value.clone())
+                .map_err(|err| EngineError::build(format!("{field}: {err}")))?;
+            evaluator
+                .resolve_descriptor()
+                .map_err(|err| EngineError::build(format!("{field}: {err}")))?;
         }
     }
     match value {
@@ -130,16 +70,6 @@ fn validate_value(value: &Value, field: &str) -> Result<(), EngineError> {
             }
         }
         _ => {}
-    }
-    Ok(())
-}
-
-fn require_file(path: &Path, field: &str) -> Result<(), EngineError> {
-    if !path.is_file() {
-        return Err(EngineError::build(format!(
-            "{field}: required state file missing: {}. Complete state generation before starting this run.",
-            path.display()
-        )));
     }
     Ok(())
 }
@@ -188,14 +118,19 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("missing-worker") && err.contains("/tmp"));
     }
+    #[cfg(feature = "gammaloop")]
     #[test]
-    fn missing_state_reports_the_exact_artifact() {
+    fn missing_state_reports_metadata_requirement() {
         let temp = tempfile::tempdir().unwrap();
-        let err = require_file(
-            &temp.path().join("GL26/integrand/integrand.bin"),
+        let err = validate_value(
+            &serde_json::json!({"kind":"gammaloop","state_folder":temp.path()}),
             "evaluator",
         )
-        .unwrap_err();
-        assert!(err.to_string().contains("GL26/integrand/integrand.bin"));
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("evaluator") && err.contains("metadata"),
+            "{err}"
+        );
     }
 }

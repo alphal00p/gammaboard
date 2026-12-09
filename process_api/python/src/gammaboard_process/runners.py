@@ -1,4 +1,5 @@
 from __future__ import annotations
+from dataclasses import replace
 
 from typing import Any
 
@@ -16,7 +17,6 @@ from .evaluation import (
     EvaluatorDescriptor,
     json_response,
     normalize_values,
-    validate_batch,
 )
 from .feedback import Feedback, StratumAssignments
 from .protocol import (
@@ -68,7 +68,7 @@ def _serve(io: ProtocolIo, handle: Any) -> None:
 
 
 class _EvaluatorWorker:
-    """One selected-output API, with a v10 adapter for existing evaluators/hosts."""
+    """Descriptor-based selected-output evaluation."""
 
     def __init__(self, target: Any) -> None:
         self.target = target
@@ -77,9 +77,6 @@ class _EvaluatorWorker:
         self.codec = None
         self.descriptor = None
         self.encoder = EvaluationEncoder()
-        self.modern = False
-        self.components = ["value"]
-        self._output_kind = "values"
 
     def run(self) -> None:
         _serve(self.io, self.handle)
@@ -93,93 +90,61 @@ class _EvaluatorWorker:
             domain = (
                 Domain.from_dict(params["domain"]) if params.get("domain") else None
             )
-            output = params.get("output") or {"kind": "values", "components": ["value"]}
-            self._output_kind = output["kind"]
-            if self._output_kind not in ("values", "gammaloop"):
-                raise ValueError("unknown evaluator output kind")
-            self.components = (
-                ["real", "imag"]
-                if self._output_kind == "gammaloop"
-                else output["components"]
-            )
             self.evaluator = instantiate_user_object(
                 self.target, domain=domain, init_args=params.get("args") or {}
             )
-            descriptor = _call_optional(self.evaluator, "descriptor", None)
-            self.modern = descriptor is not None
+            descriptor = self.evaluator.descriptor()
             if isinstance(descriptor, dict):
                 descriptor = EvaluatorDescriptor(**descriptor)
-            if self.modern:
-                if not isinstance(descriptor, EvaluatorDescriptor):
-                    raise TypeError("descriptor must return EvaluatorDescriptor")
-                if domain is not None and domain != descriptor.domain:
-                    raise ValueError(
-                        "configured domain does not match evaluator descriptor"
-                    )
-            else:
-                if domain is None:
-                    raise ValueError("legacy evaluators require an explicit domain")
-                descriptor = EvaluatorDescriptor(
-                    domain,
-                    self.components,
-                    observables=self._output_kind == "gammaloop",
-                )
+            if not isinstance(descriptor, EvaluatorDescriptor):
+                raise TypeError("descriptor must return EvaluatorDescriptor")
+            if domain is not None and domain != descriptor.domain:
+                raise ValueError("configured domain does not match evaluator descriptor")
             self.descriptor = descriptor
             self.codec = BatchCodec(descriptor.domain)
             self.encoder = EvaluationEncoder()
-            response = {
+            return {
                 "ok": True,
                 "metadata": _call_optional(self.evaluator, "metadata", {}),
+                "evaluation_protocol": EVALUATION_PROTOCOL,
+                "descriptor": descriptor.to_dict(),
+                "evaluation_encodings": [BINARY_ENCODING, "json"],
             }
-            if self.modern:
-                response.update(
-                    evaluation_protocol=EVALUATION_PROTOCOL,
-                    descriptor=descriptor.to_dict(),
-                    evaluation_encodings=[BINARY_ENCODING, "json"],
-                )
-            return response
         if self.evaluator is None:
             raise RuntimeError("worker not initialized")
         if method == "diagnostics":
             return {"diagnostics": _call_optional(self.evaluator, "diagnostics", {})}
-        if method not in ("evaluate", "eval_batch"):
+        if method != "evaluate":
             raise ValueError(f"unknown method: {method}")
-        if method == "evaluate":
-            request = EvaluationRequest(**params["outputs"])
-            encoding = params.get("encoding", "json")
-            if encoding not in ("json", BINARY_ENCODING):
-                raise ValueError("unsupported evaluation encoding")
-        else:
-            request = EvaluationRequest(
-                self.components, observables=self._output_kind == "gammaloop"
-            )
+        request = EvaluationRequest(**params["outputs"])
+        encoding = params.get("encoding", "json")
+        if encoding not in ("json", BINARY_ENCODING):
+            raise ValueError("unsupported evaluation encoding")
         request.validate(self.descriptor)
+        observable_weights = params.get("observable_weights", False)
+        if type(observable_weights) is not bool or (observable_weights and not request.observables):
+            raise ValueError("unexpected observable weights")
+        if observable_weights:
+            if type(params.get("nr_samples")) is not int or params["nr_samples"] < 0:
+                raise ValueError("invalid sample count")
+            size = params["nr_samples"] * 8
+            if len(req_binary) < size:
+                raise ValueError("truncated observable weights")
+            offset = len(req_binary) - size
+            weights = np.frombuffer(req_binary, dtype="<f8", count=params["nr_samples"], offset=offset).copy()
+            if not np.isfinite(weights).all():
+                raise ValueError("non-finite observable weight")
+            request = replace(request, weights=weights)
+            req_binary = req_binary[:offset]
         batch = self.codec.decode(params, req_binary, weighted=False)
-        result = (
-            self.evaluator.evaluate(batch.xs_discrete, batch.xs_continuous, request)
-            if self.modern
-            else self.evaluator.eval(batch.xs_discrete, batch.xs_continuous)
-        )
+        if request.observables and request.weights is None:
+            request = replace(request, weights=batch.weights)
+        result = self.evaluator.evaluate(batch.xs_discrete, batch.xs_continuous, request)
         if not isinstance(result, EvaluationBatch):
-            if self.modern or request.observables:
-                raise TypeError(
-                    "evaluator must return EvaluationBatch (ObservableBatch for legacy workers)"
-                )
-            result = EvaluationBatch(result)
-        values = normalize_values(
-            result.values, params["nr_samples"], request.components
-        )
-        if method == "evaluate":
-            return (
-                self.encoder.encode(result, request, values)
-                if encoding == BINARY_ENCODING
-                else json_response(result, request, values)
-            )
-        validate_batch(result, request, len(values))
-        response = {"__binary__": np.ascontiguousarray(values, dtype="<f8").tobytes()}
-        if request.observables:
-            response["observables"] = result.observables
-        return response
+            raise TypeError("evaluator must return EvaluationBatch")
+        values = normalize_values(result.values, params["nr_samples"], request.components)
+        return (self.encoder.encode(result, request, values)
+                if encoding == BINARY_ENCODING else json_response(result, request, values))
 
 
 class _SamplerWorker:

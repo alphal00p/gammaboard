@@ -74,7 +74,7 @@ if a notification is missed.
 | Sampler owner → pending database packet | `GBQ4` permits input prefetch; `GBQ5` disables it for guided packets. Metadata uses bincode and a stratification JSON string, followed by the latent batch's binary representation. No general-purpose compression. |
 | Native Havana inference packet | Frozen grid plus RNG replay checkpoints/offsets avoids transmitting every coordinate. This is a compact representation, not a compression codec. |
 | Process evaluator → evaluator worker | Selected component arrays and optional sparse per-sample observable data. Schema reuse and sparse binary encoding avoid repeated layout/zero-bin transfer; this is separate from database accumulator compression. |
-| Evaluator worker → completed database result | Feedback is encoded separately. The reduced accumulator uses MessagePack and fast zlib inside `GBAC` v1. Histogram layouts are shared per task/layout hash. Legacy JSON results remain readable. |
+| Evaluator worker → completed database result | Feedback is encoded separately. The reduced accumulator uses MessagePack and fast zlib inside `GBAC` v3. FeynKit sparse deltas retain complete recorded statistics; definitions are shared per task/definition hash. |
 | Completed database result → sampler | Bounded background fetch/decode prepares feedback and accumulator payloads separately. Decompression validates frame lengths and stream completion before reconstruction. |
 
 Sources: [queue envelope](../src/core/models.rs), `EvaluationBatch::write_bytes` /

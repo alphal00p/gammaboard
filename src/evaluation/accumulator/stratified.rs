@@ -12,10 +12,8 @@ pub struct StratumMoments {
     pub matches: u64,
     pub mean: Vec<f64>,
     pub m2: Vec<f64>,
-    /// Absolute conditional-contribution sums. Older snapshots lack these;
-    /// keep that absence explicit instead of inventing an ESS from variance.
-    #[serde(default)]
-    pub sum_abs: Option<Vec<f64>>,
+    /// Absolute conditional-contribution sums, one per component.
+    pub sum_abs: Vec<f64>,
     pub extrema: Vec<crate::evaluation::batch::ContributionExtrema>,
 }
 impl StratumMoments {
@@ -41,7 +39,7 @@ impl StratumMoments {
             matches: 0,
             mean: vec![0.; width],
             m2: vec![0.; width * width],
-            sum_abs: Some(vec![0.; width]),
+            sum_abs: vec![0.; width],
             extrema: vec![Default::default(); width],
         }
     }
@@ -74,16 +72,13 @@ impl StratumMoments {
         if next.iter().chain(&m2).any(|v| !v.is_finite()) {
             return Err(EngineError::eval("stratified moment overflow"));
         }
-        let sum_abs = self.sum_abs.as_ref().map(|sums| {
-            sums.iter()
-                .zip(values)
-                .map(|(sum, value)| sum + value.abs())
-                .collect::<Vec<_>>()
-        });
-        if sum_abs
-            .as_ref()
-            .is_some_and(|sums| sums.iter().any(|x| !x.is_finite()))
-        {
+        let sum_abs = self
+            .sum_abs
+            .iter()
+            .zip(values)
+            .map(|(sum, value)| sum + value.abs())
+            .collect::<Vec<_>>();
+        if sum_abs.iter().any(|x| !x.is_finite()) {
             return Err(EngineError::eval("stratified absolute moment overflow"));
         }
         self.sum_abs = sum_abs;
@@ -123,11 +118,9 @@ impl StratumMoments {
         }
         self.attempts = n;
         self.matches += other.matches;
-        self.sum_abs = self
-            .sum_abs
-            .as_ref()
-            .zip(other.sum_abs.as_ref())
-            .map(|(left, right)| left.iter().zip(right).map(|(a, b)| a + b).collect());
+        for (left, right) in self.sum_abs.iter_mut().zip(&other.sum_abs) {
+            *left += right;
+        }
         for (left, right) in self.extrema.iter_mut().zip(&other.extrema) {
             left.merge(right);
         }
@@ -135,7 +128,7 @@ impl StratumMoments {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct StratifiedAccumulatorState {
     pub plan: StratificationPlan,
     pub config: AccumulatorConfig,
@@ -143,8 +136,47 @@ pub struct StratifiedAccumulatorState {
     /// Pooled reference estimate and diagnostics.
     pub pooled: Option<Box<super::GammaLoopAccumulatorState>>,
     /// Conditional-weight raw statistics, indexed by the plan’s stratum order.
-    #[cfg(feature = "gammaloop")]
+    #[cfg(feature = "symbolica")]
     pub histograms: Vec<crate::evaluation::observables::ObservableSnapshotBundle>,
+    /// Full-weight sparse batches; allocation factors are applied by the receiver.
+    #[cfg(feature = "symbolica")]
+    pub histogram_batches: Vec<crate::evaluation::observables::BatchContribution>,
+    /// Full-weight receivers; apply frozen allocation factors only when publishing.
+    #[cfg(feature = "symbolica")]
+    pub histogram_accumulators: Vec<crate::evaluation::observables::ObservableAccumulatorBundle>,
+}
+
+impl Serialize for StratifiedAccumulatorState {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let fields = 4;
+        #[cfg(feature = "symbolica")]
+        let fields = fields + 1 + usize::from(!self.histogram_batches.is_empty());
+        let mut saved = serializer.serialize_struct("StratifiedAccumulatorState", fields)?;
+        saved.serialize_field("plan", &self.plan)?;
+        saved.serialize_field("config", &self.config)?;
+        saved.serialize_field("strata", &self.strata)?;
+        saved.serialize_field("pooled", &self.pooled)?;
+        #[cfg(feature = "symbolica")]
+        {
+            if self.histogram_accumulators.is_empty() {
+                saved.serialize_field("histograms", &self.histograms)?;
+            } else {
+                saved.serialize_field(
+                    "histogram_receivers",
+                    &self
+                        .histogram_accumulators
+                        .iter()
+                        .map(crate::evaluation::observable_checkpoint::ReceiverView)
+                        .collect::<Vec<_>>(),
+                )?;
+            }
+            if !self.histogram_batches.is_empty() {
+                saved.serialize_field("histogram_batches", &self.histogram_batches)?;
+            }
+        }
+        saved.end()
+    }
 }
 impl<'de> Deserialize<'de> for StratifiedAccumulatorState {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -155,8 +187,15 @@ impl<'de> Deserialize<'de> for StratifiedAccumulatorState {
             config: AccumulatorConfig,
             strata: Vec<StratumMoments>,
             pooled: Option<Box<super::GammaLoopAccumulatorState>>,
-            #[cfg(feature = "gammaloop")]
+            #[cfg(feature = "symbolica")]
+            #[serde(default)]
             histograms: Vec<crate::evaluation::observables::ObservableSnapshotBundle>,
+            #[cfg(feature = "symbolica")]
+            #[serde(default)]
+            histogram_receivers: Vec<crate::evaluation::observable_checkpoint::SavedReceiver>,
+            #[cfg(feature = "symbolica")]
+            #[serde(default)]
+            histogram_batches: Vec<crate::evaluation::observables::BatchContribution>,
         }
         let saved = Saved::deserialize(deserializer)?;
         let state = Self {
@@ -164,8 +203,17 @@ impl<'de> Deserialize<'de> for StratifiedAccumulatorState {
             config: saved.config,
             strata: saved.strata,
             pooled: saved.pooled,
-            #[cfg(feature = "gammaloop")]
+            #[cfg(feature = "symbolica")]
             histograms: saved.histograms,
+            #[cfg(feature = "symbolica")]
+            histogram_batches: saved.histogram_batches,
+            #[cfg(feature = "symbolica")]
+            histogram_accumulators: saved
+                .histogram_receivers
+                .into_iter()
+                .map(|r| r.restore())
+                .collect::<Result<_, _>>()
+                .map_err(serde::de::Error::custom)?,
         };
         state.validate().map_err(serde::de::Error::custom)?;
         Ok(state)
@@ -173,6 +221,57 @@ impl<'de> Deserialize<'de> for StratifiedAccumulatorState {
 }
 
 impl StratifiedAccumulatorState {
+    #[cfg(feature = "symbolica")]
+    pub fn conditional_histograms(
+        &self,
+    ) -> Result<Vec<crate::evaluation::observables::ObservableSnapshotBundle>, EngineError> {
+        if !self.histogram_accumulators.is_empty() {
+            let probabilities = self
+                .plan
+                .probabilities
+                .as_ref()
+                .ok_or_else(|| EngineError::eval("missing allocation probabilities"))?;
+            return self
+                .histogram_accumulators
+                .iter()
+                .zip(probabilities)
+                .map(|(receiver, p)| {
+                    let mut snapshot = receiver.snapshot_bundle();
+                    for histogram in snapshot.histograms.values_mut() {
+                        histogram
+                            .rescale(*p)
+                            .map_err(crate::evaluation::observables::observable_error)?;
+                    }
+                    Ok(snapshot)
+                })
+                .collect();
+        }
+        if self.histogram_batches.is_empty() {
+            return Ok(self.histograms.clone());
+        }
+        let probabilities = self
+            .plan
+            .probabilities
+            .as_ref()
+            .ok_or_else(|| EngineError::eval("missing allocation probabilities"))?;
+        if !self.histograms.is_empty() || self.histogram_batches.len() != probabilities.len() {
+            return Err(EngineError::eval("invalid conditional histogram batches"));
+        }
+        self.histogram_batches
+            .iter()
+            .zip(probabilities)
+            .map(|(batch, probability)| {
+                let mut snapshot = batch.snapshot()?;
+                for histogram in snapshot.histograms.values_mut() {
+                    histogram
+                        .rescale(*probability)
+                        .map_err(crate::evaluation::observables::observable_error)?;
+                }
+                Ok(snapshot)
+            })
+            .collect()
+    }
+
     fn validated_width(
         plan: &StratificationPlan,
         config: &AccumulatorConfig,
@@ -216,8 +315,12 @@ impl StratifiedAccumulatorState {
             pooled: matches!(config, AccumulatorConfig::Gammaloop).then(Default::default),
             config,
             strata,
-            #[cfg(feature = "gammaloop")]
+            #[cfg(feature = "symbolica")]
             histograms: Vec::new(),
+            #[cfg(feature = "symbolica")]
+            histogram_batches: Vec::new(),
+            #[cfg(feature = "symbolica")]
+            histogram_accumulators: Vec::new(),
         })
     }
     pub fn push(
@@ -292,9 +395,8 @@ impl StratifiedAccumulatorState {
                 || s.extrema.len() != width
                 || s.matches > s.attempts
                 || s.mean.iter().chain(&s.m2).any(|v| !v.is_finite())
-                || s.sum_abs.as_ref().is_some_and(|sums| {
-                    sums.len() != width || sums.iter().any(|v| !v.is_finite() || *v < 0.0)
-                })
+                || s.sum_abs.len() != width
+                || s.sum_abs.iter().any(|v| !v.is_finite() || *v < 0.0)
             {
                 return Err(EngineError::eval("invalid stratum moments"));
             }
@@ -303,17 +405,54 @@ impl StratifiedAccumulatorState {
                 .filter(|n| *n <= i64::MAX as u64)
                 .ok_or_else(|| EngineError::eval("stratum count overflow"))?;
         }
-        #[cfg(feature = "gammaloop")]
+        #[cfg(feature = "symbolica")]
+        if !self.histogram_accumulators.is_empty() {
+            if !self.histograms.is_empty()
+                || !self.histogram_batches.is_empty()
+                || !matches!(self.config, AccumulatorConfig::Gammaloop)
+                || self.histogram_accumulators.len() != self.strata.len()
+            {
+                return Err(EngineError::eval("invalid conditional receivers"));
+            }
+            if self
+                .histogram_accumulators
+                .iter()
+                .zip(&self.strata)
+                .any(|(receiver, stratum)| {
+                    receiver
+                        .histograms
+                        .values()
+                        .any(|h| h.total_sample_count() as u64 != stratum.attempts)
+                })
+            {
+                return Err(EngineError::eval(
+                    "conditional receiver attempt count mismatch",
+                ));
+            }
+        }
+        #[cfg(feature = "symbolica")]
+        if !self.histogram_batches.is_empty() {
+            if !self.histograms.is_empty() || self.histogram_batches.len() != self.strata.len() {
+                return Err(EngineError::eval("invalid conditional histogram batches"));
+            }
+            for (batch, stratum) in self.histogram_batches.iter().zip(&self.strata) {
+                batch.validate()?;
+                if batch.delta.sample_count() as u64 != stratum.attempts {
+                    return Err(EngineError::eval(
+                        "conditional delta attempt count mismatch",
+                    ));
+                }
+            }
+        }
+        #[cfg(feature = "symbolica")]
         if !self.histograms.is_empty() {
             if !matches!(self.config, AccumulatorConfig::Gammaloop)
                 || self.histograms.len() != self.strata.len()
             {
                 return Err(EngineError::eval("incomplete stratified histogram state"));
             }
-            crate::evaluation::observables::ObservableSnapshotBundle::sum_independent_estimates(
-                &self.histograms,
-            )
-            .map_err(|e| EngineError::eval(e.to_string()))?;
+            crate::evaluation::observable_estimates::sum_snapshots(&self.histograms)
+                .map_err(|e| EngineError::eval(e.to_string()))?;
             for (bundle, stratum) in self.histograms.iter().zip(&self.strata) {
                 super::gammaloop::validate_histogram_bundle(bundle)?;
                 if bundle
@@ -328,10 +467,12 @@ impl StratifiedAccumulatorState {
             }
         } else if matches!(self.config, AccumulatorConfig::Gammaloop)
             && count > 0
+            && self.histogram_batches.is_empty()
+            && self.histogram_accumulators.is_empty()
             && self
                 .pooled
                 .as_ref()
-                .is_some_and(|p| !p.bundle.histograms.is_empty())
+                .is_some_and(|p| p.histogram_count() > 0)
         {
             return Err(EngineError::eval(
                 "missing conditional histogram statistics",
@@ -353,17 +494,30 @@ impl StratifiedAccumulatorState {
         if self.plan != other.plan || self.config != other.config {
             return Err(EngineError::eval("incompatible stratification plans"));
         }
+        #[cfg(feature = "symbolica")]
+        if !other.histogram_batches.is_empty() {
+            return self.merge_sparse(other);
+        }
         let mut merged = self.clone();
+        #[cfg(feature = "symbolica")]
+        {
+            merged.histograms = self.conditional_histograms()?;
+            merged.histogram_batches.clear();
+            merged.histogram_accumulators.clear();
+        }
         for (a, b) in merged.strata.iter_mut().zip(&other.strata) {
             a.merge(b)?;
         }
-        #[cfg(feature = "gammaloop")]
-        if merged.histograms.is_empty() {
-            merged.histograms = other.histograms;
-        } else if !other.histograms.is_empty() {
-            for (left, right) in merged.histograms.iter_mut().zip(&other.histograms) {
-                left.merge_in_place(right)
-                    .map_err(|e| EngineError::eval(e.to_string()))?;
+        #[cfg(feature = "symbolica")]
+        {
+            let incoming = other.conditional_histograms()?;
+            if merged.histograms.is_empty() {
+                merged.histograms = incoming;
+            } else if !incoming.is_empty() {
+                for (left, right) in merged.histograms.iter_mut().zip(&incoming) {
+                    left.merge_in_place(right)
+                        .map_err(|e| EngineError::eval(e.to_string()))?;
+                }
             }
         }
         if let (Some(left), Some(right)) = (&mut merged.pooled, other.pooled) {
@@ -371,6 +525,88 @@ impl StratifiedAccumulatorState {
         }
         merged.validate()?;
         *self = merged;
+        Ok(())
+    }
+
+    #[cfg(feature = "symbolica")]
+    fn merge_sparse(&mut self, other: Self) -> Result<(), EngineError> {
+        use crate::evaluation::observables::observable_error;
+        // Only the small per-stratum moments need staging. All histogram merges
+        // are preflighted together before changing the pooled or conditional data.
+        let mut strata = self.strata.clone();
+        self.sample_count()
+            .checked_add(other.sample_count())
+            .ok_or_else(|| EngineError::eval("stratum count overflow"))?;
+        for (left, right) in strata.iter_mut().zip(&other.strata) {
+            left.merge(right)?;
+            if left.mean.iter().chain(&left.m2).any(|v| !v.is_finite())
+                || left.sum_abs.iter().any(|v| !v.is_finite())
+            {
+                return Err(EngineError::eval("stratified moment overflow"));
+            }
+        }
+        let mut restored = if self.histogram_accumulators.is_empty() {
+            let receivers = if !self.histogram_batches.is_empty() {
+                self.histogram_batches
+                    .iter()
+                    .map(|batch| {
+                        let mut receiver = batch.definition.accumulator();
+                        receiver
+                            .merge_delta(&batch.delta)
+                            .map_err(observable_error)?;
+                        Ok(receiver)
+                    })
+                    .collect::<Result<Vec<_>, EngineError>>()?
+            } else if !self.histograms.is_empty() {
+                self.histograms
+                    .iter()
+                    .zip(self.plan.probabilities.as_ref().unwrap())
+                    .map(|(snapshot, p)| {
+                        let mut receiver = snapshot
+                            .clone()
+                            .into_accumulator_bundle()
+                            .map_err(observable_error)?;
+                        for h in receiver.histograms.values_mut() {
+                            h.rescale(1. / p).map_err(observable_error)?;
+                        }
+                        Ok(receiver)
+                    })
+                    .collect::<Result<Vec<_>, EngineError>>()?
+            } else {
+                other
+                    .histogram_batches
+                    .iter()
+                    .map(|b| b.definition.accumulator())
+                    .collect()
+            };
+            Some(receivers)
+        } else {
+            None
+        };
+        let receivers = restored
+            .as_mut()
+            .unwrap_or(&mut self.histogram_accumulators);
+        let prepared = receivers
+            .iter_mut()
+            .zip(&other.histogram_batches)
+            .map(|(receiver, batch)| {
+                receiver
+                    .prepare_merge_delta(&batch.delta)
+                    .map_err(observable_error)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if let (Some(left), Some(right)) = (&mut self.pooled, other.pooled) {
+            left.merge_in_place(*right)?;
+        }
+        for merge in prepared {
+            merge.commit();
+        }
+        if let Some(receivers) = restored {
+            self.histogram_accumulators = receivers;
+            self.histogram_batches.clear();
+            self.histograms.clear();
+        }
+        self.strata = strata;
         Ok(())
     }
     pub fn mean(&self) -> Option<Vec<f64>> {
@@ -401,7 +637,7 @@ impl StratifiedAccumulatorState {
 
     /// Integral of the absolute component using the same stratum assignment.
     /// Squaring removes the sign, so stored second moments also determine its
-    /// error. Older checkpoints without absolute sums remain unavailable.
+    /// error.
     fn absolute_estimate(&self, index: usize) -> Option<crate::core::MeanEstimate> {
         let mut mean = 0.0;
         let mut error = 0.0_f64;
@@ -410,7 +646,7 @@ impl StratifiedAccumulatorState {
                 return None;
             }
             let n = stratum.attempts as f64;
-            let absolute = stratum.sum_abs.as_ref()?.get(index)? / n;
+            let absolute = stratum.sum_abs.get(index)? / n;
             mean += absolute;
             if stratum.uncertainty_ready() {
                 let signed = stratum.mean[index];
@@ -436,8 +672,8 @@ impl StratifiedAccumulatorState {
             group.attempts = stratum.attempts;
             group.mean = stratum.mean.iter().map(|v| v / p).collect();
             group.m2 = stratum.m2.iter().map(|v| (v / p) / p).collect();
-            // Absolute moments are not needed for the pooled reference estimate.
-            group.sum_abs = None;
+            // Keep all moments in the same pooled-reference normalization.
+            group.sum_abs = stratum.sum_abs.iter().map(|v| v / p).collect();
             if group.mean.iter().chain(&group.m2).any(|v| !v.is_finite()) {
                 return None;
             }
@@ -474,12 +710,15 @@ impl StratifiedAccumulatorState {
     fn training_projection_index(&self) -> Option<(usize, bool)> {
         if let Some(pooled) = &self.pooled {
             use crate::evaluation::evaluator::gammaloop::TrainingProjection;
-            return Some(match pooled.training_projection {
-                Some(TrainingProjection::Real) => (0, false),
-                Some(TrainingProjection::Imag) => (1, false),
-                Some(TrainingProjection::AbsSq) => (3, true),
-                Some(TrainingProjection::Abs) | None => (2, true),
-            });
+            return match pooled.training_projection {
+                TrainingProjection::Real => Some((0, false)),
+                TrainingProjection::Imag => Some((1, false)),
+                TrainingProjection::AbsSq => Some((3, true)),
+                TrainingProjection::Abs => Some((2, true)),
+                // Strata record only the complex value's columns; see
+                // `training_ess_by_stratum` for a named training component.
+                TrainingProjection::Component(_) => None,
+            };
         }
         match &self.config {
             AccumulatorConfig::Vector {
@@ -504,7 +743,16 @@ impl StratifiedAccumulatorState {
     /// strata first would confound training quality with different allocations.
     pub fn training_ess_by_stratum(&self) -> Vec<Option<f64>> {
         let Some((index, nonnegative)) = self.training_projection_index() else {
-            return vec![None; self.strata.len()];
+            // A named training component has no stratum column, but the pooled
+            // partition diagnostics record the same per-stratum Kish sums of the
+            // weighted projection, including zero-valued misses.
+            return self
+                .pooled
+                .as_ref()
+                .and_then(|pooled| pooled.estimate.partition.as_ref())
+                .map(|partition| partition.training_ess_by_stratum())
+                .filter(|ess| ess.len() == self.strata.len())
+                .unwrap_or_else(|| vec![None; self.strata.len()]);
         };
         self.strata
             .iter()
@@ -522,7 +770,7 @@ impl StratifiedAccumulatorState {
                 let mean_abs = if nonnegative {
                     mean.max(0.0)
                 } else {
-                    *stratum.sum_abs.as_ref()?.get(index)? / n
+                    *stratum.sum_abs.get(index)? / n
                 };
                 let ess = (mean_abs / rms).powi(2);
                 ess.is_finite().then(|| ess.clamp(0.0, 1.0))
@@ -550,10 +798,13 @@ impl StratifiedAccumulatorState {
             (None | Some("training_projection"), Some(pooled)) => {
                 use crate::evaluation::evaluator::gammaloop::TrainingProjection;
                 Some(match pooled.training_projection {
-                    Some(TrainingProjection::Real) => "real",
-                    Some(TrainingProjection::Imag) => "imag",
-                    Some(TrainingProjection::AbsSq) => "norm_squared",
-                    _ => "norm",
+                    TrainingProjection::Real => "real",
+                    TrainingProjection::Imag => "imag",
+                    TrainingProjection::AbsSq => "norm_squared",
+                    TrainingProjection::Abs => "norm",
+                    // Strata estimate real and imag only; a vector accumulator
+                    // estimates a named component per stratum.
+                    TrainingProjection::Component(_) => return None,
                 })
             }
             (component, _) => component,
@@ -634,7 +885,7 @@ mod tests {
     use crate::core::StratificationConfig;
 
     #[test]
-    fn absolute_component_estimate_respects_strata_misses_merge_and_legacy_data() {
+    fn absolute_component_estimate_respects_strata_misses_and_rejects_missing_moments() {
         let mut left = empty();
         let mut right = empty();
         let mut absolute_samples = [Vec::new(), Vec::new()];
@@ -672,8 +923,7 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .remove("sum_abs");
-        let legacy: StratifiedAccumulatorState = serde_json::from_value(saved).unwrap();
-        assert!(legacy.metric(&selector).is_none());
+        assert!(serde_json::from_value::<StratifiedAccumulatorState>(saved).is_err());
         let mut insufficient = empty();
         insufficient.push(0, &[1., 0.], 4., true).unwrap();
         insufficient.push(1, &[-1., 0.], 4. / 3., true).unwrap();
@@ -779,37 +1029,7 @@ mod tests {
         for stratum in old["strata"].as_array_mut().unwrap() {
             stratum.as_object_mut().unwrap().remove("sum_abs");
         }
-        let mut old: StratifiedAccumulatorState = serde_json::from_value(old).unwrap();
-        assert!(old.training_ess().is_none());
-        assert_eq!(old.mean(), restored.mean());
-        assert_eq!(old.covariance(), restored.covariance());
-        old.merge(restored).unwrap();
-        assert!(
-            old.training_ess().is_none(),
-            "new moments cannot repair missing historical absolute sums"
-        );
-    }
-
-    #[test]
-    fn nonnegative_training_ess_can_use_older_conditional_moments() {
-        let mut state = empty();
-        for k in 0..2 {
-            for _ in 0..32 {
-                state.push(k, &[-2.0, 3.0], 4.0, true).unwrap();
-            }
-        }
-        let mut old = serde_json::to_value(&state).unwrap();
-        for stratum in old["strata"].as_array_mut().unwrap() {
-            stratum.as_object_mut().unwrap().remove("sum_abs");
-        }
-        let old: StratifiedAccumulatorState = serde_json::from_value(old).unwrap();
-        assert!((old.training_ess().unwrap() - 1.0).abs() < 1e-12);
-        let reference = crate::sampling::pdf_reference::reference(
-            &crate::evaluation::AccumulatorState::Stratified(Box::new(old.clone())),
-        )
-        .unwrap();
-        assert_eq!(reference.value, *old.mean().unwrap().last().unwrap());
-        assert_eq!(reference.error, Some(0.0));
+        assert!(serde_json::from_value::<StratifiedAccumulatorState>(old).is_err());
     }
 
     #[test]
@@ -852,7 +1072,7 @@ mod tests {
             (Phase::Abs, 81.0 / 97.0),
             (Phase::AbsSq, 9409.0 / 14593.0),
         ] {
-            state.pooled.as_mut().unwrap().training_projection = Some(phase);
+            state.pooled.as_mut().unwrap().training_projection = phase;
             let ess = state.training_ess_by_stratum();
             assert!((ess[0].unwrap() - expected).abs() < 1e-12);
             assert!((ess[1].unwrap() - 1.0).abs() < 1e-12);

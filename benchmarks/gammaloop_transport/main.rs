@@ -1,16 +1,16 @@
-//! Diagnostic decomposition of the current process observable wire path.
-//! This deliberately mirrors its copies; it is not an optimized replacement.
+//! Native/process comparisons plus a diagnostic of sparse-sample JSON transport.
+//! The JSON decomposition is separate from the negotiated production binary v2 path.
 #[path = "../../process_api/examples/common/batch.rs"]
 mod worker_batch;
 
 use anyhow::{Result, ensure};
 use clap::Parser;
+use gammaboard::evaluation::observables::SampleContribution;
 use gammaboard::evaluation::{GammaLoopParams, ObservableTrainingProjection};
 use gammaboard::{
     AccumulatorConfig, Batch, Domain, EngineError, EvalBatchOptions, Evaluator, EvaluatorBatch,
     EvaluatorConfig, Point, SampleOutput,
 };
-use gammalooprs::observables::ObservableSnapshotBundle;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, hint::black_box, path::PathBuf, time::Instant};
@@ -53,13 +53,14 @@ struct Replay {
 }
 impl Evaluator for Replay {
     fn descriptor(&self) -> gammaboard::EvaluatorDescriptor {
-        let mut d = gammaboard::EvaluatorDescriptor::complex(self.domain.clone(), self.projection);
+        let mut d =
+            gammaboard::EvaluatorDescriptor::complex(self.domain.clone(), self.projection.clone());
         d.observables = true;
         d.details = false;
         d
     }
     fn training_projection(&self) -> ObservableTrainingProjection {
-        self.projection
+        self.projection.clone()
     }
     fn evaluate(
         &mut self,
@@ -88,13 +89,8 @@ fn decompose(
             .flat_map(|p| p.continuous.iter())
             .flat_map(|x| x.to_le_bytes())
             .collect();
-        let params = serde_json::from_value::<worker_batch::EvalBatch>(
-            json!({"nr_samples":batch.len(),"components":components}),
-        )?;
-        ensure!(
-            params.components == components && params.observable_encoding.is_none(),
-            "component or encoding mismatch"
-        );
+        let params =
+            serde_json::from_value::<worker_batch::EvalBatch>(json!({"nr_samples":batch.len()}))?;
         params.decode(&binary, &domain)
     })?;
     let (values, bundles) = timed(
@@ -105,21 +101,22 @@ fn decompose(
             let mut bundles = vec![];
             native.eval_samples(&wire_input, &components, &mut |sample| {
                 values.extend(sample.values);
-                bundles.push(sample.observables.expect("native observable bundle"));
+                bundles.push(
+                    sample
+                        .observable_sample
+                        .expect("native sparse contribution"),
+                );
                 Ok(())
             })?;
             Ok((values, bundles))
         },
     )?;
-    ensure!(
-        !bundles[0].histograms.is_empty(),
-        "fixture must have observables"
-    );
-    let histograms = bundles[0].histograms.len();
+    let histograms = bundles[0].definition.histograms().len();
+    ensure!(histograms > 0, "fixture must have observables");
     let bins: usize = bundles[0]
-        .histograms
-        .values()
-        .map(|h| h.bins.len() + 2)
+        .definition
+        .histograms()
+        .map(|(_, h)| h.n_bins + 2)
         .sum();
     let result = timed(
         times,
@@ -160,7 +157,7 @@ fn decompose(
     let raw = timed(times, "host_clone_observables_tree", || {
         result.get("observables").cloned().unwrap()
     });
-    let bundles: Vec<ObservableSnapshotBundle> = timed(times, "host_decode_typed_bundles", || {
+    let bundles: Vec<SampleContribution> = timed(times, "host_decode_typed_bundles", || {
         serde_json::from_value(raw)
     })?;
     let values: Vec<_> = timed(times, "values_binary_decode", || {
@@ -179,7 +176,7 @@ fn decompose(
             .zip(values.as_chunks::<2>().0)
             .map(|(bundle, values)| {
                 let mut sample = SampleOutput::values(values.to_vec());
-                sample.observables = Some(bundle);
+                sample.observable_sample = Some(bundle);
                 sample
             })
             .collect(),
@@ -196,7 +193,11 @@ fn decompose(
         drop(body);
         drop(binary);
     });
-    let reduced = serde_json::to_value(reduced.accumulator)?;
+    let mut accumulator = reduced.accumulator;
+    if let gammaboard::AccumulatorState::Gammaloop(g) = &mut accumulator {
+        g.materialize_observables()?;
+    }
+    let reduced = serde_json::to_value(accumulator)?;
     Ok(
         json!({"payload_bytes":payload_bytes,"histograms_per_sample":histograms,"bins_including_flow_per_sample":bins,"accumulator":reduced}),
     )
@@ -215,7 +216,7 @@ fn typed_alternative(native: &mut dyn Evaluator, batch: &Batch, calls: usize) ->
     }
     let mut bundles = Vec::new();
     native.eval_samples(batch, &["real".into(), "imag".into()], &mut |sample| {
-        bundles.push(sample.observables.unwrap());
+        bundles.push(sample.observable_sample.unwrap());
         Ok(())
     })?;
     let value = Envelope {
@@ -226,8 +227,7 @@ fn typed_alternative(native: &mut dyn Evaluator, batch: &Batch, calls: usize) ->
         },
     };
     let bytes = serde_json::to_vec(&value)?;
-    let restored: Envelope<Payload<Vec<ObservableSnapshotBundle>>> =
-        serde_json::from_slice(&bytes)?;
+    let restored: Envelope<Payload<Vec<SampleContribution>>> = serde_json::from_slice(&bytes)?;
     ensure!(
         serde_json::to_value(&restored.result.observables)? == serde_json::to_value(&bundles)?,
         "typed roundtrip mismatch"
@@ -240,7 +240,7 @@ fn typed_alternative(native: &mut dyn Evaluator, batch: &Batch, calls: usize) ->
             Ok(())
         })?;
         timed(&mut times, "decode_and_free_bundles", || -> Result<()> {
-            let decoded: Envelope<Payload<Vec<ObservableSnapshotBundle>>> =
+            let decoded: Envelope<Payload<Vec<SampleContribution>>> =
                 serde_json::from_slice(&bytes)?;
             drop(black_box(decoded));
             Ok(())
@@ -259,11 +259,13 @@ fn production_calls(
     let mut evaluator = config.build()?;
     let initialization_seconds = start.elapsed().as_secs_f64();
     // Warm-up is excluded. Capture a numerical result for native/process parity.
-    let reference = serde_json::to_value(
-        evaluator
-            .eval_batch(batch, accumulator, EvalBatchOptions::default())?
-            .accumulator,
-    )?;
+    let mut reference_state = evaluator
+        .eval_batch(batch, accumulator, EvalBatchOptions::default())?
+        .accumulator;
+    if let gammaboard::AccumulatorState::Gammaloop(g) = &mut reference_state {
+        g.materialize_observables()?;
+    }
+    let reference = serde_json::to_value(reference_state)?;
     let mut durations = Vec::new();
     for _ in 0..calls {
         let start = Instant::now();
@@ -301,10 +303,10 @@ fn run(args: Args) -> Result<()> {
             (1..=size)
                 .map(|i| Point::new([2, 3, 5].map(|base| halton(i, base)).to_vec(), vec![], 1.)),
         );
-        let process = |output| -> Result<EvaluatorConfig> {
+        let process = || -> Result<EvaluatorConfig> {
             Ok(serde_json::from_value(json!({
                 "kind":"process_evaluator", "command":[args.worker], "cwd":args.worker.parent(),
-                "domain":domain,"args":params,"output":output,
+                "domain":domain,"args":params,
             }))?)
         };
         let vector = AccumulatorConfig::vector(
@@ -320,17 +322,11 @@ fn run(args: Args) -> Result<()> {
             ),
             (
                 "process_observables",
-                process(
-                    json!({"kind":"gammaloop", "training_projection":params.training_projection}),
-                )?,
+                process()?,
                 AccumulatorConfig::Gammaloop,
             ),
             ("native_values", native_config.clone(), vector.clone()),
-            (
-                "process_values",
-                process(json!({"kind":"values","components":["real","imag"]}))?,
-                vector,
-            ),
+            ("process_values", process()?, vector),
         ] {
             eprintln!("batch={size}, calls={calls}, measuring {name}");
             measurements.insert(
@@ -383,7 +379,7 @@ fn run(args: Args) -> Result<()> {
         let production_sum: f64 = times.values().sum();
         let alternative = typed_alternative(native.as_mut(), &batch, calls)?;
         rows.push(json!({"batch_size":size,"calls":calls,"samples":calls*size,"production":measurements,
-            "decomposition_seconds":times,"decomposition_production_sum_seconds":production_sum,"frame":frame,
+            "decomposition_seconds":times,"decomposition_json_sum_seconds":production_sum,"frame":frame,
             "typed_json_alternative":alternative}));
         std::fs::write(
             &args.output,

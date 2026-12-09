@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef } from "react";
 import { usePageVisible } from "./usePageVisible";
 import { useWorkspaceActive } from "../components/common/WorkspaceTabs";
 
-export const usePolling = ({ enabled = true, intervalMs, poll, reset = null, paused = false, initialDelayMs = 0 }) => {
+export const usePolling = ({ enabled = true, intervalMs, poll, reset = null, paused = false, initialDelayMs = 0, debounceMs = 0, changeKey = null }) => {
   const workspaceActive = useWorkspaceActive();
   const pageVisible = usePageVisible();
   const active = workspaceActive && !paused && pageVisible;
@@ -13,6 +13,9 @@ export const usePolling = ({ enabled = true, intervalMs, poll, reset = null, pau
   const runTokenRef = useRef(0);
   const promiseRef = useRef(null);
   const triggerRef = useRef(null);
+  const retryDelayRef = useRef(0);
+  const cadenceRef = useRef(intervalMs);
+  const activationRef = useRef(null);
 
   const clearScheduled = useCallback(() => {
     if (timeoutRef.current) {
@@ -28,10 +31,19 @@ export const usePolling = ({ enabled = true, intervalMs, poll, reset = null, pau
       let nextIntervalMs = intervalMs;
       try {
         const requestedInterval = await poll(controller.signal);
-        if (requestedInterval === null || requestedInterval === false) {
+        if (requestedInterval?.retry) {
+          retryDelayRef.current = Math.min(60000, retryDelayRef.current ? retryDelayRef.current * 2 : Math.max(5000, cadenceRef.current ?? intervalMs ?? 0));
+          nextIntervalMs = retryDelayRef.current;
+        } else if (requestedInterval === null || requestedInterval === false) {
+          retryDelayRef.current = 0;
           nextIntervalMs = null;
+          cadenceRef.current = null;
         } else if (Number.isFinite(Number(requestedInterval)) && Number(requestedInterval) > 0) {
+          retryDelayRef.current = 0;
           nextIntervalMs = Number(requestedInterval);
+          cadenceRef.current = nextIntervalMs;
+        } else {
+          retryDelayRef.current = 0;
         }
       } finally {
         if (controllerRef.current === controller) controllerRef.current = null;
@@ -68,6 +80,10 @@ export const usePolling = ({ enabled = true, intervalMs, poll, reset = null, pau
   }, []);
 
   useEffect(() => {
+    const activation = activationRef.current;
+    const delay = active && activation?.active && activation.key !== changeKey ? debounceMs : initialDelayMs;
+    if (!activation?.active || activation.key !== changeKey) { retryDelayRef.current = 0; cadenceRef.current = intervalMs; }
+    activationRef.current = { active, key: changeKey };
     const previous = resetSource.current;
     if (!previous || previous.poll !== poll || previous.reset !== reset || previous.enabled !== enabled) {
       reset?.();
@@ -79,7 +95,7 @@ export const usePolling = ({ enabled = true, intervalMs, poll, reset = null, pau
     if (!enabled || !active) return undefined;
 
     runTokenRef.current += 1;
-    if (initialDelayMs) timeoutRef.current = setTimeout(() => { promiseRef.current = run(runTokenRef.current); }, initialDelayMs);
+    if (delay) timeoutRef.current = setTimeout(() => { promiseRef.current = run(runTokenRef.current); }, delay);
     else promiseRef.current = run(runTokenRef.current);
 
     return () => {
@@ -88,7 +104,7 @@ export const usePolling = ({ enabled = true, intervalMs, poll, reset = null, pau
       clearScheduled();
       if (controllerRef.current) controllerRef.current.abort();
     };
-  }, [clearScheduled, enabled, active, run, reset, poll, initialDelayMs]);
+  }, [clearScheduled, enabled, active, run, reset, poll, initialDelayMs, debounceMs, changeKey, intervalMs]);
 
   return trigger;
 };

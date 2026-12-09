@@ -18,3 +18,8 @@ mod worker_resume;
 pub(crate) mod performance;
 
 pub(crate) mod campaign_resources;
+
+pub(crate) mod publications;
+
+#[cfg(test)]
+mod traffic_tests;

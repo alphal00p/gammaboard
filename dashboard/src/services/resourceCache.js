@@ -37,9 +37,28 @@ export function readResourceCache(key) {
   entries.set(key, entry);
   return entry.value;
 }
+// Bounded heap estimate without allocating a second JSON representation of plots.
+export function resourceBytes(value, limit = MAX_BYTES) {
+  let total = 0;
+  const seen = new WeakSet();
+  const visit = (value, depth = 0) => {
+    if (total > limit) return;
+    if (depth > 128) { total = limit + 1; return; }
+    if (value == null) { total += 4; return; }
+    if (typeof value === "string") { total += 16 + value.length * 2; return; }
+    if (typeof value !== "object") { total += 8; return; }
+    if (seen.has(value)) return;
+    seen.add(value); total += 32;
+    if (ArrayBuffer.isView(value)) { total += value.byteLength; return; }
+    if (Array.isArray(value)) { for (const child of value) { total += 8; visit(child, depth + 1); if (total > limit) break; } }
+    else for (const key of Object.keys(value)) { total += 16 + key.length * 2; visit(value[key], depth + 1); if (total > limit) break; }
+  };
+  visit(value); return total;
+}
+
 export function writeResourceCache(key, value, version = revision) {
   if (!key || !isResourceCurrent(version)) return;
-  const size = JSON.stringify(value).length * 2;
+  const size = resourceBytes(value);
   deleteResourceCache(key);
   if (size > MAX_BYTES) return;
   entries.set(key, { value, bytes: size, saved: Date.now() });

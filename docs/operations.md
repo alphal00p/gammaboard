@@ -392,14 +392,19 @@ available uncertainties. Observable identity is its name, not its display title.
   Definitions and eligibility are checked again transactionally; stale previews
   must be reviewed again. Confirmed requests are safe to retry.
 - **Manage children:** create a fresh child from TOML, optionally starting from
-  another child's current definition; delete a child after confirmation; or adopt
+  another child's current definition, release a child as a standalone run, delete a child, or adopt
   a compatible standalone integration run from this database. Adoption retains its
   ID, tasks, results and checkpoints, counts its existing work, and transfers its
   worker pool. An active run drains and releases its old runtime first. A paused
   run with outstanding samples must be resumed before adoption. Pending worker
-  launches and known shared accumulator ancestry prevent adoption. Deletion removes
-  the contribution from future totals but retains spent samples and CPU time.
-  The last remaining child cannot be deleted.
+  launches and known shared accumulator ancestry prevent adoption. Release keeps the run
+  ID, queue, results and recovery checkpoint. Assign workers to continue it independently.
+  Campaign workers stay in the parent pool. Both release and deletion remove the
+  child's contribution, produced samples and unused reservation from campaign totals.
+  The edit history records produced and completed samples and CPU-hours at removal.
+  Campaign progression plots start a new series when membership changes.
+  The sample cap applies to the current members, so replacing children can spend
+  more than the cap over the campaign's lifetime. Keep at least one child.
 
 Integration-campaign children also expose the ordinary **Add tasks** button and
 pending-task trashcan. Other controller-managed queues remain read-only. Appending

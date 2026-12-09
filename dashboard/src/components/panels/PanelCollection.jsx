@@ -88,7 +88,7 @@ const buildRenderablePanels = (panelSpecs, panelStates, panelValues) => {
     const sourcePanelId = bundlePanel?.descriptor?.panel_id || "histogram_bundle";
     const selectedFromValue = readHistogramBundleSelectedValue(bundlePanel.value);
     const selectedName =
-      selectedFromValue ??
+      (selectedFromValue && histograms[selectedFromValue] ? selectedFromValue : null) ??
       payload?.primary_histogram_name ??
       Object.keys(histograms).find((key) => key && typeof histograms[key] === "object") ??
       null;
@@ -118,6 +118,9 @@ const buildRenderablePanels = (panelSpecs, panelStates, panelValues) => {
           phase: selectedHistogram.phase,
           value_transform: selectedHistogram.value_transform,
           sample_count: selectedHistogram.sample_count,
+          pooled_histogram: selectedHistogram.pooled_statistics_payload ?? (selectedHistogram.correlations ? selectedHistogram : null),
+          raw_histogram: selectedHistogram.statistics_payload ?? (selectedHistogram.correlations ? selectedHistogram : null),
+          statistical_status: selectedHistogram.statistical_status,
           x_min: selectedHistogram.x_min,
           x_max: selectedHistogram.x_max,
           discrete_ordering: selectedHistogram.discrete_ordering,

@@ -67,9 +67,9 @@ export const figureCsv = (payload) => {
       const grid=data.integrand_values.map((v,i)=>{
         const pdf=data.strata?data.strata.pdf_values[k][i]:data.pdf_values[i];
         const actual=data.strata?.actual_strata[i];
-        return ["grid",axes.x[i%axes.x.length],null,axes.y?.[Math.floor(i/axes.x.length)],prefix,p,actual==null?null:prefixes[actual],v,pdf,p!=null&&p>0&&pdf!=null?pdf/p:null,data.target_label,data.global_abs_integrand_norm];
+        return ["grid",axes.x[i%axes.x.length],null,axes.y?.[Math.floor(i/axes.x.length)],prefix,p,actual==null?null:prefixes[actual],v,pdf,p!=null&&p>0&&pdf!=null?pdf/p:null,data.target_label,data.reference?.value];
       });
-      const steps=data.pdf_steps?.densities[k]?.map((pdf,i)=>["pdf_interval",data.pdf_steps.edges[i],data.pdf_steps.edges[i+1],null,prefix,p,null,null,pdf,p!=null&&p>0&&pdf!=null?pdf/p:null,data.target_label,data.global_abs_integrand_norm])||[];
+      const steps=data.pdf_steps?.densities[k]?.map((pdf,i)=>["pdf_interval",data.pdf_steps.edges[i],data.pdf_steps.edges[i+1],null,prefix,p,null,null,pdf,p!=null&&p>0&&pdf!=null?pdf/p:null,data.target_label,data.reference?.value])||[];
       return [...grid,...steps];
     });
   } else if (Array.isArray(state?.points) && state.points.some(point => Object.hasOwn(point,"pdf"))) {

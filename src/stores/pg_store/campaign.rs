@@ -62,6 +62,29 @@ pub fn settings(spec: &RunTaskSpec) -> Value {
 }
 
 impl PgStore {
+    /// Only target metadata is needed for child comparisons, not task output.
+    pub async fn campaign_child_targets(
+        &self,
+        run: i32,
+        task: i64,
+    ) -> Result<std::collections::BTreeMap<i32, crate::core::target::RunTarget>, StoreError> {
+        let rows: Vec<(i32, Value, Option<Value>)> = sqlx::query_as(
+            "SELECT id,target,target_error FROM runs WHERE parent_run_id=$1 AND parent_task_id=$2 AND spawn_kind='integration_campaign' AND target IS NOT NULL",
+        )
+        .bind(run)
+        .bind(task)
+        .fetch_all(self.pool())
+        .await?;
+        rows.into_iter()
+            .map(|(id, target, error)| {
+                let target = crate::core::target::RunTarget::parse(Some(&target), error.as_ref())
+                    .map_err(StoreError::invalid_input)?
+                    .ok_or_else(|| StoreError::invalid_input("missing child target"))?;
+                Ok((id, target))
+            })
+            .collect()
+    }
+
     /// Allocated core-hours of result-publishing sample tasks, including live
     /// worker accounting that has not yet been folded into the task baseline.
     pub async fn campaign_publishing_core_hours(

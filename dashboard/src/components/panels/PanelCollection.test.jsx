@@ -900,3 +900,17 @@ test("component names x and y cannot overwrite a line plot's independent coordin
   expect(option.series.find((series) => series.id === "x").data).toEqual([[0, 1], [0.5, -1], [1, 1]]);
   expect(option.series.find((series) => series.id === "y").data).toEqual([[0, -1], [0.5, 1], [1, -1]]);
 });
+
+test.each([
+  [{ x_min: 0, x_max: 5, value: 2, error: 0.1 }],
+  [{ bin_id: 7, label: "GL1", x_min: null, x_max: null, value: 2, error: 0.1 }],
+])("renders regular-run published observable bins: %j", (bin) => {
+  const bins = [bin];
+  render(<PanelCollection panelSpecs={[{panel_id: "gammaloop_histogram_bundle", kind: "table", label: "Observables"}]}
+    panelStates={[{panel_id: "gammaloop_histogram_bundle", kind: "table", columns: ["Name"], rows: [["h"]], row_keys: ["h"],
+      payload: {expands_to: {kind: "histogram", source: "selected_row"}, primary_histogram_name: "h",
+        omitted_incompatible_histograms: ["other"], histograms: {h: {title: "Histogram", sample_count: 100, bins}}}}]} />);
+  expect(screen.queryByText("No plot data available.")).not.toBeInTheDocument();
+  expect(screen.getAllByTestId("histogram-chart").length).toBeGreaterThan(0);
+  expect(screen.getByText("1 incompatible observable was omitted from the combined result.")).toBeInTheDocument();
+});

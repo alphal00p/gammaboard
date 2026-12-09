@@ -23,17 +23,19 @@ pub struct PdfReference {
 pub fn projection(state: &AccumulatorState) -> Option<PdfProjection> {
     use crate::core::TrainingProjection;
     let gamma = match state {
-        AccumulatorState::Gammaloop(s) => Some(s),
+        AccumulatorState::Gammaloop(s) => Some(s.as_ref()),
         AccumulatorState::Stratified(s) => s.pooled.as_deref(),
         _ => None,
     };
     if let Some(gamma) = gamma {
         use crate::evaluation::evaluator::gammaloop::TrainingProjection as Phase;
-        let (key, label, nonnegative) = match gamma.training_projection? {
+        let (key, label, nonnegative) = match gamma.training_projection {
             Phase::Real => ("real", "Re(f)", false),
             Phase::Imag => ("imag", "Im(f)", false),
             Phase::Abs => ("norm", "|f|", true),
             Phase::AbsSq => ("norm_squared", "|f|²", true),
+            // The reference integrand projection has no observable component.
+            Phase::Component(_) => return None,
         };
         return Some(PdfProjection {
             key: key.into(),
@@ -130,15 +132,15 @@ mod tests {
                 .ingest_vector(&[x, 10.0], &crate::Point::new(vec![], vec![], 1.0))
                 .unwrap();
         }
-        assert!(reference(&AccumulatorState::Gammaloop(state.clone())).is_none());
-        state.training_projection = Some(TrainingProjection::Real);
-        let r = reference(&AccumulatorState::Gammaloop(state.clone())).unwrap();
+        assert!(reference(&AccumulatorState::Gammaloop(Box::new(state.clone()))).is_some());
+        state.training_projection = TrainingProjection::Real;
+        let r = reference(&AccumulatorState::Gammaloop(Box::new(state.clone()))).unwrap();
         assert_eq!(
             (r.value, r.error, r.sample_count),
             (2.0, Some(1.0), Some(2))
         );
-        state.training_projection = Some(TrainingProjection::Imag);
-        let r = reference(&AccumulatorState::Gammaloop(state)).unwrap();
+        state.training_projection = TrainingProjection::Imag;
+        let r = reference(&AccumulatorState::Gammaloop(Box::new(state))).unwrap();
         assert_eq!((r.value, r.error), (10.0, Some(0.0)));
     }
 

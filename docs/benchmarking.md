@@ -24,6 +24,7 @@ worker interpreter. `CARGO_TARGET_DIR` is honored. `just benchmark` is shorthand
 | Training barriers, uniform/guided scheduling and transport costs | [Consolidated synthetic/physics suite](../benchmarks/synthetic/README.md#consolidated-fixed-work-comparison) | [Automatic scheduling](benchmarks/automatic-scheduling-20261205.md) |
 | Dashboard initial loads, unchanged reloads and new publications | [Dashboard fixture and campaign scaling guide](../benchmarks/dashboard/README.md) | [Task performance](task-performance-measurements.md), [campaign scaling](campaign-incremental-resources.md) |
 | Native/process evaluator correctness without a database | [Synthetic evaluator kit](../benchmarks/synthetic/README.md#check-without-a-database) | Tests run in CI |
+| GammaLoop metadata, FeynKit observables and result pipelines | [Migration suite](../benchmarks/hepkit/README.md) | [Design and measurement boundaries](benchmarks/hepkit-observables-plan.md) |
 
 The [benchmark index](benchmarks/README.md) distinguishes these from historical
 experiments. Recorded numbers are tied to their source/fixture hashes; they are

@@ -6,9 +6,8 @@ use serde::Deserialize;
 #[serde(deny_unknown_fields)]
 pub struct EvalBatch {
     pub nr_samples: usize,
-    pub components: Vec<String>,
     #[serde(default)]
-    pub observable_encoding: Option<String>,
+    observable_weights: bool,
     xs_discrete_offsets: Option<Vec<usize>>,
     xs_continuous_offsets: Option<Vec<usize>>,
 }
@@ -33,12 +32,30 @@ impl EvalBatch {
         let discrete_len = discrete[self.nr_samples];
         let expected = discrete_len
             .checked_add(continuous[self.nr_samples])
+            .and_then(|n| {
+                n.checked_add(if self.observable_weights {
+                    self.nr_samples
+                } else {
+                    0
+                })
+            })
             .and_then(|n| n.checked_mul(8));
         ensure!(
             expected == Some(binary.len()),
             "binary length does not match coordinates"
         );
-        let (discrete_bytes, continuous_bytes) = binary.split_at(discrete_len * 8);
+        let (discrete_bytes, remaining) = binary.split_at(discrete_len * 8);
+        let (continuous_bytes, weights) = remaining.split_at(continuous[self.nr_samples] * 8);
+        let weights = weights
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|v| f64::from_le_bytes(*v))
+            .collect::<Vec<_>>();
+        ensure!(
+            weights.iter().all(|w| w.is_finite()),
+            "non-finite observable weight"
+        );
         let ds: Vec<_> = discrete_bytes
             .as_chunks::<8>()
             .0
@@ -56,7 +73,11 @@ impl EvalBatch {
             Point::new(
                 xs[continuous[i]..continuous[i + 1]].to_vec(),
                 ds[discrete[i]..discrete[i + 1]].to_vec(),
-                1.0, // Sampling weights belong to the host, never to this process.
+                if self.observable_weights {
+                    weights[i]
+                } else {
+                    1.0
+                },
             )
         }));
         domain.validate_batch(&batch).map_err(anyhow::Error::msg)?;
@@ -98,8 +119,7 @@ mod tests {
             {"index":1,"domain":{"rectangular":{"continuous_dims":2,"discrete_cardinalities":[]}}}
         ]}}))
         .unwrap();
-        let params =
-            json!({"nr_samples":2,"components":["real","imag"],"xs_continuous_offsets":[0,1,3]});
+        let params = json!({"nr_samples":2,"xs_continuous_offsets":[0,1,3]});
         let bytes: Vec<_> = [0_i64, 1]
             .into_iter()
             .flat_map(i64::to_le_bytes)

@@ -16,7 +16,7 @@ function TaskOutputSource(props) {
   const campaign = !props.readOnly && props.task?.task_kind === "integration_campaign";
   const custom = campaign && ["diagnostics", "scheduling", "children"].includes(view);
   const output = useTaskOutput({ runId: props.runId, taskId: props.task?.id ?? null,
-    section: custom || (!campaign && ["scheduling", "children"].includes(view)) ? "result" : view, paused: custom, pollMs: campaign ? 10000 : 3000, refreshKey: props.task?.state });
+    section: custom || (!campaign && ["scheduling", "children"].includes(view)) ? "result" : view, paused: custom, pollMs: 10000, refreshKey: props.task?.state });
   return <TaskOutputContent {...props} view={view} onViewChange={props.onViewChange ?? ((next) => setLocalView(next))} output={output} />;
 }
 
@@ -74,7 +74,7 @@ const TaskOutputContent = ({ runId, task, title = "Selected task output", onSele
       level="detail" panelId="task-output-panel" />
     <Box role="tabpanel" id="task-output-panel" aria-labelledby={`task-output-tab-${view}`} aria-label={title}>
     {campaign && <>
-      <WorkspacePanel id="task-output" value="children" active={view === "children"}><CampaignChildren runId={runId} taskId={task.id} /></WorkspacePanel>
+      <WorkspacePanel id="task-output" value="children" active={view === "children"}><CampaignChildren runId={runId} taskId={task.id} onSelectRun={onSelectRun} /></WorkspacePanel>
       <WorkspacePanel id="task-output" value="scheduling" active={view === "scheduling"}><CampaignScheduling runId={runId} taskId={task.id} /></WorkspacePanel>
       <WorkspacePanel id="task-output" value="diagnostics" active={view === "diagnostics"}><CampaignDiagnostics runId={runId} taskId={task.id} /></WorkspacePanel>
     </>}

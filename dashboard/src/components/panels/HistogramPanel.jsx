@@ -6,6 +6,7 @@ import { Alert, Box, Button, Card, CardContent, FormControl, MenuItem, Select, S
 import { asArray } from "../../utils/collections";
 import { formatScientific, numberOrNaN } from "../../utils/formatters";
 import RebinControl from "./RebinControl";
+import { useObservableRebin } from "./useObservableRebin";
 import { rebinHistogramBins, alignComparisonBins, alignCumulativeBins } from "./histogramRebin";
 import FigureExportActions from "./FigureExportActions";
 import { observableLabel } from "./observableLabels";
@@ -195,8 +196,11 @@ const HistogramPanel = ({
       .map((name) => bundle.histograms[name].bins.length))));
   const requestedRebinFactor = view.rebin_factors?.[baseRebinKey] ?? 1;
   const rebinFactor = canRebin ? Math.min(requestedRebinFactor, mergeLimit) : 1;
-  const rebinned = useMemo(() => canRebin ? rebinView(sortedBaseBins, rebinFactor) : { bins: sortedBaseBins },
-    [canRebin, sortedBaseBins, rebinFactor]);
+  const recordedRebin = useObservableRebin(canRebin ? state?.raw_histogram : null, rebinFactor);
+  const rebinned = useMemo(() => recordedRebin.error ? { bins: sortedBaseBins, error: recordedRebin.error } : recordedRebin.exact
+    ? { bins: buildHistogramData(recordedRebin.bins), error: null }
+    : canRebin ? rebinView(sortedBaseBins, rebinFactor) : { bins: sortedBaseBins },
+    [canRebin, sortedBaseBins, rebinFactor, recordedRebin.exact, recordedRebin.bins, recordedRebin.error]);
   const bins = useMemo(
     () => (histogramMode === HISTOGRAM_MODE_CDF ? buildCdfBins(rebinned.bins) : rebinned.bins),
     [histogramMode, rebinned.bins],
@@ -698,11 +702,12 @@ const HistogramPanel = ({
   );
 
   // PDF pages use the same plot options, without mounting interactive charts.
+  if (renderPlots && recordedRebin.loading) return null;
   if (renderPlots) return renderPlots({
     histogramOption, relativeOption: showRelativeErrors ? relativeOption : null,
     ratioOption: showRatio ? ratioOption : null, bins,
     errors: [rebinned.error, ...overlaySeries.map((series) => series.rebinError)].filter(Boolean),
-    approximateErrors: rebinFactor > 1 || comparedOverlaySeries.some((series) => series.merged),
+    approximateErrors: (rebinFactor > 1 && !recordedRebin.exact) || comparedOverlaySeries.some((series) => series.merged),
     cumulativeErrorsUnavailable: histogramMode === HISTOGRAM_MODE_CDF,
     unmatchedComparison: comparedOverlaySeries.some((series) => series.unmatched),
   });
@@ -715,8 +720,8 @@ const HistogramPanel = ({
             <FigureExportActions
               baseName={state?.name || state?.panel_id || title || "histogram"}
               displayTitle={displayTitle}
-              showExport={showExportAction}
-              payload={{ panel_id: state?.panel_id ?? null, kind: "histogram", state: { ...state, bins }, comparison_series: comparedOverlaySeries, histogram_mode: histogramMode, rebin_factor: rebinFactor, comparison_density_inputs: view.density_inputs, uncertainty_note: "Merged-bin errors assume uncorrelated bins. Cumulative errors are unavailable without covariance.", xScale: effectiveXScale, yScale }}
+              showExport={showExportAction && !recordedRebin.error}
+              payload={{ panel_id: state?.panel_id ?? null, kind: "histogram", state: { ...state, bins }, comparison_series: comparedOverlaySeries, histogram_mode: histogramMode, rebin_factor: rebinFactor, comparison_density_inputs: view.density_inputs, uncertainty_note: recordedRebin.exact ? "Source merged-bin errors use recorded statistics. Comparison merges may use the uncorrelated-bin approximation." : "Merged-bin errors assume uncorrelated bins. Cumulative uncertainties are not displayed.", xScale: effectiveXScale, yScale }}
               elementRef={figureRef}
               onResetView={
                 showResetViewAction ? () => {
@@ -728,8 +733,9 @@ const HistogramPanel = ({
           ) : null}
           <PanelInfo title={displayTitle} notes={[
             "Merge bins applies the same grouping to the result and every selected comparison, limited by the shortest selected histogram. It changes the display only; a smaller final group is retained.",
-            "Merged-bin errors use an uncorrelated-bin approximation; cross-bin covariance is unavailable.",
-            "Cumulative uncertainties are unavailable without covariance between bins.",
+            recordedRebin.exact ? "Source bins use recorded moments, including covariance where required. Uncertainties appear only when available; comparison merges may still use the uncorrelated-bin approximation." : "Merged-bin errors use an uncorrelated-bin approximation when the necessary moments are unavailable.",
+            recordedRebin.reason || "Covariance recording follows the observable definition; this view does not enable it.",
+            "Cumulative uncertainties are not displayed.",
             "The comparison plot shows 1 − result / reference, with agreement at zero. Matching intervals or exact sums of finer bins are required.",
           ]} />
         </PanelHeader>
@@ -737,6 +743,9 @@ const HistogramPanel = ({
           {extraControls}
           {canRebin && <RebinControl value={rebinFactor} max={mergeLimit}
             onChange={(factor) => changeRebinView({ rebinFactors: { [baseRebinKey]: factor } })} />}
+          {canRebin && <Typography variant="caption" color="text.secondary" sx={{ minWidth: 160 }}>
+            {recordedRebin.loading ? "Checking recorded statistics…" : recordedRebin.error ? "Rebin unavailable" : rebinFactor > 1 ? recordedRebin.exact ? recordedRebin.statistical_status?.marginal_uncertainties === "available" ? "Recorded uncertainty" : "Uncertainty unavailable" : "Approximate merged errors" : "\u00a0"}
+          </Typography>}
           {declaredViews.length > 1 ? (
             <FormControl size="small" sx={{ minWidth: 152 }}>
               <Select

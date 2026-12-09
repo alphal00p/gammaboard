@@ -9,14 +9,13 @@ test-recovery seeds="17,41":
 process-rust-evaluator-sif:
     scripts/build_process_rust_evaluator_sif.sh
 
-# Prepare the physics state used by the GammaLoop dashboard example.
-prepare-gammaloop *args:
-    cargo run --locked --example prepare_gammaloop -- {{args}}
-
-# Prepare a state from a user-supplied GammaLoop card.
+# Prepare the bundled example or a state from --card, with pinned GammaLoop.
 [positional-arguments]
-prepare-gammaloop-custom *args:
-    cargo run --locked --example prepare_gammaloop_custom -- "$@"
+prepare-gammaloop *args:
+    cargo run --locked --example prepare_gammaloop -- "$@"
+
+# Compatibility for existing custom-card commands.
+alias prepare-gammaloop-custom := prepare-gammaloop
 
 # Separate 1D path experiment; the dashboard examples use a 2D surface.
 stratification-ab *args:

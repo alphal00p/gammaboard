@@ -10,8 +10,10 @@ optional reproducible environment; startup does not require Nix.
 
 ## Build features
 
-The default build includes `gammaloop`, which enables `symbolica`. Feature flags
-select computation backends; the persisted model and API protocol are shared.
+The default build includes `gammaloop`, which enables `symbolica`. The `symbolica`
+feature also includes standalone FeynKit observables; observable process workers,
+accumulators and exports do not require native GammaLoop. The base build stays
+free of both Symbolica and GammaLoop.
 
 ```bash
 cargo build --release --workspace --bins
@@ -42,12 +44,12 @@ Direct Cargo commands still require the feature flags above; changing Cargo flag
 does not change the shell's available tools. Outside Nix, install FORM separately
 when needed for GammaLoop state generation.
 
-Run and task validation reuse GammaLoop domain metadata for matching evaluator
-configurations. The bounded in-memory cache checks saved-state files for changes;
-it is cleared on service restart. Configurations with preprocessing commands or
-writable preprocessing bypass the cache. Workers still construct their own evaluators.
-Campaign edit confirmation rechecks queue revisions and state-file identities before
-committing; expensive discovery runs outside the controller lock.
+Run/task validation and sampler setup read GammaLoop's saved metadata without
+loading evaluators. Descriptions are cached by configuration and checked against
+the saved revision; evaluator workers load that revision explicitly. Campaign
+confirmation rechecks revision identities before committing. See the
+[observable and metadata migration](gammaloop-observables.md) for state preparation,
+observable transport and fresh-install requirements.
 
 For an installed client, service discovery checks `GAMMABOARD_SERVICE_BINARY`, then
 a sibling `gammaboard`, then `PATH`. An invalid explicit override fails. Remote
@@ -113,6 +115,10 @@ A process manager can own the foreground command. Startup snapshots and
 shutdown requests live in PostgreSQL and survive service restart.
 
 ## Authentication and browser access
+
+This section configures HTTP clients and the dashboard. Worker connections use
+PostgreSQL authentication independently; an API token does not authorize database
+access. For hybrid deployments, see the separate [SSH and TCP database setup](../ops/hybrid/README.md).
 
 Set `[server.auth]` with `admin_password_hash`, `session_secret` and optional
 `session_version`. Generate a hash with `gammaboard auth hash-password
@@ -194,3 +200,7 @@ jobs receive their own frozen database configuration.
 termination and supports forced cleanup when the service is unavailable or queued.
 Site examples: [Slurm/UBELIX](../ops/slurm/examples/ubelix.toml) and
 [ITPhlies](../ops/itphlies/README.md).
+
+For a local controller/database with remote evaluators, use the
+[hybrid deployment](hybrid-slurm.md) instead. Its worker allocations are submitted
+manually, independently of the cluster control helper.

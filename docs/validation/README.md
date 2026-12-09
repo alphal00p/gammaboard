@@ -26,6 +26,10 @@ Numerical results and historical method/field names are preserved as recorded.
 - [Campaign concurrency — 2026-10-29](2026-10-29-campaign-concurrency.md)
 - [UBELIX lifecycle and checkout deployment — 2026-10-29](2026-10-29-ubelix-lifecycle.md)
 - [Default examples validation — 2026-10-30](2026-10-30-default-examples.md)
+- [Slurm native preparation and main compatibility — 2026-12-01](2026-12-01-slurm-native-preparation.md)
+- [Hybrid operation with 128 evaluators — 2026-12-02](2026-12-02-hybrid-128-evaluators.md)
+- [Hybrid GL638 on UBELIX, SSH and TCP — 2026-12-08](2026-12-08-ubelix-gl638.md)
+- [Hybrid GL638 on UBELIX after the FeynKit protocol 5 pin — 2026-12-09](2026-12-09-ubelix-gl638-hybrid.md)
 
 ## Benchmark records
 

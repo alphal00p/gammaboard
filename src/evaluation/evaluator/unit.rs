@@ -8,7 +8,7 @@ use crate::utils::synthetic_timing::{TimingModel, TimingStats};
 use crate::{AccumulatorConfig, EvalBatchOptions};
 use serde::{Deserialize, Serialize};
 
-#[cfg(feature = "gammaloop")]
+#[cfg(feature = "symbolica")]
 #[path = "unit_observables.rs"]
 mod observables;
 
@@ -24,8 +24,8 @@ pub struct UnitEvaluator {
     timing_stats: TimingStats,
     observables: Option<UnitObservablesParams>,
     observable_samples: u64,
-    #[cfg(feature = "gammaloop")]
-    observable_template: Option<crate::evaluation::observables::ObservableSnapshotBundle>,
+    #[cfg(feature = "symbolica")]
+    observable_runtime: Option<observables::SyntheticObservables>,
 }
 
 impl UnitEvaluator {
@@ -41,8 +41,8 @@ impl UnitEvaluator {
             timing_stats: TimingStats::default(),
             observables: None,
             observable_samples: 0,
-            #[cfg(feature = "gammaloop")]
-            observable_template: None,
+            #[cfg(feature = "symbolica")]
+            observable_runtime: None,
         }
     }
 
@@ -190,9 +190,9 @@ impl UnitEvaluatorParams {
                     "unit observables require positive histogram/bin counts, 1 <= filled_bins_per_sample <= bins, and at most 1,000,000 total bins",
                 ));
             }
-            #[cfg(not(feature = "gammaloop"))]
+            #[cfg(not(feature = "symbolica"))]
             return Err(EngineError::build(
-                "unit observables require the gammaloop feature",
+                "unit observables require the symbolica feature",
             ));
         }
         Ok(())
@@ -250,10 +250,10 @@ impl Evaluator for UnitEvaluator {
         emit: &mut dyn FnMut(crate::SampleOutput) -> Result<(), EngineError>,
     ) -> Result<(), EngineError> {
         request.validate(&self.descriptor())?;
-        #[cfg(feature = "gammaloop")]
-        if request.observables && self.observable_template.is_none() {
-            self.observable_template =
-                Some(observables::template(self.observables.as_ref().unwrap()));
+        #[cfg(feature = "symbolica")]
+        if request.observables && self.observable_runtime.is_none() {
+            self.observable_runtime =
+                Some(observables::template(self.observables.as_ref().unwrap())?);
         }
         for (_point, value) in batch.points().iter().zip(self.calculate_values(batch)?) {
             #[allow(unused_mut)]
@@ -264,14 +264,14 @@ impl Evaluator for UnitEvaluator {
                     .map(|component| if component == "imag" { 0.0 } else { value })
                     .collect(),
             );
-            #[cfg(feature = "gammaloop")]
+            #[cfg(feature = "symbolica")]
             if request.observables {
-                output.observables = Some(observables::sample(
-                    self.observable_template.as_ref().unwrap(),
+                output.observable_sample = Some(observables::sample(
+                    self.observable_runtime.as_mut().unwrap(),
                     self.observables.as_ref().unwrap(),
                     _point,
                     value,
-                ));
+                )?);
                 self.observable_samples += 1;
             }
             emit(output)?;
@@ -401,7 +401,7 @@ mod tests {
             assert!(config.resolve_descriptor().is_err());
             assert!(config.build().is_err());
         }
-        #[cfg(not(feature = "gammaloop"))]
+        #[cfg(not(feature = "symbolica"))]
         assert!(
             UnitEvaluator::from_params(UnitEvaluatorParams {
                 observables: Some(Default::default()),
@@ -411,7 +411,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "gammaloop")]
+    #[cfg(feature = "symbolica")]
     #[test]
     fn synthetic_observables_preserve_totals_occupancy_and_sample_identity() {
         let batch = Batch::from_iter([
@@ -439,7 +439,7 @@ mod tests {
                 })
                 .unwrap();
             assert!(
-                evaluator.observable_template.is_none(),
+                evaluator.observable_runtime.is_none(),
                 "values-only must not construct histograms"
             );
             assert_eq!(evaluator.observable_samples, 0);
@@ -450,7 +450,11 @@ mod tests {
             let mut all = Vec::new();
             evaluator
                 .evaluate(&batch, &request, &mut |sample| {
-                    for histogram in sample.observables.as_ref().unwrap().histograms.values() {
+                    let contribution = sample.observable_sample.as_ref().unwrap();
+                    let mut receiver = contribution.definition.accumulator();
+                    receiver.accumulate_sample(&contribution.sample).unwrap();
+                    let snapshot = receiver.snapshot_bundle();
+                    for histogram in snapshot.histograms.values() {
                         assert_eq!(histogram.bins.len(), 16);
                         assert_eq!(
                             histogram.bins.iter().filter(|b| b.entry_count > 0).count(),
@@ -459,15 +463,19 @@ mod tests {
                         assert_eq!(histogram.sample_count, 1);
                         assert!(
                             (histogram.bins.iter().map(|b| b.sum_weights).sum::<f64>()
-                                - sample.values[0])
-                                .abs()
+                                - sample.values[0] * batch.points()[all.len()].total_weight())
+                            .abs()
                                 < 1e-14
                         );
                         for bin in &histogram.bins {
                             assert_eq!(bin.sum_weights_squared, bin.sum_weights.powi(2));
                         }
                     }
-                    all.push(serde_json::to_value(sample).unwrap());
+                    all.push((
+                        sample.values,
+                        contribution.sample.clone(),
+                        contribution.definition.id(),
+                    ));
                     Ok(())
                 })
                 .unwrap();
@@ -476,7 +484,12 @@ mod tests {
                 let mut fresh = UnitEvaluator::from_params(config.clone()).unwrap();
                 fresh
                     .evaluate(&Batch::new(vec![point.clone()]), &request, &mut |sample| {
-                        split.push(serde_json::to_value(sample).unwrap());
+                        let contribution = sample.observable_sample.unwrap();
+                        split.push((
+                            sample.values,
+                            contribution.sample,
+                            contribution.definition.id(),
+                        ));
                         Ok(())
                     })
                     .unwrap();

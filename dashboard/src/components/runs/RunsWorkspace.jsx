@@ -96,7 +96,7 @@ function RunContent({ run, runs, workers, isConnected, disabled, notify, onSelec
   const view = navigation?.runTab ?? localView;
   const setView = (runTab) => onNavigate ? onNavigate({ runTab }) : setLocalView(runTab);
   const { authenticated } = useAuth();
-  const { tasks, isLoading: tasksLoading, error: tasksError } = useRunTasks(run.run_id, 2000);
+  const { tasks, isLoading: tasksLoading, error: tasksError } = useRunTasks(run.run_id, 5000);
   const [selectedId, setSelectedId] = useState(null);
   const loading = useRef(null);
   useEffect(() => () => loading.current?.abort(), []);
@@ -111,7 +111,7 @@ function RunContent({ run, runs, workers, isConnected, disabled, notify, onSelec
   const campaignView = !run.archived && run.kind === "integration_campaign" && ["diagnostics", "scheduling", "children"].includes(taskTab);
   const taskOutput = useTaskOutput({ runId: run.run_id, taskId: selectedTask?.id ?? null,
     section: view === "summary" ? "summary" : campaignView || (["scheduling", "children"].includes(taskTab) && (run.archived || run.kind !== "integration_campaign")) ? "result" : taskTab,
-    pollMs: run.kind === "integration_campaign" ? 10000 : 3000,
+    pollMs: 10000,
     refreshKey: selectedTask?.state, paused: !["tasks", "summary"].includes(view) || (view === "tasks" && campaignView) });
   const selectTask = (taskId) => { setSelectedId(taskId); onNavigate?.({ taskId: String(taskId) }); };
   useEffect(() => {

@@ -1,0 +1,14 @@
+name = "hybrid-worker"
+externally_managed = true
+
+[paths]
+state_dir = "/gb-worker/control"
+log_dir = "/gb-worker/logs"
+temp_dir = "/gb-worker/tmp"
+template_dir = "/gb-resources/templates"
+resource_roots = ["/gb-resources"]
+
+[database]
+mode = "external"
+# Match the database name, user and port of the existing local instance.
+url = "postgresql://postgres@localhost:5400/gammaboard_db?host=/gb-db"

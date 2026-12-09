@@ -6,10 +6,9 @@ use crate::core::{AccumulatorMomentConfig, EngineError, RunSpec, TrainingProject
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GammaLoopAccumulatorState {
     pub estimate: VectorAccumulatorState,
+    pub training_projection: crate::evaluation::evaluator::gammaloop::TrainingProjection,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub training_projection: Option<crate::evaluation::evaluator::gammaloop::TrainingProjection>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub training_norm_sqr: Option<Box<super::ScalarAccumulatorState>>,
+    pub training_auxiliary: Option<Box<super::ScalarAccumulatorState>>,
     #[serde(default)]
     pub diagnostics: GammaLoopDiagnostics,
 }
@@ -85,8 +84,8 @@ impl Default for GammaLoopAccumulatorState {
                 AccumulatorMomentConfig::MaxOrder4,
             ),
             diagnostics: GammaLoopDiagnostics::default(),
-            training_projection: None,
-            training_norm_sqr: None,
+            training_projection: crate::evaluation::evaluator::gammaloop::TrainingProjection::Abs,
+            training_auxiliary: None,
         }
     }
 }

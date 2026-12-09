@@ -7,7 +7,7 @@ evaluator: f(d,x)=(d+1)*x. The exact sum over d=0,1 and x in [1,7] is 72.
 import sys
 import numpy as np
 from gammaboard_process import (
-    Batch,
+    Batch, EvaluationBatch, EvaluatorDescriptor,
     run_materializer,
     run_batch_transform,
     run_evaluator,
@@ -45,13 +45,17 @@ class Transform:
 
 class Evaluator:
     def __init__(self, *, domain):
+        self.domain = domain
         discrete_cardinalities, continuous_dims = domain.require_rectangular_shape()
         assert discrete_cardinalities == [2] and continuous_dims == 1
 
-    def eval(self, xs_discrete, xs_continuous):
+    def descriptor(self):
+        return EvaluatorDescriptor(self.domain, ["value"])
+
+    def evaluate(self, xs_discrete, xs_continuous, request):
         assert xs_discrete.shape[1] == 1
         assert np.all((xs_continuous >= 1) & (xs_continuous <= 7))
-        return (xs_discrete[:, 0] + 1) * xs_continuous[:, 0]
+        return EvaluationBatch((xs_discrete[:, 0] + 1) * xs_continuous[:, 0])
 
 
 if __name__ == "__main__":

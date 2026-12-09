@@ -1,3 +1,4 @@
+use crate::database_traffic as traffic;
 use serde_json::Value as JsonValue;
 use sqlx::{Executor, PgPool, Postgres};
 
@@ -14,15 +15,17 @@ struct RunStageSnapshotRow {
     name: String,
     sequence_nr: Option<i32>,
     queue_empty: bool,
-    sampler_snapshot: Option<JsonValue>,
-    observable_state: Option<JsonValue>,
-    evaluator: Option<JsonValue>,
+    sampler_snapshot: Option<traffic::JsonPayload<JsonValue, { traffic::PUBLICATIONS }>>,
+    observable_state: Option<traffic::JsonPayload<JsonValue, { traffic::PUBLICATIONS }>>,
+    evaluator: Option<traffic::JsonPayload<JsonValue>>,
+    #[sqlx(try_from = "traffic::JsonPayload<JsonValue>")]
     batch_transforms: JsonValue,
 }
 
 #[derive(sqlx::FromRow)]
 struct SamplerCheckpointRow {
     task_id: i64,
+    #[sqlx(try_from = "traffic::JsonPayload<JsonValue, {traffic::PUBLICATIONS}>")]
     sampler_checkpoint: JsonValue,
 }
 
@@ -45,7 +48,7 @@ impl TryFrom<RunStageSnapshotRow> for RunStageSnapshot {
             sampler_snapshot: value
                 .sampler_snapshot
                 .map(|payload| {
-                    serde_json::from_value::<SavedSampler>(payload)
+                    serde_json::from_value::<SavedSampler>(payload.0)
                         .map_err(|err| decode("sampler_snapshot", err))
                 })
                 .transpose()?,
@@ -62,7 +65,7 @@ impl TryFrom<RunStageSnapshotRow> for RunStageSnapshot {
             evaluator: value
                 .evaluator
                 .map(|payload| {
-                    serde_json::from_value::<EvaluatorConfig>(payload)
+                    serde_json::from_value::<EvaluatorConfig>(payload.0)
                         .map_err(|err| decode("evaluator", err))
                 })
                 .transpose()?,
@@ -78,17 +81,17 @@ pub(crate) async fn get_run_current_accumulator(
     pool: &PgPool,
     run_id: i32,
 ) -> Result<Option<JsonValue>, sqlx::Error> {
-    sqlx::query_scalar(
+    sqlx::query_scalar::<_, Option<traffic::JsonPayload<JsonValue, { traffic::PUBLICATIONS }>>>(
         r#"
-        SELECT current_observable
+        SELECT read_publication(current_observable)
         FROM runs
         WHERE id = $1
         "#,
     )
     .bind(run_id)
-    .fetch_optional(pool)
+    .fetch_optional(traffic::read(pool))
     .await
-    .map(|row| row.flatten())
+    .map(|row| row.flatten().map(|v| v.0))
 }
 
 pub(crate) async fn get_run_sampler_checkpoint(
@@ -100,14 +103,14 @@ pub(crate) async fn get_run_sampler_checkpoint(
         SELECT
             run_id,
             task_id,
-            sampler_checkpoint
+            jsonb_set(sampler_checkpoint,'{observable_state}',read_publication(sampler_checkpoint->'observable_state')) AS sampler_checkpoint
         FROM run_sampler_checkpoints
         WHERE run_id = $1
         LIMIT 1
         "#,
     )
     .bind(run_id)
-    .fetch_optional(pool)
+    .fetch_optional(traffic::read(pool))
     .await?;
     row.map(|row| {
         let SamplerCheckpointRow {
@@ -145,7 +148,7 @@ pub(crate) async fn get_latest_stage_snapshot_before_sequence(
             sequence_nr,
             queue_empty,
             sampler_snapshot,
-            observable_state,
+            read_publication(observable_state) AS observable_state,
             evaluator,
             batch_transforms
         FROM run_stage_snapshots
@@ -158,7 +161,7 @@ pub(crate) async fn get_latest_stage_snapshot_before_sequence(
     )
     .bind(run_id)
     .bind(sequence_nr)
-    .fetch_optional(pool)
+    .fetch_optional(traffic::read(pool))
     .await?;
     row.map(TryInto::try_into).transpose()
 }
@@ -177,7 +180,7 @@ pub(crate) async fn get_stage_snapshot(
             sequence_nr,
             queue_empty,
             sampler_snapshot,
-            observable_state,
+            read_publication(observable_state) AS observable_state,
             evaluator,
             batch_transforms
         FROM run_stage_snapshots
@@ -186,7 +189,7 @@ pub(crate) async fn get_stage_snapshot(
         "#,
     )
     .bind(snapshot_id)
-    .fetch_optional(pool)
+    .fetch_optional(traffic::read(pool))
     .await?;
     row.map(TryInto::try_into).transpose()
 }
@@ -206,7 +209,7 @@ pub(crate) async fn get_task_activation_stage_snapshot(
             sequence_nr,
             queue_empty,
             sampler_snapshot,
-            observable_state,
+            read_publication(observable_state) AS observable_state,
             evaluator,
             batch_transforms
         FROM run_stage_snapshots
@@ -219,7 +222,7 @@ pub(crate) async fn get_task_activation_stage_snapshot(
     )
     .bind(run_id)
     .bind(task_id)
-    .fetch_optional(pool)
+    .fetch_optional(traffic::read(pool))
     .await?;
     row.map(TryInto::try_into).transpose()
 }
@@ -241,7 +244,7 @@ pub(crate) async fn get_run_sample_progress(
         "#,
     )
     .bind(run_id)
-    .fetch_optional(pool)
+    .fetch_optional(traffic::read(pool))
     .await
 }
 
@@ -263,8 +266,8 @@ where
     )
     .bind(run_id)
     .bind(task_id)
-    .bind(persisted_observable)
-    .fetch_one(executor)
+    .bind(traffic::publication(persisted_observable))
+    .fetch_one(traffic::read(executor))
     .await
 }
 
@@ -285,10 +288,10 @@ where
         WHERE id = $3
         "#,
     )
-    .bind(current_accumulator)
+    .bind(traffic::publication(current_accumulator))
     .bind(delta_batches_completed)
     .bind(run_id)
-    .execute(executor)
+    .execute(traffic::write(executor))
     .await?;
     Ok(())
 }
@@ -306,7 +309,7 @@ pub(crate) async fn upsert_run_sampler_checkpoint(
     )
     .bind(checkpoint.task_id)
     .bind(run_id)
-    .fetch_one(&mut *tx)
+    .fetch_one(traffic::read(&mut *tx))
     .await?;
     if generation != checkpoint.performance_generation {
         return Err(sqlx::Error::Protocol(
@@ -315,13 +318,14 @@ pub(crate) async fn upsert_run_sampler_checkpoint(
     }
     // Cleanup may follow immediately, so checkpoint acknowledgement must wait for WAL.
     sqlx::query("SET LOCAL synchronous_commit = on")
-        .execute(&mut *tx)
+        .execute(traffic::write(&mut *tx))
         .await?;
+    crate::stores::publications::lock(&mut tx, run_id).await?;
     let performance = crate::stores::performance::checkpoint(&mut tx, checkpoint.task_id).await?;
     let mut checkpoint = checkpoint.clone();
     let (output_id, batches_completed): (Option<i64>, i32) = sqlx::query_as(
         "SELECT (SELECT max(id) FROM persisted_observable_snapshots WHERE run_id=$1 AND task_id=$2),COALESCE(batches_completed,0) FROM runs WHERE id=$1"
-    ).bind(run_id).bind(checkpoint.task_id).fetch_one(&mut *tx).await?;
+    ).bind(run_id).bind(checkpoint.task_id).fetch_one(traffic::read(&mut *tx)).await?;
     checkpoint.output_snapshot_id = output_id;
     checkpoint.batches_completed = batches_completed;
     if let Some(stage) = stage {
@@ -330,11 +334,31 @@ pub(crate) async fn upsert_run_sampler_checkpoint(
                 "checkpoint and stage must identify the same run and task".into(),
             ));
         }
-        insert_run_stage_snapshot(&mut *tx, stage).await?;
+        insert_run_stage_snapshot(&mut tx, stage).await?;
     }
-    let payload = serde_json::to_value(&checkpoint).map_err(|err| {
+    if stage.is_none() {
+        // A paused task may already have a handoff record. Keep it at the same
+        // committed boundary as recovery; never retain an extra old accumulator.
+        // Pending work makes this boundary ineligible for queue-empty handoff.
+        let previous: Option<RunStageSnapshotRow> = sqlx::query_as(
+            "SELECT id,run_id,task_id,name,sequence_nr,queue_empty,sampler_snapshot,NULL::jsonb AS observable_state,evaluator,batch_transforms FROM run_stage_snapshots WHERE run_id=$1 AND task_id=$2 ORDER BY id DESC LIMIT 1"
+        ).bind(run_id).bind(checkpoint.task_id).fetch_optional(traffic::read(&mut *tx)).await?;
+        if let Some(previous) = previous {
+            let mut next = RunStageSnapshot::try_from(previous)?;
+            next.id = None;
+            next.sampler_snapshot = Some(checkpoint.sampler_snapshot.clone());
+            next.observable_state = Some(checkpoint.observable_state.clone());
+            next.queue_empty = checkpoint.produced_samples() == checkpoint.completed_samples
+                && !checkpoint.runtime_state.generation.has_outstanding();
+            insert_run_stage_snapshot(&mut tx, &next).await?;
+        }
+    }
+    let mut payload = serde_json::to_value(&checkpoint).map_err(|err| {
         sqlx::Error::Protocol(format!("failed to encode sampler_checkpoint: {err}"))
     })?;
+    let observable = payload["observable_state"].take();
+    payload["observable_state"] =
+        crate::stores::publications::write(&mut tx, run_id, checkpoint.task_id, observable).await?;
     sqlx::query(
         r#"
         INSERT INTO run_sampler_checkpoints (run_id, task_id, sampler_checkpoint, performance_snapshot)
@@ -344,19 +368,25 @@ pub(crate) async fn upsert_run_sampler_checkpoint(
             task_id = EXCLUDED.task_id,
             sampler_checkpoint = EXCLUDED.sampler_checkpoint,
             performance_snapshot = EXCLUDED.performance_snapshot,
-            updated_at = now()
+            updated_at = now(),
+            plot_snapshot_shared = true
         "#,
     )
     .bind(run_id)
     .bind(checkpoint.task_id)
-    .bind(payload)
-    .bind(performance)
-    .execute(&mut *tx)
+    .bind(traffic::publication(payload))
+    .bind(traffic::publication(performance))
+    .execute(traffic::write(&mut *tx))
     .await?;
     sqlx::query("UPDATE runs SET checkpoint_status=checkpoint_status || $2 WHERE id=$1")
-        .bind(run_id).bind(serde_json::json!({"state":"saved","saved_task_id":checkpoint.task_id,
-            "saved_at":chrono::Utc::now(),"saved_samples":checkpoint.completed_samples,"error":null}))
-        .execute(&mut *tx).await?;
+        .bind(run_id).bind(traffic::publication(serde_json::json!({"state":"saved","saved_task_id":checkpoint.task_id,
+            "saved_at":chrono::Utc::now(),"saved_samples":checkpoint.completed_samples,"error":null})))
+        .execute(traffic::write(&mut *tx)).await?;
+    sqlx::query("DELETE FROM task_plot_checkpoints WHERE run_id=$1")
+        .bind(run_id)
+        .execute(traffic::write(&mut *tx))
+        .await?;
+    crate::stores::publications::collect(&mut tx, run_id).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -382,18 +412,30 @@ pub(crate) async fn update_run_sample_progress(
     .bind(nr_completed_samples)
     .bind(sampler_runner_uptime_ms)
     .bind(run_id)
-    .execute(pool)
+    .execute(traffic::write(pool))
     .await?;
     Ok(())
 }
 
-pub(crate) async fn insert_run_stage_snapshot<'a, E>(
-    executor: E,
+pub(crate) async fn insert_run_stage_snapshot(
+    executor: &mut sqlx::PgConnection,
     snapshot: &RunStageSnapshot,
-) -> Result<(), sqlx::Error>
-where
-    E: Executor<'a, Database = Postgres>,
-{
+) -> Result<(), sqlx::Error> {
+    let observable = if let Some(state) = &snapshot.observable_state {
+        Some(
+            crate::stores::publications::write(
+                executor,
+                snapshot.run_id,
+                snapshot.task_id,
+                state
+                    .to_json()
+                    .map_err(|e| sqlx::Error::Protocol(e.to_string()))?,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
     sqlx::query(
         r#"
         INSERT INTO run_stage_snapshots (
@@ -426,21 +468,10 @@ where
                     ))
                 })
             })
-            .transpose()?,
+            .transpose()?
+            .map(traffic::publication),
     )
-    .bind(
-        snapshot
-            .observable_state
-            .as_ref()
-            .map(|accumulator| {
-                accumulator.to_json().map_err(|err| {
-                    sqlx::Error::Protocol(format!(
-                        "failed to encode observable_state for run_stage_snapshots: {err}"
-                    ))
-                })
-            })
-            .transpose()?,
-    )
+    .bind(observable.map(traffic::publication))
     .bind(
         snapshot
             .evaluator
@@ -452,16 +483,17 @@ where
                     ))
                 })
             })
-            .transpose()?,
+            .transpose()?
+            .map(traffic::publication),
     )
-    .bind(
+    .bind(traffic::config(
         serde_json::to_value(&snapshot.batch_transforms).map_err(|err| {
             sqlx::Error::Protocol(format!(
                 "failed to encode batch_transforms for run_stage_snapshots: {err}"
             ))
         })?,
-    )
-    .execute(executor)
+    ))
+    .execute(traffic::write(executor))
     .await?;
     Ok(())
 }

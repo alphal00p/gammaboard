@@ -91,12 +91,7 @@ impl Worker {
             encoding == "json" || (compact && matches!(format, Format::Binary)),
             "unsupported encoding"
         );
-        fields.insert("components".into(), json!(request.components));
         let params = serde_json::from_value::<batch::EvalBatch>(params)?;
-        ensure!(
-            params.components == request.components && params.observable_encoding.is_none(),
-            "unexpected legacy output fields"
-        );
         let batch = params.decode(binary, &self.evaluator.domain())?;
         let mut bytes = Vec::new();
         let mut samples = Vec::new();

@@ -1,7 +1,7 @@
 use crate::server::panels::{PanelState, TableStateOptions, table_panel_with_payload_and_options};
 use serde_json::{Value as JsonValue, json};
 
-pub(super) fn histogram_bundle_panel(
+pub(crate) fn histogram_bundle_panel(
     panel_id: &str,
     expanded_label: &str,
     mut payload: JsonValue,
@@ -14,7 +14,10 @@ pub(super) fn histogram_bundle_panel(
     object.insert("expanded_label".to_string(), json!(expanded_label));
     object.entry("actions").or_insert_with(|| json!({}))["upload_bundle"] = json!(true);
     object.entry("actions").or_insert_with(|| json!({}))["export"] = json!(true);
-    let histograms = object.get("histograms")?.as_object()?;
+    let histograms = object
+        .get("histogram_catalog")
+        .or_else(|| object.get("histograms"))?
+        .as_object()?;
     let rows = histograms
         .iter()
         .map(|(name, histogram)| {
@@ -26,12 +29,14 @@ pub(super) fn histogram_bundle_panel(
                     .get("sample_count")
                     .cloned()
                     .unwrap_or(JsonValue::Null),
-                json!(
-                    histogram
-                        .get("bins")
-                        .and_then(JsonValue::as_array)
-                        .map_or(0, Vec::len)
-                ),
+                histogram.get("bin_count").cloned().unwrap_or_else(|| {
+                    json!(
+                        histogram
+                            .get("bins")
+                            .and_then(JsonValue::as_array)
+                            .map_or(0, Vec::len)
+                    )
+                }),
             ]
         })
         .collect();

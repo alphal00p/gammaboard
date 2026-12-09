@@ -34,7 +34,7 @@ cleanup() {
         printf 'Smoke: passed and stopped\n'
     else
         printf 'Smoke test failed during %s (exit %s). Diagnostics:\n' "$phase" "$status" >&2
-        for log in deploy.log resources/db/logfile evaluator-probe.json workers.json nodes.json assignment.json run-result.json cleanup.log resources/logs/nodes/*.stderr.log; do
+        for log in deploy.log resources/db/logfile evaluator-probe.json workers.json nodes.json assignment.json run-result.json cleanup.log physics-generation.log physics-probe.json form.log provider-result.json provider-events.jsonl logs/nodes/*.stderr.log logs/processes/*.stderr.log; do
             if [[ -f "$log" ]]; then
                 printf '\n%s\n' "$log" >&2
                 tail -n 60 "$log" >&2
@@ -80,6 +80,35 @@ dashboard_dir={json.dumps(sys.argv[1])}
 ''')
 PY
 read -r pg api < ports
+if [[ "${GAMMABOARD_SMOKE_PHYSICS:-0}" == 1 ]]; then
+    step 'checking native preparation tools'
+    prepare-gammaloop --help >/dev/null
+    prepare-gammaloop-custom --help >/dev/null
+    cat > form-test.frm <<'FORM'
+Symbols x;
+Local F = (x+1)^2;
+Print;
+.end
+FORM
+    form form-test.frm > form.log
+    grep -F 'x^2' form.log >/dev/null
+    step 'generating native GammaLoop state'
+    prepare-gammaloop --cwd "$smoke_root" --output resources/states/smoke > physics-generation.log 2>&1
+    cat > physics-run.toml <<'TOML'
+name="physics-image-smoke"
+[evaluator]
+kind="gammaloop"
+state_folder="states/smoke"
+integrand_name="1L"
+[[task_queue]]
+kind="sample"
+stop_condition={max_samples=1}
+accumulator={config="gammaloop"}
+sampler={config={kind="naive_monte_carlo"}}
+TOML
+    step 'loading native GammaLoop state'
+    board --json local run validate physics-run.toml --probe > physics-probe.json
+fi
 step 'starting services'
 # Launch the executable directly so $! identifies the supervisor, not a function's shell.
 gammaboard --instance "${smoke_root}/instance.toml" start --foreground > deploy.log 2>&1 &
@@ -133,4 +162,46 @@ result = json.load(open('run-result.json'))
 if len(result['tasks']) != 1 or result['tasks'][0]['state'] != 'completed' or result['tasks'][0]['nr_completed_samples'] != 32:
     raise SystemExit('smoke run did not complete exactly 32 samples; see run-result.json')
 PY
+if [[ -n "${GAMMABOARD_SMOKE_PROVIDER:-}" ]]; then
+    step 'running external sampler image'
+    python3 - "$GAMMABOARD_SMOKE_PROVIDER" <<'PY'
+import json, sys
+from pathlib import Path
+root = str(Path.cwd())
+command = ["env", "-u", "APPTAINER_BIND", "-u", "APPTAINER_BINDPATH", "apptainer", "exec", "--cleanenv", "--bind", f"{root}:{root}", sys.argv[1], "python3", "/opt/provider/run_sampler.py"]
+Path("provider-run.toml").write_text(f'''name="provider-image-smoke"
+[evaluator]
+kind="unit"
+continuous_dims=1
+[[task_queue]]
+kind="sample"
+stop_condition={{max_samples=32}}
+accumulator={{config="scalar"}}
+[task_queue.sampler.config]
+kind="process_sampler"
+command={json.dumps(command)}
+cwd={json.dumps(root)}
+[task_queue.sampler.config.args]
+events={json.dumps(root + "/provider-events.jsonl")}
+''')
+PY
+    board run create provider-run.toml --start --timeout 60s
+    board run wait provider-image-smoke --timeout 60s
+    board --json run inspect provider-image-smoke > provider-result.json
+    python3 - <<'PY'
+import json, time
+from pathlib import Path
+result = json.loads(Path("provider-result.json").read_text())
+assert result["tasks"][0]["state"] == "completed" and result["tasks"][0]["nr_completed_samples"] == 32
+deadline = time.monotonic() + 40
+while True:
+    events = [json.loads(line) for line in Path("provider-events.jsonl").read_text().splitlines()]
+    names = {event["event"] for event in events}
+    if {"initialized", "generate", "checkpoint_committed", "exited"} <= names:
+        break
+    if time.monotonic() >= deadline:
+        raise SystemExit(f"Provider lifecycle incomplete: {names}")
+    time.sleep(0.2)
+PY
+fi
 step 'stopping services'

@@ -12,6 +12,7 @@ behavior, use [Training pipeline](../training-pipeline.md) and
 | Automatic uniform/guided training scheduling | [5 December comparison](automatic-scheduling-20261205.md) | [Consolidated suite](../../benchmarks/synthetic/README.md#consolidated-fixed-work-comparison) |
 | Task-bound performance totals, bounded reports and recovery copies | [Task performance](../task-performance-measurements.md) | [Dashboard fixtures](../../benchmarks/dashboard/README.md) |
 | Incremental campaign results, diagnostics and performance | [Campaign scaling](../campaign-incremental-resources.md) | [Campaign harness and saved evidence](2026-12-06/campaign-resources/README.md) |
+| Standalone observables, retained receivers, selected result reads and campaign baselines | [December 7 evidence](2026-12-07/observables/README.md) | [Evaluator/result harness](../../benchmarks/hepkit/README.md) |
 
 The latest campaign comparison is against `11d4b2a2`; it is not another comparison
 against the old full-history performance implementation. The scheduling comparison

@@ -6,7 +6,7 @@ use crate::core::StoreResultExt;
 
 use crate::core::{
     AggregationStore, BatchTransformConfig, ControlPlaneStore, RunStageSnapshot, RunTask,
-    RunTaskStore, StoreError,
+    RunTaskStore, StoreError, WorkQueueStore,
 };
 use crate::runners::{
     EvaluatorRunner, SamplerAggregatorRunner,
@@ -321,7 +321,15 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
         &self,
         target: AssignmentTarget,
     ) -> Result<Option<Box<dyn RoleRunner>>, StoreError> {
-        let Some(spec) = self.store.load_run_spec(target.run_id).await? else {
+        let traffic = crate::database_traffic::Meter::default();
+        let Some(spec) = traffic
+            .scope(
+                None,
+                crate::database_traffic::DEFINITIONS,
+                self.store.load_run_spec(target.run_id),
+            )
+            .await?
+        else {
             warn!("run has no RunSpec; evaluator not started");
             return Ok(None);
         };
@@ -334,6 +342,7 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
         let role_store = self
             .init_role_store(target.role, crate::runners::MAX_EVALUATOR_DB_CONNECTIONS)
             .await?
+            .with_traffic(traffic)
             .listen_for_batches(target.run_id)
             .await?;
         let evaluator = evaluator_config
@@ -378,7 +387,15 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
         &self,
         target: AssignmentTarget,
     ) -> Result<Option<Box<dyn RoleRunner>>, StoreError> {
-        let Some(spec) = self.store.load_run_spec(target.run_id).await? else {
+        let traffic = crate::database_traffic::Meter::default();
+        let Some(spec) = traffic
+            .scope(
+                None,
+                crate::database_traffic::DEFINITIONS,
+                self.store.load_run_spec(target.run_id),
+            )
+            .await?
+        else {
             warn!("run has no RunSpec; sampler-aggregator not started");
             return Ok(None);
         };
@@ -390,6 +407,7 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
                     .db_pool_size,
             )
             .await?
+            .with_traffic(traffic)
             .listen_for_results(target.run_id)
             .await?;
         let worker = ActiveWorker::new(
@@ -407,6 +425,7 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
             return Ok(None);
         };
 
+        role_store.select_database_task(task.id);
         crate::runners::activity::context(worker.run_id, task.id);
         crate::runners::activity::set("initializing runtime");
         let latest_snapshot = role_store.load_sampler_checkpoint(worker.run_id).await?;
@@ -461,10 +480,10 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
             .nr_expected_samples()
             .and_then(|value| usize::try_from(value).ok());
 
-        let evaluator = match evaluator_config.build() {
+        let evaluator_metadata = match evaluator_config.resolve_metadata() {
             Ok(evaluator) => evaluator,
             Err(err) => {
-                let reason = format!("failed to build evaluator for sampler metadata: {err}");
+                let reason = format!("failed to resolve evaluator metadata: {err}");
                 self.fail_task_activation_and_pause_run(
                     worker.run_id,
                     task.id,
@@ -475,7 +494,6 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
                 return Ok(None);
             }
         };
-        let evaluator_metadata = evaluator.metadata();
         role_store
             .record_evaluator_metadata(worker.run_id, &evaluator_metadata)
             .await?;

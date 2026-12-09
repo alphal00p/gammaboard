@@ -36,10 +36,6 @@ fn havana_disabled_error() -> EngineError {
     EngineError::build("native Havana sampling requires the \"symbolica\" build feature")
 }
 
-fn global_abs_integrand_norm_from_handoff(handoff: Option<StageHandoff<'_>>) -> Option<f64> {
-    crate::sampling::pdf_reference::reference(handoff?.observable_state?).map(|r| r.value)
-}
-
 impl SamplingConfig {
     pub(crate) fn validate_backend_availability(&self) -> Result<(), EngineError> {
         #[cfg(not(feature = "symbolica"))]
@@ -393,39 +389,29 @@ impl SamplingConfig {
             Self {
                 sampler: crate::core::SamplerConfig::PdfAdaptationRasterPlane { params, .. },
                 ..
-            } => {
-                let global_abs_integrand_norm =
-                    global_abs_integrand_norm_from_handoff(Some(source));
-                Ok(Box::new(
-                    PdfAdaptationRasterPlaneSampler::from_params_and_snapshot(
-                        crate::sampling::RasterPlaneSamplerParams {
-                            geometry: params.geometry.clone(),
-                        },
-                        snapshot.clone(),
-                        global_abs_integrand_norm,
-                        integrand_domain,
-                    )?
-                    .with_target_statistics(source.observable_state),
-                ))
-            }
+            } => Ok(Box::new(
+                PdfAdaptationRasterPlaneSampler::from_params_and_snapshot(
+                    crate::sampling::RasterPlaneSamplerParams {
+                        geometry: params.geometry.clone(),
+                    },
+                    snapshot.clone(),
+                    integrand_domain,
+                )?
+                .with_target_statistics(source.observable_state),
+            )),
             Self {
                 sampler: crate::core::SamplerConfig::PdfAdaptationRasterLine { params, .. },
                 ..
-            } => {
-                let global_abs_integrand_norm =
-                    global_abs_integrand_norm_from_handoff(Some(source));
-                Ok(Box::new(
-                    PdfAdaptationRasterLineSampler::from_params_and_snapshot(
-                        crate::sampling::RasterLineSamplerParams {
-                            geometry: params.geometry.clone(),
-                        },
-                        snapshot.clone(),
-                        global_abs_integrand_norm,
-                        integrand_domain,
-                    )?
-                    .with_target_statistics(source.observable_state),
-                ))
-            }
+            } => Ok(Box::new(
+                PdfAdaptationRasterLineSampler::from_params_and_snapshot(
+                    crate::sampling::RasterLineSamplerParams {
+                        geometry: params.geometry.clone(),
+                    },
+                    snapshot.clone(),
+                    integrand_domain,
+                )?
+                .with_target_statistics(source.observable_state),
+            )),
             #[cfg(feature = "symbolica")]
             Self {
                 sampler: crate::core::SamplerConfig::HavanaInference { params, .. },

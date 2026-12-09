@@ -743,3 +743,51 @@ impl RunReadStore for RecordingStore {
         Ok(self.sampler_history.as_ref().clone())
     }
 }
+
+/// GammaLoop accumulator with full-covariance histograms `h_002` and `h_010`;
+/// draw `i` fills bin `(i + observable) % bins` of each with `values[i]`.
+#[cfg(feature = "symbolica")]
+pub(crate) fn observable_state(values: &[f64], bins: usize) -> crate::AccumulatorState {
+    use crate::evaluation::observables::*;
+    let definition=ObservableBundleDefinition::new(&serde_json::from_value(serde_json::json!({
+        "quantities":{"x":{"type":"particle","pdgs":[1],"quantity":"Px"}},
+        "observables":{"h_002":{"quantity":"x","title":"same title","x_min":0.,"x_max":1.,"n_bins":bins,"covariance":{"type":"full"}},
+        "h_010":{"quantity":"x","title":"same title","x_min":0.,"x_max":1.,"n_bins":bins,"covariance":{"type":"full"}}}
+    })).unwrap()).unwrap();
+    let mut worker = definition.worker();
+    let mut state = crate::GammaLoopAccumulatorState::default();
+    for (i, &value) in values.iter().enumerate() {
+        let histograms = (0..2)
+            .map(|observable_index| HistogramSample {
+                observable_index,
+                bins: vec![BinContribution {
+                    index: (i + observable_index) % bins,
+                    weight: value,
+                    entry_count: 1,
+                    mitigated_fill_count: 0,
+                }],
+                statistics: HistogramStatisticsSnapshot {
+                    in_range_entry_count: 1,
+                    nan_value_count: 0,
+                    mitigated_cluster_count: 0,
+                },
+            })
+            .collect();
+        worker
+            .accumulate_contribution(&ObservableSample::new(&definition, histograms).unwrap())
+            .unwrap();
+        state
+            .estimate
+            .ingest_vector(&[value, 0.], &crate::Point::new(vec![0.5], vec![], 1.))
+            .unwrap();
+    }
+    state.observable_batch = Some(BatchContribution {
+        definition,
+        delta: worker.take_delta(),
+    });
+    let mut result = crate::AccumulatorState::empty_gammaloop();
+    result
+        .merge(crate::AccumulatorState::Gammaloop(Box::new(state)))
+        .unwrap();
+    result
+}

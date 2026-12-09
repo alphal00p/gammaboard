@@ -1,0 +1,961 @@
+{
+  "protocol_1": {
+    "gammaloop": "e12e44ee37abdacf695f8ae2427b37cd67f364de",
+    "binary_sha256": "7360b749bffbab3030d3c005d83ed80e6338ec9fe669ddbd6352f5c80214fc95"
+  },
+  "protocol_3": {
+    "gammaloop": "b683c1f9a98cee316c950450b2bd07cef3401e20",
+    "gammaboard_base": "d2beffed4ccdba0f79a7cb7ecd9c1f5578a49c59",
+    "binary_sha256": "3cfc9a1967312259e38202d85fef6b41b8a1d45435884a78d09cbf84401bd012"
+  },
+  "cpu": 60,
+  "samples_per_batch": 1024,
+  "draws_seed": 1729,
+  "inputs_sha256": "2085de3c527f62615b63ee4044970001fac9568fdeccaa533f05adf41f08286c",
+  "runs": {
+    "previous-large": [
+      {
+        "seconds": [
+          0.028419565,
+          0.027910632,
+          0.027815012,
+          0.028193264,
+          0.028139083
+        ],
+        "codecs": [
+          {
+            "decode_seconds": 0.002898992,
+            "encode_seconds": 0.004466898,
+            "merge_seconds": 0.001665607
+          },
+          {
+            "decode_seconds": 0.003697785,
+            "encode_seconds": 0.005356222,
+            "merge_seconds": 0.000761313
+          },
+          {
+            "decode_seconds": 0.002769911,
+            "encode_seconds": 0.004501628,
+            "merge_seconds": 0.000746603
+          },
+          {
+            "decode_seconds": 0.002767131,
+            "encode_seconds": 0.004520038,
+            "merge_seconds": 0.000718603
+          },
+          {
+            "decode_seconds": 0.002807382,
+            "encode_seconds": 0.004409048,
+            "merge_seconds": 0.000753073
+          },
+          {
+            "decode_seconds": 0.002832211,
+            "encode_seconds": 0.004425978,
+            "merge_seconds": 0.000766123
+          }
+        ],
+        "schema_bytes": 17331,
+        "queue_bytes": 309306,
+        "snapshot_bytes": 11618078,
+        "snapshot_seconds": 0.071046047,
+        "snapshot_serialize_seconds": 0.03219351,
+        "first_encode_seconds": 0.004686318
+      },
+      {
+        "seconds": [
+          0.02728406,
+          0.026698317,
+          0.02987619,
+          0.025908705,
+          0.025750024
+        ],
+        "codecs": [
+          {
+            "decode_seconds": 0.002862572,
+            "encode_seconds": 0.004401058,
+            "merge_seconds": 0.001478996
+          },
+          {
+            "decode_seconds": 0.003860535,
+            "encode_seconds": 0.005204221,
+            "merge_seconds": 0.000774863
+          },
+          {
+            "decode_seconds": 0.002815351,
+            "encode_seconds": 0.004843089,
+            "merge_seconds": 0.000687313
+          },
+          {
+            "decode_seconds": 0.002760341,
+            "encode_seconds": 0.004440458,
+            "merge_seconds": 0.000682233
+          },
+          {
+            "decode_seconds": 0.002953112,
+            "encode_seconds": 0.004457138,
+            "merge_seconds": 0.001058654
+          },
+          {
+            "decode_seconds": 0.002889632,
+            "encode_seconds": 0.005882114,
+            "merge_seconds": 0.000777433
+          }
+        ],
+        "schema_bytes": 17331,
+        "queue_bytes": 309306,
+        "snapshot_bytes": 11618078,
+        "snapshot_seconds": 0.073044325,
+        "snapshot_serialize_seconds": 0.030560993,
+        "first_encode_seconds": 0.00502832
+      },
+      {
+        "seconds": [
+          0.028036544,
+          0.027837003,
+          0.028480465,
+          0.028590506,
+          0.026234756
+        ],
+        "codecs": [
+          {
+            "decode_seconds": 0.003020432,
+            "encode_seconds": 0.004580639,
+            "merge_seconds": 0.001792847
+          },
+          {
+            "decode_seconds": 0.003693406,
+            "encode_seconds": 0.005492713,
+            "merge_seconds": 0.000880583
+          },
+          {
+            "decode_seconds": 0.002876282,
+            "encode_seconds": 0.00487291,
+            "merge_seconds": 0.000809103
+          },
+          {
+            "decode_seconds": 0.002883262,
+            "encode_seconds": 0.004804899,
+            "merge_seconds": 0.000830613
+          },
+          {
+            "decode_seconds": 0.002958662,
+            "encode_seconds": 0.0048294,
+            "merge_seconds": 0.000921323
+          },
+          {
+            "decode_seconds": 0.002873612,
+            "encode_seconds": 0.00487348,
+            "merge_seconds": 0.000763053
+          }
+        ],
+        "schema_bytes": 17331,
+        "queue_bytes": 309306,
+        "snapshot_bytes": 11618078,
+        "snapshot_seconds": 0.080278374,
+        "snapshot_serialize_seconds": 0.032473342,
+        "first_encode_seconds": 0.00507825
+      }
+    ],
+    "current-large": [
+      {
+        "seconds": [
+          0.081115364,
+          0.081966408,
+          0.078494103,
+          0.07748352,
+          0.077849251
+        ],
+        "codecs": [
+          {
+            "decode_seconds": 0.014866752,
+            "encode_seconds": 0.013969347,
+            "merge_seconds": 0.008854826
+          },
+          {
+            "decode_seconds": 0.013021124,
+            "encode_seconds": 0.013301915,
+            "merge_seconds": 0.008847386
+          },
+          {
+            "decode_seconds": 0.011665998,
+            "encode_seconds": 0.01205802,
+            "merge_seconds": 0.008867357
+          },
+          {
+            "decode_seconds": 0.011768159,
+            "encode_seconds": 0.01223531,
+            "merge_seconds": 0.008870106
+          },
+          {
+            "decode_seconds": 0.01205899,
+            "encode_seconds": 0.012349781,
+            "merge_seconds": 0.008811207
+          },
+          {
+            "decode_seconds": 0.01192679,
+            "encode_seconds": 0.01238568,
+            "merge_seconds": 0.009097707
+          }
+        ],
+        "schema_bytes": 17331,
+        "queue_bytes": 1192507,
+        "snapshot_bytes": 18700996,
+        "snapshot_seconds": 0.127842678,
+        "snapshot_serialize_seconds": 0.058399181,
+        "first_encode_seconds": 0.016449788
+      },
+      {
+        "seconds": [
+          0.082470801,
+          0.082637501,
+          0.08228319,
+          0.081460786,
+          0.079413568
+        ],
+        "codecs": [
+          {
+            "decode_seconds": 0.013214595,
+            "encode_seconds": 0.013887767,
+            "merge_seconds": 0.008947027
+          },
+          {
+            "decode_seconds": 0.012963594,
+            "encode_seconds": 0.013848337,
+            "merge_seconds": 0.008758976
+          },
+          {
+            "decode_seconds": 0.011686308,
+            "encode_seconds": 0.012346642,
+            "merge_seconds": 0.008735086
+          },
+          {
+            "decode_seconds": 0.011689828,
+            "encode_seconds": 0.011818179,
+            "merge_seconds": 0.008703716
+          },
+          {
+            "decode_seconds": 0.011749109,
+            "encode_seconds": 0.011997989,
+            "merge_seconds": 0.008738756
+          },
+          {
+            "decode_seconds": 0.011619078,
+            "encode_seconds": 0.011861099,
+            "merge_seconds": 0.008723106
+          }
+        ],
+        "schema_bytes": 17331,
+        "queue_bytes": 1192507,
+        "snapshot_bytes": 18700996,
+        "snapshot_seconds": 0.128451,
+        "snapshot_serialize_seconds": 0.057110896,
+        "first_encode_seconds": 0.015061202
+      },
+      {
+        "seconds": [
+          0.082254709,
+          0.081483706,
+          0.081433316,
+          0.081559417,
+          0.081671467
+        ],
+        "codecs": [
+          {
+            "decode_seconds": 0.013240924,
+            "encode_seconds": 0.013871527,
+            "merge_seconds": 0.009012468
+          },
+          {
+            "decode_seconds": 0.012967264,
+            "encode_seconds": 0.013455035,
+            "merge_seconds": 0.008772906
+          },
+          {
+            "decode_seconds": 0.011658219,
+            "encode_seconds": 0.011978759,
+            "merge_seconds": 0.008809897
+          },
+          {
+            "decode_seconds": 0.011649008,
+            "encode_seconds": 0.01214554,
+            "merge_seconds": 0.008797606
+          },
+          {
+            "decode_seconds": 0.011596317,
+            "encode_seconds": 0.0119288,
+            "merge_seconds": 0.008805926
+          },
+          {
+            "decode_seconds": 0.011714488,
+            "encode_seconds": 0.012045119,
+            "merge_seconds": 0.008834166
+          }
+        ],
+        "schema_bytes": 17331,
+        "queue_bytes": 1192507,
+        "snapshot_bytes": 18700996,
+        "snapshot_seconds": 0.126673633,
+        "snapshot_serialize_seconds": 0.060718891,
+        "first_encode_seconds": 0.013708967
+      }
+    ],
+    "previous-dense": [
+      {
+        "seconds": [
+          0.179849557,
+          0.184979788,
+          0.181316232,
+          0.176914086,
+          0.176716774
+        ],
+        "codecs": [
+          {
+            "decode_seconds": 0.000532553,
+            "encode_seconds": 0.000830323,
+            "merge_seconds": 0.00012558
+          },
+          {
+            "decode_seconds": 0.000486292,
+            "encode_seconds": 0.000961284,
+            "merge_seconds": 7.471e-05
+          },
+          {
+            "decode_seconds": 0.000451132,
+            "encode_seconds": 0.000845163,
+            "merge_seconds": 7.129e-05
+          },
+          {
+            "decode_seconds": 0.000455822,
+            "encode_seconds": 0.000741963,
+            "merge_seconds": 6.952e-05
+          },
+          {
+            "decode_seconds": 0.000547052,
+            "encode_seconds": 0.000775533,
+            "merge_seconds": 0.000102221
+          },
+          {
+            "decode_seconds": 0.000499182,
+            "encode_seconds": 0.001031664,
+            "merge_seconds": 6.974e-05
+          }
+        ],
+        "schema_bytes": 4403,
+        "queue_bytes": 67788,
+        "snapshot_bytes": 789101,
+        "snapshot_seconds": 0.00735713,
+        "snapshot_serialize_seconds": 0.006339676,
+        "first_encode_seconds": 0.001294766
+      },
+      {
+        "seconds": [
+          0.180530299,
+          0.18802688,
+          0.171792404,
+          0.17081568,
+          0.171040231
+        ],
+        "codecs": [
+          {
+            "decode_seconds": 0.000515293,
+            "encode_seconds": 0.000992084,
+            "merge_seconds": 0.000105381
+          },
+          {
+            "decode_seconds": 0.000462192,
+            "encode_seconds": 0.000825933,
+            "merge_seconds": 7.176e-05
+          },
+          {
+            "decode_seconds": 0.000452142,
+            "encode_seconds": 0.000669142,
+            "merge_seconds": 6.923e-05
+          },
+          {
+            "decode_seconds": 0.000424792,
+            "encode_seconds": 0.000652333,
+            "merge_seconds": 6.573e-05
+          },
+          {
+            "decode_seconds": 0.000416611,
+            "encode_seconds": 0.000647343,
+            "merge_seconds": 6.3101e-05
+          },
+          {
+            "decode_seconds": 0.000418282,
+            "encode_seconds": 0.000634263,
+            "merge_seconds": 6.245e-05
+          }
+        ],
+        "schema_bytes": 4403,
+        "queue_bytes": 67788,
+        "snapshot_bytes": 789101,
+        "snapshot_seconds": 0.004849599,
+        "snapshot_serialize_seconds": 0.002109919,
+        "first_encode_seconds": 0.001443266
+      },
+      {
+        "seconds": [
+          0.179667516,
+          0.175161198,
+          0.172460047,
+          0.170089987,
+          0.171130992
+        ],
+        "codecs": [
+          {
+            "decode_seconds": 0.000495862,
+            "encode_seconds": 0.000723373,
+            "merge_seconds": 9.4941e-05
+          },
+          {
+            "decode_seconds": 0.000423642,
+            "encode_seconds": 0.000790043,
+            "merge_seconds": 5.88e-05
+          },
+          {
+            "decode_seconds": 0.000419051,
+            "encode_seconds": 0.000661893,
+            "merge_seconds": 7.2711e-05
+          },
+          {
+            "decode_seconds": 0.000428372,
+            "encode_seconds": 0.000614083,
+            "merge_seconds": 5.615e-05
+          },
+          {
+            "decode_seconds": 0.000429211,
+            "encode_seconds": 0.000636342,
+            "merge_seconds": 5.789e-05
+          },
+          {
+            "decode_seconds": 0.000419252,
+            "encode_seconds": 0.000607502,
+            "merge_seconds": 5.612e-05
+          }
+        ],
+        "schema_bytes": 4403,
+        "queue_bytes": 67788,
+        "snapshot_bytes": 789101,
+        "snapshot_seconds": 0.004229737,
+        "snapshot_serialize_seconds": 0.001818888,
+        "first_encode_seconds": 0.000963654
+      }
+    ],
+    "current-dense": [
+      {
+        "seconds": [
+          0.96006915,
+          0.965191232,
+          0.968013084,
+          0.995524837,
+          0.956577737
+        ],
+        "codecs": [
+          {
+            "decode_seconds": 0.001393296,
+            "encode_seconds": 0.001426496,
+            "merge_seconds": 0.000869513
+          },
+          {
+            "decode_seconds": 0.001307026,
+            "encode_seconds": 0.001564176,
+            "merge_seconds": 0.000858934
+          },
+          {
+            "decode_seconds": 0.001247235,
+            "encode_seconds": 0.001335846,
+            "merge_seconds": 0.000855373
+          },
+          {
+            "decode_seconds": 0.001231845,
+            "encode_seconds": 0.001313166,
+            "merge_seconds": 0.000863353
+          },
+          {
+            "decode_seconds": 0.001258905,
+            "encode_seconds": 0.001326506,
+            "merge_seconds": 0.000846824
+          },
+          {
+            "decode_seconds": 0.001244665,
+            "encode_seconds": 0.001323915,
+            "merge_seconds": 0.000855254
+          }
+        ],
+        "schema_bytes": 4403,
+        "queue_bytes": 124785,
+        "snapshot_bytes": 1315105,
+        "snapshot_seconds": 0.007604941,
+        "snapshot_serialize_seconds": 0.00475767,
+        "first_encode_seconds": 0.00239462
+      },
+      {
+        "seconds": [
+          0.949237567,
+          0.944660978,
+          0.941833887,
+          0.943726965,
+          0.97173887
+        ],
+        "codecs": [
+          {
+            "decode_seconds": 0.001498726,
+            "encode_seconds": 0.001642257,
+            "merge_seconds": 0.000883354
+          },
+          {
+            "decode_seconds": 0.001372576,
+            "encode_seconds": 0.001724327,
+            "merge_seconds": 0.000953174
+          },
+          {
+            "decode_seconds": 0.001265085,
+            "encode_seconds": 0.001378155,
+            "merge_seconds": 0.000891554
+          },
+          {
+            "decode_seconds": 0.001307886,
+            "encode_seconds": 0.001413936,
+            "merge_seconds": 0.000910573
+          },
+          {
+            "decode_seconds": 0.001354116,
+            "encode_seconds": 0.001390856,
+            "merge_seconds": 0.000920713
+          },
+          {
+            "decode_seconds": 0.001298956,
+            "encode_seconds": 0.001473546,
+            "merge_seconds": 0.000906494
+          }
+        ],
+        "schema_bytes": 4403,
+        "queue_bytes": 124785,
+        "snapshot_bytes": 1315105,
+        "snapshot_seconds": 0.008409164,
+        "snapshot_serialize_seconds": 0.00475646,
+        "first_encode_seconds": 0.002050359
+      },
+      {
+        "seconds": [
+          0.961201268,
+          1.003675123,
+          0.95222469,
+          0.954191569,
+          0.999117705
+        ],
+        "codecs": [
+          {
+            "decode_seconds": 0.001394176,
+            "encode_seconds": 0.001463326,
+            "merge_seconds": 0.000881283
+          },
+          {
+            "decode_seconds": 0.001261105,
+            "encode_seconds": 0.001567706,
+            "merge_seconds": 0.000857963
+          },
+          {
+            "decode_seconds": 0.001206615,
+            "encode_seconds": 0.001334266,
+            "merge_seconds": 0.000846173
+          },
+          {
+            "decode_seconds": 0.001317286,
+            "encode_seconds": 0.001337376,
+            "merge_seconds": 0.000853613
+          },
+          {
+            "decode_seconds": 0.001191765,
+            "encode_seconds": 0.001322435,
+            "merge_seconds": 0.000845513
+          },
+          {
+            "decode_seconds": 0.001189185,
+            "encode_seconds": 0.001309575,
+            "merge_seconds": 0.000852434
+          }
+        ],
+        "schema_bytes": 4403,
+        "queue_bytes": 124785,
+        "snapshot_bytes": 1315105,
+        "snapshot_seconds": 0.008497795,
+        "snapshot_serialize_seconds": 0.005339772,
+        "first_encode_seconds": 0.002430899
+      }
+    ]
+  },
+  "publication_and_readout": [
+    {
+      "fixture": "dense",
+      "phase": "cold",
+      "publication": {
+        "publications": [
+          {
+            "run": 2,
+            "serialize_seconds": 0.00462946,
+            "store_seconds": 0.085178034,
+            "task": 2
+          },
+          {
+            "run": 3,
+            "serialize_seconds": 0.004389639,
+            "store_seconds": 0.046974775,
+            "task": 3
+          },
+          {
+            "run": 4,
+            "serialize_seconds": 0.004336918,
+            "store_seconds": 0.044913096,
+            "task": 4
+          }
+        ],
+        "samples": 1024
+      }
+    },
+    {
+      "fixture": "dense",
+      "scope": "regular",
+      "phase": "cold",
+      "elapsed": 0.08330065570771694,
+      "bytes": 69589
+    },
+    {
+      "fixture": "dense",
+      "scope": "campaign",
+      "phase": "cold",
+      "elapsed": 0.8294655475765467,
+      "bytes": 74598
+    },
+    {
+      "fixture": "dense",
+      "scope": "regular",
+      "phase": "unchanged",
+      "elapsed": 0.004775390028953552,
+      "bytes": 347
+    },
+    {
+      "fixture": "dense",
+      "scope": "campaign",
+      "phase": "unchanged",
+      "elapsed": 0.004405578598380089,
+      "bytes": 347
+    },
+    {
+      "fixture": "dense",
+      "phase": "changed",
+      "publication": {
+        "publications": [
+          {
+            "run": 2,
+            "serialize_seconds": 0.004569668,
+            "store_seconds": 0.073748756,
+            "task": 2
+          },
+          {
+            "run": 4,
+            "serialize_seconds": 0.004451888,
+            "store_seconds": 0.047279056,
+            "task": 4
+          }
+        ],
+        "samples": 6144
+      }
+    },
+    {
+      "fixture": "dense",
+      "scope": "regular",
+      "phase": "changed",
+      "elapsed": 0.02523295395076275,
+      "bytes": 69559
+    },
+    {
+      "fixture": "dense",
+      "scope": "campaign",
+      "phase": "changed",
+      "elapsed": 0.37098724115639925,
+      "bytes": 74573
+    },
+    {
+      "fixture": "large",
+      "phase": "cold",
+      "publication": {
+        "publications": [
+          {
+            "run": 6,
+            "serialize_seconds": 0.070190152,
+            "store_seconds": 0.752690138,
+            "task": 6
+          },
+          {
+            "run": 7,
+            "serialize_seconds": 0.066682458,
+            "store_seconds": 0.687151655,
+            "task": 7
+          },
+          {
+            "run": 8,
+            "serialize_seconds": 0.169285693,
+            "store_seconds": 0.64966274,
+            "task": 8
+          }
+        ],
+        "samples": 1024
+      }
+    },
+    {
+      "fixture": "large",
+      "scope": "regular",
+      "phase": "cold",
+      "elapsed": 0.0585970738902688,
+      "bytes": 245666
+    },
+    {
+      "fixture": "large",
+      "scope": "campaign",
+      "phase": "cold",
+      "elapsed": 12.23959950171411,
+      "bytes": 272794
+    },
+    {
+      "fixture": "large",
+      "scope": "regular",
+      "phase": "unchanged",
+      "elapsed": 0.005093901418149471,
+      "bytes": 347
+    },
+    {
+      "fixture": "large",
+      "scope": "campaign",
+      "phase": "unchanged",
+      "elapsed": 0.0018479982390999794,
+      "bytes": 347
+    },
+    {
+      "fixture": "large",
+      "phase": "changed",
+      "publication": {
+        "publications": [
+          {
+            "run": 6,
+            "serialize_seconds": 0.071009926,
+            "store_seconds": 0.762177848,
+            "task": 6
+          },
+          {
+            "run": 8,
+            "serialize_seconds": 0.066688837,
+            "store_seconds": 0.626587285,
+            "task": 8
+          }
+        ],
+        "samples": 6144
+      }
+    },
+    {
+      "fixture": "large",
+      "scope": "regular",
+      "phase": "changed",
+      "elapsed": 0.03820368833839893,
+      "bytes": 245318
+    },
+    {
+      "fixture": "large",
+      "scope": "campaign",
+      "phase": "changed",
+      "elapsed": 5.306987272575498,
+      "bytes": 272790
+    }
+  ],
+  "process_wire": [
+    {
+      "fixture": "large",
+      "repeat": 0,
+      "seconds": 0.011705629527568817,
+      "header_bytes": 49,
+      "json_bytes": 17430,
+      "binary_bytes": 1214152
+    },
+    {
+      "fixture": "large",
+      "repeat": 1,
+      "seconds": 0.00788959302008152,
+      "header_bytes": 46,
+      "json_bytes": 80,
+      "binary_bytes": 1214152
+    },
+    {
+      "fixture": "large",
+      "repeat": 2,
+      "seconds": 0.007199238985776901,
+      "header_bytes": 46,
+      "json_bytes": 80,
+      "binary_bytes": 1214152
+    },
+    {
+      "fixture": "large",
+      "repeat": 3,
+      "seconds": 0.007297800853848457,
+      "header_bytes": 46,
+      "json_bytes": 80,
+      "binary_bytes": 1214152
+    },
+    {
+      "fixture": "dense",
+      "repeat": 0,
+      "seconds": 0.2654223367571831,
+      "header_bytes": 49,
+      "json_bytes": 4502,
+      "binary_bytes": 46513152
+    },
+    {
+      "fixture": "dense",
+      "repeat": 1,
+      "seconds": 0.24737769179046154,
+      "header_bytes": 47,
+      "json_bytes": 80,
+      "binary_bytes": 46513152
+    },
+    {
+      "fixture": "dense",
+      "repeat": 2,
+      "seconds": 0.24423554819077253,
+      "header_bytes": 47,
+      "json_bytes": 80,
+      "binary_bytes": 46513152
+    },
+    {
+      "fixture": "dense",
+      "repeat": 3,
+      "seconds": 0.24714169185608625,
+      "header_bytes": 47,
+      "json_bytes": 80,
+      "binary_bytes": 46513152
+    }
+  ],
+  "covariance_cases": [
+    {
+      "accumulate_seconds": 0.074947059,
+      "bins": 128,
+      "delta_bytes": 6532,
+      "encode_seconds": 8.91e-06,
+      "merge_seconds": 4.6341e-05,
+      "mode": {
+        "type": "none"
+      },
+      "rebin_seconds": 2.8941e-05,
+      "samples": 65536,
+      "snapshot_bytes": 36882,
+      "snapshot_seconds": 2.398e-05,
+      "valid": true
+    },
+    {
+      "accumulate_seconds": 0.107306409,
+      "bins": 128,
+      "delta_bytes": 8900,
+      "encode_seconds": 1.198e-05,
+      "merge_seconds": 0.00014144,
+      "mode": {
+        "max_bin_distance": 1,
+        "type": "banded"
+      },
+      "rebin_seconds": 6.895e-05,
+      "samples": 65536,
+      "snapshot_bytes": 50620,
+      "snapshot_seconds": 9.64e-06,
+      "valid": true
+    },
+    {
+      "accumulate_seconds": 0.268305781,
+      "bins": 128,
+      "delta_bytes": 11358,
+      "encode_seconds": 1.2931e-05,
+      "merge_seconds": 8.8051e-05,
+      "mode": {
+        "type": "dyadic"
+      },
+      "rebin_seconds": 0.00011661,
+      "samples": 65536,
+      "snapshot_bytes": 60063,
+      "snapshot_seconds": 1.049e-05,
+      "valid": true
+    },
+    {
+      "accumulate_seconds": 0.105807233,
+      "bins": 128,
+      "delta_bytes": 8900,
+      "encode_seconds": 1.0441e-05,
+      "merge_seconds": 4.485e-05,
+      "mode": {
+        "type": "full"
+      },
+      "rebin_seconds": 0.001693507,
+      "samples": 65536,
+      "snapshot_bytes": 859856,
+      "snapshot_seconds": 0.000262791,
+      "valid": true
+    },
+    {
+      "accumulate_seconds": 0.072122208,
+      "bins": 1024,
+      "delta_bytes": 50832,
+      "encode_seconds": 3.603e-05,
+      "merge_seconds": 0.0001491,
+      "mode": {
+        "type": "none"
+      },
+      "rebin_seconds": 7.0071e-05,
+      "samples": 65536,
+      "snapshot_bytes": 280986,
+      "snapshot_seconds": 2.518e-05,
+      "valid": true
+    },
+    {
+      "accumulate_seconds": 0.108150452,
+      "bins": 1024,
+      "delta_bytes": 70300,
+      "encode_seconds": 5.2691e-05,
+      "merge_seconds": 0.000292671,
+      "mode": {
+        "max_bin_distance": 1,
+        "type": "banded"
+      },
+      "rebin_seconds": 0.000326541,
+      "samples": 65536,
+      "snapshot_bytes": 390020,
+      "snapshot_seconds": 4.405e-05,
+      "valid": true
+    },
+    {
+      "accumulate_seconds": 0.366079802,
+      "bins": 1024,
+      "delta_bytes": 91254,
+      "encode_seconds": 5.998e-05,
+      "merge_seconds": 0.000902074,
+      "mode": {
+        "type": "dyadic"
+      },
+      "rebin_seconds": 0.000829383,
+      "samples": 65536,
+      "snapshot_bytes": 468231,
+      "snapshot_seconds": 5.847e-05,
+      "valid": true
+    },
+    {
+      "accumulate_seconds": 0.120320581,
+      "bins": 1024,
+      "delta_bytes": 70300,
+      "encode_seconds": 5.374e-05,
+      "merge_seconds": 0.000451562,
+      "mode": {
+        "type": "full"
+      },
+      "rebin_seconds": 0.108547264,
+      "samples": 65536,
+      "snapshot_bytes": 51820568,
+      "snapshot_seconds": 0.018934305,
+      "valid": true
+    }
+  ]
+}

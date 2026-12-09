@@ -57,7 +57,7 @@ pub(in crate::server) struct History {
 impl History {
     pub(in crate::server) fn campaign_measurements(&self) -> Value {
         let m = &self.graphs.measurements;
-        json!({"rate":m.rate.value(), "busy":m.busy.iter().map(|v| v.value()).collect::<Vec<_>>(),
+        json!({"database_traffic":crate::performance::traffic::rows(&m.traffic,self.selection.map_or(0.,|[a,b]|(b-a) as f64/1000.)),"rate":m.rate.value(), "busy":m.busy.iter().map(|v| v.value()).collect::<Vec<_>>(),
             "selection":self.selection, "worker_seconds":m.workers.values().map(|w|w.seconds).sum::<f64>(),
             "reporting_workers":m.workers.len(),"reporting_children":m.workers.keys().filter_map(|(_,name)|name.split(':').next()?.parse::<i32>().ok()).collect::<std::collections::BTreeSet<_>>().len()})
     }
@@ -76,12 +76,15 @@ impl History {
     }
 
     pub(in crate::server) fn response(self) -> Result<Value, ApiError> {
+        let poll_after_ms = self.resource.as_ref().and_then(|r| r.poll_after_ms);
         if self.not_modified {
-            return Ok(json!({"not_modified":true,"resource":self.resource}));
+            return Ok(
+                json!({"not_modified":true,"resource":self.resource,"poll_after_ms":poll_after_ms}),
+            );
         }
         let Some([start, end]) = self.selection else {
             return Ok(
-                json!({"bounds": self.bounds, "selection": null, "panels": [], "states": [], "resource":self.resource, "resolution_ms":self.resolution_ms}),
+                json!({"bounds": self.bounds, "selection": null, "panels": [], "states": [], "resource":self.resource, "poll_after_ms":poll_after_ms,"resolution_ms":self.resolution_ms}),
             );
         };
         let cadence = serde_json::to_value(&self.graphs.cadence)
@@ -89,7 +92,7 @@ impl History {
         let (panels, states) = self.graphs.panels();
         Ok(json!({"bounds": self.bounds, "selection": [start, end],
             "bin_seconds": (end - start) as f64 / DISPLAY_BINS as f64 / 1000.0,
-            "cadence": cadence, "panels": panels, "states": states, "resource":self.resource, "resolution_ms":self.resolution_ms, "recent_since_ms":self.bounds.map(|b| b[1]-crate::performance::WINDOW_MS)}))
+            "cadence": cadence, "panels": panels, "states": states, "resource":self.resource, "poll_after_ms":poll_after_ms,"resolution_ms":self.resolution_ms, "recent_since_ms":self.bounds.map(|b| b[1]-crate::performance::WINDOW_MS)}))
     }
 }
 

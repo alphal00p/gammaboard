@@ -141,7 +141,7 @@ export const pdfComparison = (state, scope = "overall", mode = "shape") => {
       : mode === "shape"
         ? targetIntegral
         : mode === "reference"
-          ? (data.reference?.value ?? data.global_abs_integrand_norm)
+          ? data.reference?.value
           : 1;
   const pdf = divide(joint, pdfDivisor),
     target = divide(rawTarget, targetDivisor);

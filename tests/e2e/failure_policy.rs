@@ -30,7 +30,7 @@ async fn failure_policy() -> anyhow::Result<()> {
             "fail_on_build = true",
             "",
             0,
-            Some("failed to build evaluator"),
+            Some("unit evaluator injected build failure"),
         ),
     ] {
         eprintln!("failure policy: {name}");

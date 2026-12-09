@@ -1,6 +1,14 @@
 import { expect, test } from "vitest";
 import { fieldHelp } from "./fieldHelp";
 
+test("campaign pulls and coverage have their own scope", () => {
+  expect(fieldHelp("", "real pull (σ)", "campaign_children")).toContain("child target");
+  expect(fieldHelp("", "real pull (σ)", "campaign_children")).toContain("before the campaign coefficient");
+  expect(fieldHelp("coverage", "Partial result", "campaign_combined_result")).toContain("not measured zeros");
+  expect(fieldHelp("coverage", "Coverage", "performance_overview")).toContain("report age");
+  expect(fieldHelp("coverage", "Coverage", "unrelated")).toBeNull();
+});
+
 test("campaign scheduling and stratum allocation have distinct definitions", () => {
   expect(fieldHelp("allocation_window_samples", "Allocation Window", "task_summary")).toContain("scheduling window");
   expect(fieldHelp("allocation_window_samples", "Allocation Window", "task_summary")).not.toContain("this stratum");

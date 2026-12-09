@@ -209,11 +209,6 @@ pub async fn register_export(store: &PgStore, run: i32, path: &std::path::Path) 
     Ok(id)
 }
 
-pub async fn import_export(store: &PgStore, export: &Export) -> Result<()> {
-    sqlx::query("INSERT INTO gammaboard_run_exports(id,run_id,path,completed,error) SELECT $1,$2,$3,$4,$5 WHERE EXISTS(SELECT 1 FROM runs WHERE id=$2) ON CONFLICT(id) DO NOTHING")
-        .bind(&export.id).bind(export.run_id).bind(&export.path).bind(export.completed).bind(&export.error).execute(store.pool()).await?;
-    Ok(())
-}
 pub async fn exports(store: &PgStore) -> Result<Vec<Export>> {
     Ok(sqlx::query_as(
         "SELECT id,run_id,path,completed,error FROM gammaboard_run_exports ORDER BY created_at,id",

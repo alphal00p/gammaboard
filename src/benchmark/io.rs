@@ -35,6 +35,12 @@ use tokio::{
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    /// Prepared native BatchResult; replaces computation, retaining production codecs.
+    #[serde(default)]
+    pub prepared_result: Option<std::path::PathBuf>,
+    /// Include ordered accumulator reduction after completed-result fetch.
+    #[serde(default)]
+    pub merge_results: bool,
     pub role: String,
     pub batch_size: usize,
     pub feedback: bool,
@@ -137,7 +143,12 @@ struct Prepared {
     input_bytes: usize,
     feedback_bytes: usize,
 }
-fn prepare(size: usize, feedback: bool, bundle: usize) -> Result<Prepared> {
+fn prepare(
+    size: usize,
+    feedback: bool,
+    bundle: usize,
+    prepared: Option<&std::path::Path>,
+) -> Result<Prepared> {
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(1234);
     let continuous: Vec<f64> = (0..size * 6).map(|_| rng.random()).collect();
     let values: Vec<f64> = continuous.as_chunks::<6>().0.iter().map(|p| p[0]).collect();
@@ -153,19 +164,34 @@ fn prepare(size: usize, feedback: bool, bundle: usize) -> Result<Prepared> {
             weights: vec![1.; size],
         },
     };
-    let result = evaluator.build()?.eval_batch(
-        &latent.payload.clone().into_batch()?,
-        &AccumulatorConfig::scalar(),
-        crate::EvalBatchOptions {
-            require_training_values: feedback,
-            stratification: None,
-        },
-    )?;
+    let result = if let Some(path) = prepared {
+        let result: BatchResult = serde_json::from_slice(&std::fs::read(path)?)?;
+        ensure!(
+            result.accumulator.sample_count() == size as i64,
+            "prepared count differs"
+        );
+        ensure!(
+            result.feedback.is_some() == feedback,
+            "prepared feedback differs"
+        );
+        result
+    } else {
+        evaluator.build()?.eval_batch(
+            &latent.payload.clone().into_batch()?,
+            &AccumulatorConfig::scalar(),
+            crate::EvalBatchOptions {
+                require_training_values: feedback,
+                stratification: None,
+            },
+        )?
+    };
     ensure!(
-        !feedback || result.feedback.as_ref().map(|f| &f.unmasked_values) == Some(&values),
+        prepared.is_some()
+            || !feedback
+            || result.feedback.as_ref().map(|f| &f.unmasked_values) == Some(&values),
         "prepared feedback differs from f(x)=x[0]"
     );
-    let latent = latent.for_evaluation(AccumulatorConfig::scalar());
+    let latent = latent.for_evaluation(result.accumulator.config());
     let input_bytes = latent.to_bytes()?.len();
     let feedback_bytes = result.feedback_to_bytes()?.map_or(0, |v| v.len());
     Ok(Prepared {
@@ -443,10 +469,17 @@ async fn run_case(
         Ok::<(), anyhow::Error>(())
     });
     let (slots, bundle) = queue_shape(c.batch_size, c.memory_mib, &c.role, c.queue_batches);
-    let prepared = Arc::new(prepare(c.batch_size, c.feedback, bundle)?);
+    let prepared = Arc::new(prepare(
+        c.batch_size,
+        c.feedback,
+        bundle,
+        c.prepared_result.as_deref(),
+    )?);
     let sampler_busy = BusyTime::default();
     let evaluator_busy: Vec<_> = uuids.iter().map(|_| BusyTime::default()).collect();
     let mut windows = Vec::new();
+    let mut drain_seconds = 0.0;
+    let mut backlog_at_stop = 0;
     if c.role == "sampler" {
         let credits = Arc::new(Semaphore::new(slots));
         let next = Arc::new(AtomicU64::new(1));
@@ -530,9 +563,13 @@ async fn run_case(
             p.clone(),
             credits.clone(),
         );
+        let merge_results = c.merge_results;
+        let merge_config = prepared.result.accumulator.config();
+        let merge_batch_size = c.batch_size as i64;
         tasks.spawn_on(
             async move {
                 let mut last = 0;
+                let mut merged = crate::AccumulatorState::from_config(&merge_config);
                 while !pc.stop.load(SeqCst) {
                     let through = published.lock().unwrap().through;
                     let completed = {
@@ -561,6 +598,17 @@ async fn run_case(
                             .all(|b| b.result.feedback.is_some() == b.requires_training_values),
                         "missing feedback"
                     );
+                    if merge_results {
+                        for batch in completed {
+                            merged.merge(batch.result.accumulator)?;
+                        }
+                        ensure!(
+                            merged.sample_count()
+                                == (pc.collected.load(SeqCst) + count as u64) as i64
+                                    * merge_batch_size,
+                            "merged count mismatch"
+                        );
+                    }
                     {
                         let _io = busy.io();
                         let started = Instant::now();
@@ -611,6 +659,11 @@ async fn run_case(
         windows.push(window(first, snapshot(&p, &sampler_busy, &evaluator_busy)));
         p.measuring.store(false, SeqCst);
         p.writers_done.store(true, SeqCst);
+        backlog_at_stop = p
+            .published
+            .load(SeqCst)
+            .saturating_sub(p.collected.load(SeqCst));
+        let drain_started = Instant::now();
         let drain = async {
             while !writers.is_empty() {
                 tokio::select! {
@@ -627,6 +680,7 @@ async fn run_case(
             Ok::<_, anyhow::Error>(())
         };
         tokio::time::timeout(Duration::from_secs(30), drain).await??;
+        drain_seconds = drain_started.elapsed().as_secs_f64();
         p.stop.store(true, SeqCst);
         while let Some(result) = tasks.join_next().await {
             result??;
@@ -715,8 +769,10 @@ async fn run_case(
         "insert_concurrency":c.insert_concurrency,"sampler_pool_size":c.insert_concurrency+2,
         "sampler_stage_seconds":STAGES.into_iter().map(|name|(name,windows.iter().map(|w|w.sampler_stage_seconds[name]).sum::<f64>())).collect::<BTreeMap<_,_>>(),
         "database_activity_samples":*p.database_activity.lock().unwrap(),
+        "drain_seconds":drain_seconds,"backlog_batches_at_stop":backlog_at_stop,
         "windows":windows,
-        "scope":"Production store operations; prepared 6D inputs and f(x)=x[0] results; excludes model compute, process IPC, runner ticks and checkpointing. Busy is occupied I/O wall time, including database waits, with overlap counted once."}),
+        "prepared_result":c.prepared_result,"merge_results":c.merge_results,
+        "scope":"Production input publication, fenced claims, result submission and fetch; computation is replaced by prepared results. Optional ordered merge. Excludes model compute, process IPC, runner ticks and checkpointing. Busy is occupied I/O wall time, including database waits, with overlap counted once."}),
     )
 }
 #[cfg(test)]

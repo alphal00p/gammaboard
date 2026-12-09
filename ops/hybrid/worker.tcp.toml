@@ -1,0 +1,17 @@
+# Direct PostgreSQL access validated with a UBELIX evaluator on 2026-12-07.
+name = "hybrid-worker"
+externally_managed = true
+
+[paths]
+state_dir = "/gb-worker/control"
+log_dir = "/gb-worker/logs"
+temp_dir = "/gb-worker/tmp"
+template_dir = "/gb-resources/templates"
+resource_roots = ["/gb-resources"]
+
+[database]
+mode = "external"
+# Replace DB_HOST and match the existing local database's name, user and port.
+url = "postgresql://postgres@DB_HOST:5400/gammaboard_db"
+# For password/TLS deployments, mount HYBRID_AUTH_DIR and add e.g.
+# ?sslmode=verify-full&sslrootcert=/gb-auth/ca.crt

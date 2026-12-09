@@ -1,6 +1,8 @@
 import { act, waitFor } from "@testing-library/react";
 import { beforeEach, expect, test, vi } from "vitest";
 import { renderHistogramBundlePdf } from "./histogramPdf";
+import { rebinObservableHistogram } from "../../services/api";
+vi.mock("../../services/api", async (original) => ({ ...await original(), rebinObservableHistogram: vi.fn() }));
 
 const { options, convert, text } = vi.hoisted(() => ({ options: [], text: [], convert: vi.fn(async () => {}) }));
 vi.mock("jspdf", async (original) => {
@@ -50,4 +52,25 @@ test.each([false, true])("exports every observable on one page with display rebi
   expect(pdf).toMatch(/^%PDF-/);
   expect(pdf.match(/\/Type \/Page\b/g)).toHaveLength(2);
   expect(histogram.bins.map((bin) => bin.value)).toEqual([-1, 4]);
+});
+
+
+test("PDF capture waits for recorded independent-estimate rebinning", async () => {
+  let finishRebin;
+  rebinObservableHistogram.mockImplementation(() => new Promise((resolve) => { finishRebin = resolve; }));
+  let result;
+  let promise;
+  await act(async () => {
+    promise = renderHistogramBundlePdf({ payload: { histograms: { hidden_key: { ...histogram,
+      statistics_payload: { kind: "independent", value: {} } } } }, panelId: "campaign_histograms",
+      value: { histogram_view: { show_relative_error: false, rebin_factors: { '["hidden_key",null,null]': 2 } } },
+    }).then((blob) => { result = blob; });
+  });
+  await waitFor(() => expect(finishRebin).toBeTypeOf("function"));
+  expect(convert).not.toHaveBeenCalled();
+  await act(async () => finishRebin({ exact: true, bins: [{ start: 0, stop: 2, value: 3, error: 0 }], statistical_status: { marginal_uncertainties: "available" } }));
+  await waitFor(() => expect(result).toBeDefined());
+  await promise;
+  expect(options[0].series.find((series) => series.name === "value").data).toEqual([[0, 3], [2, 3]]);
+  expect(text.flat().join(" ")).not.toMatch(/uncorrelated-bin approximation/);
 });

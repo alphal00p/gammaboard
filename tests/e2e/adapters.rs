@@ -215,8 +215,9 @@ count = 128
 
     assert!(
         output
-            .global_abs_integrand_norm
-            .is_some_and(|value| value.is_finite() && value > 0.0),
+            .reference
+            .as_ref()
+            .is_some_and(|reference| reference.value.is_finite() && reference.value > 0.0),
         "expected positive global integrand norm in persisted output"
     );
 
@@ -323,7 +324,6 @@ command = ["env", "PYTHONPATH={}", "{}", "-u", "-m", "run_evaluator"]
 cwd = "{}"
 domain = {{ rectangular = {{ discrete_cardinalities = [2, 3], continuous_dims = 2 }} }}
 args = {{ scale = 1.0, bias = 0.0, freq_u = 2.0, freq_v = 1.25 }}
-output = {{ kind = "values", components = ["value"] }}
 
 [[task_queue]]
 name = "accumulator"
@@ -454,7 +454,6 @@ kind = "process_evaluator"
 command = ["env", "PYTHONPATH={pythonpath}", "{python}", "-u", "-m", "run_evaluator"]
 cwd = "{}"
 domain = {{ rectangular = {{ discrete_cardinalities = [], continuous_dims = 1 }} }}
-output = {{ kind = "gammaloop" }}
 
 [[task_queue]]
 name = "accumulator"

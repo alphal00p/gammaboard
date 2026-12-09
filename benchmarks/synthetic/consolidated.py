@@ -37,7 +37,7 @@ def moments(bundle):
                 result[f"histogram/{name}/{index}/{field}"] = bin_.get(field, 0)
         for field in [
             "in_range_entry_count",
-            "mitigated_pair_count",
+            "mitigated_cluster_count",
             "nan_value_count",
         ]:
             result[f"histogram/{name}/statistics/{field}"] = histogram.get(

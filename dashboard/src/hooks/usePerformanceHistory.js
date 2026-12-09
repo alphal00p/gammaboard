@@ -19,14 +19,12 @@ export function usePerformanceHistory({ runId, taskId = null, selection, pollMs 
     });
     if (response.not_modified) {
       if (!saved) throw new Error("Performance history cache expired; retrying.");
-      return context ? { ...saved, contextAt: Date.now() } : saved;
+      return { ...saved, ...(context ? { contextAt: Date.now() } : {}), poll_after_ms: response.poll_after_ms };
     }
     if (response.full) return { ...response, contextAt: Date.now(), contextRevision: response.resource?.revision };
-    if (!context && saved) return { ...saved, detail: response, resource: response.resource };
-    // Compatibility with a backend predating the combined graph response.
-    return { full: response, detail: null, resource: response.resource,
-      contextAt: Date.now(), contextRevision: response.resource?.revision };
+    if (!context && saved) return { ...saved, detail: response, resource: response.resource, poll_after_ms: response.poll_after_ms };
+    throw new Error("Incomplete performance history response.");
   }, [runId, taskId]);
   return usePolledResource({ enabled: runId != null, pollMs, initialData: null, fetchResource,
-    cacheKey: key, retainOnCacheChange: true, initialDelayMs: selection ? 150 : 0 });
+    cacheKey: key, retainOnCacheChange: true, debounceMs: selection?.start != null ? 150 : 0 });
 }

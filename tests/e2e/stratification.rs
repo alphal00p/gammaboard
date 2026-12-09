@@ -44,7 +44,7 @@ sampler={config={kind="havana_inference",seed=8},from_stage="train"}
     harness.wait_for("stratified inference checkpoint",Duration::from_secs(60),|| async {
         let failed:Option<String>=sqlx::query_scalar("SELECT failure_reason FROM run_tasks WHERE run_id=$1 AND state='failed' LIMIT 1").bind(run).fetch_optional(&harness.pool).await?.flatten();
         anyhow::ensure!(failed.is_none(),"task failed: {failed:?}");
-        Ok(sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM run_sampler_checkpoints c JOIN run_tasks t ON t.id=c.task_id WHERE c.run_id=$1 AND c.sampler_checkpoint->'observable_state'->>'kind'='stratified' AND t.nr_completed_samples BETWEEN 64 AND 8192 AND t.state='active')").bind(run).fetch_one(&harness.pool).await?)
+        Ok(sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM run_sampler_checkpoints c JOIN run_tasks t ON t.id=c.task_id WHERE c.run_id=$1 AND c.sampler_checkpoint#>>'{observable_state,plot,kind}'='stratified' AND t.nr_completed_samples BETWEEN 64 AND 8192 AND t.state='active')").bind(run).fetch_one(&harness.pool).await?)
     }).await?;
     harness
         .cli()
@@ -67,7 +67,7 @@ sampler={config={kind="havana_inference",seed=8},from_stage="train"}
         )
         .await?;
     let checkpoint: JsonValue = sqlx::query_scalar(
-        "SELECT sampler_checkpoint FROM run_sampler_checkpoints WHERE run_id=$1",
+        "SELECT jsonb_set(sampler_checkpoint,'{observable_state}',read_publication(sampler_checkpoint->'observable_state')) FROM run_sampler_checkpoints WHERE run_id=$1",
     )
     .bind(run)
     .fetch_one(&harness.pool)
@@ -192,7 +192,7 @@ async fn load_stratified_result(
     task: &str,
 ) -> anyhow::Result<gammaboard::evaluation::accumulator::StratifiedAccumulatorState> {
     let value: JsonValue = sqlx::query_scalar(
-        "SELECT s.observable_state FROM run_stage_snapshots s JOIN run_tasks t ON t.id=s.task_id
+        "SELECT read_publication(s.observable_state) FROM run_stage_snapshots s JOIN run_tasks t ON t.id=s.task_id
          WHERE t.run_id=$1 AND t.name=$2 ORDER BY s.id DESC LIMIT 1",
     )
     .bind(run)
@@ -238,7 +238,7 @@ fn assert_strata_match_reference(
     }
 }
 
-#[cfg(all(unix, feature = "gammaloop"))]
+#[cfg(all(unix, feature = "symbolica"))]
 #[tokio::test]
 #[ignore = "requires disposable postgres and numpy"]
 async fn stratified_sigkill_with_outstanding_work_replays_the_frozen_sample_stream()
@@ -261,7 +261,6 @@ name="stratified-crash"
 kind="process_evaluator"
 command={command}
 domain={{rectangular={{discrete_cardinalities=[],continuous_dims=1}}}}
-output={{kind="gammaloop"}}
 [sampler_aggregator_runner_params]
 frontend_sync_interval_ms=50
 min_tick_time_ms=1
@@ -429,7 +428,6 @@ name="stratified-pipeline"
 kind="process_evaluator"
 command={evaluator}
 domain={{rectangular={{discrete_cardinalities=[2],continuous_dims=1}}}}
-output={{kind="values",components=["value"]}}
 [sampler_aggregator_runner_params.queue]
 fixed_batch_size=137
 max_generation_size=509
@@ -538,7 +536,7 @@ geometry={offset=[0.0,0.0],u_vector=[1.0,0.0],v_vector=[0.0,1.0],u_linspace={sta
     harness.assign_node("pdf-e2", "evaluator", "stratified-pdf-diagnostics");
     wait_stratified_completion(&harness, run).await?;
     for (name, count) in [("line", 17), ("plane", 63)] {
-        let output:serde_json::Value=sqlx::query_scalar("SELECT o.persisted_observable FROM persisted_observable_snapshots o JOIN run_tasks t ON t.id=o.task_id WHERE t.run_id=$1 AND t.name=$2 ORDER BY o.id DESC LIMIT 1").bind(run).bind(name).fetch_one(&harness.pool).await?;
+        let output:serde_json::Value=sqlx::query_scalar("SELECT read_publication(o.persisted_observable) FROM persisted_observable_snapshots o JOIN run_tasks t ON t.id=o.task_id WHERE t.run_id=$1 AND t.name=$2 ORDER BY o.id DESC LIMIT 1").bind(run).bind(name).fetch_one(&harness.pool).await?;
         assert_eq!(output["processed"], count);
         assert_eq!(
             output["strata"]["prefixes"],

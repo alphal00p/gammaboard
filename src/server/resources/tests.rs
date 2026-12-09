@@ -68,41 +68,40 @@ async fn bounded_task_history_preserves_totals_windows_and_checkpoint_recovery()
             .execute(store.pool())
             .await
             .unwrap();
+        // Publish through the same bounded storage path as live workers.
         for (task, start, n) in [(a, 1000, 5), (b, 5000, 7)] {
-            sqlx::query(&format!("INSERT INTO {role}_performance_history(run_id,worker_id,created_at,metrics) SELECT $1,$2,to_timestamp($3+i*0.5),jsonb_build_object('epoch',$4::text,'node_uuid',$2::text,'task_id',$4::text,'samples_evaluated',i*$5,'completed_samples_total',i*$5,'sampler_uptime_ms',i*500,'busy',jsonb_build_object('elapsed_seconds',i*0.5,'compute_seconds',i*0.25,'io_seconds',i*0.1),'cumulative',jsonb_build_object('evaluate_seconds',i*0.2,'materialize_seconds',i*0.01,'fetch_wait_seconds',i*0.01,'submit_seconds',i*0.01,'submit_wait_seconds',i*0.01),'sampler',jsonb_build_object('generate',jsonb_build_object('count',1,'total',1))) FROM generate_series(0,6000) i"))
-                .bind(run).bind(&worker).bind(start as f64).bind(task.to_string()).bind(n).execute(store.pool()).await.unwrap();
+            for i in 0..=1500 {
+                let metrics = json!({"epoch":task.to_string(),"node_uuid":worker,
+                    "task_id":task.to_string(),"report_sequence":i+1,"task_generation":0,
+                    "epoch_started_at":chrono::DateTime::from_timestamp(start,0),"progress_baseline":0,
+                    "samples_evaluated":i*4*n,"completed_samples_total":i*4*n,
+                    "sampler_uptime_ms":i*2000,
+                    "busy":{"elapsed_seconds":i*2,"compute_seconds":i,"io_seconds":i as f64*0.4},
+                    "cumulative":{"evaluate_seconds":i as f64*0.8,"materialize_seconds":i as f64*0.04,
+                        "fetch_wait_seconds":i as f64*0.04,"submit_seconds":i as f64*0.04,"submit_wait_seconds":i as f64*0.04},
+                    "sampler":{"generate":{"count":1,"total":1}}});
+                let report = crate::core::WorkerPerformanceSnapshot {
+                    run_id: run,
+                    node_name: worker.clone(),
+                    metrics,
+                    rss_bytes: None,
+                };
+                let at = chrono::DateTime::from_timestamp(start + i * 2, 0).unwrap();
+                crate::stores::performance::record_at(store.pool(), role, &report, Some(at))
+                    .await
+                    .unwrap();
+            }
         }
-        sqlx::query(&format!("INSERT INTO task_performance_legacy SELECT run_id,$3,worker_id,max(id) FROM {role}_performance_history WHERE run_id=$1 AND worker_id=$2 GROUP BY run_id,worker_id"))
-            .bind(run).bind(worker).bind(role).execute(store.pool()).await.unwrap();
     }
-    sqlx::query("INSERT INTO persisted_observable_snapshots(run_id,task_id,persisted_observable,created_at) VALUES($1,$2,'{}',to_timestamp(7999))").bind(run).bind(b).execute(store.pool()).await.unwrap();
-    sqlx::query("UPDATE persisted_observable_snapshots SET sampler_uptime_ms=NULL WHERE run_id=$1")
+    // The publication owns its time coordinate independently of report retention.
+    sqlx::query("UPDATE runs SET sampler_runner_uptime_ms=2999000 WHERE id=$1")
         .bind(run)
         .execute(store.pool())
         .await
         .unwrap();
-    let other = store
-        .append_run_tasks(
-            run,
-            &[RunTaskInput {
-                name: Some("unrelated".into()),
-                task: tasks[0].task.clone(),
-            }],
-        )
-        .await
-        .unwrap()[0]
-        .id;
-    sqlx::query("INSERT INTO sampler_aggregator_performance_history(run_id,worker_id,metrics,created_at) SELECT run_id,worker_id,jsonb_set(jsonb_set(metrics,'{task_id}',to_jsonb($3::text)),'{sampler_uptime_ms}','9999999'),to_timestamp(7998.5) FROM sampler_aggregator_performance_history WHERE run_id=$1 AND metrics->>'task_id'=$2 ORDER BY id DESC LIMIT 1")
-        .bind(run).bind(a.to_string()).bind(other.to_string()).execute(store.pool()).await.unwrap();
-    sqlx::query("UPDATE task_performance_legacy SET head_id=(SELECT max(id) FROM sampler_aggregator_performance_history WHERE run_id=$1) WHERE run_id=$1 AND role='sampler_aggregator'").bind(run).execute(store.pool()).await.unwrap();
-    crate::stores::performance::migrate(store.pool())
-        .await
-        .unwrap();
-    crate::stores::performance::migrate(store.pool())
-        .await
-        .unwrap(); // Idempotent.
+    sqlx::query("INSERT INTO persisted_observable_snapshots(run_id,task_id,persisted_observable,created_at) VALUES($1,$2,'{}',to_timestamp(7999))").bind(run).bind(b).execute(store.pool()).await.unwrap();
     let counts:Vec<i64>=sqlx::query_scalar("SELECT count(*) FROM task_performance_reports WHERE task_id=ANY($1) GROUP BY task_id,role,worker_id").bind(vec![a,b]).fetch_all(store.pool()).await.unwrap();
-    assert!(counts.iter().all(|n| *n <= 602));
+    assert!(counts.iter().all(|n| *n <= 152));
     let counts:Vec<i64>=sqlx::query_scalar("SELECT count(*) FROM task_performance_bins WHERE task_id=ANY($1) GROUP BY task_id,role,worker_id").bind(vec![a,b]).fetch_all(store.pool()).await.unwrap();
     assert!(counts.iter().all(|n| *n <= 600));
     let uptime: Option<f64> = sqlx::query_scalar(

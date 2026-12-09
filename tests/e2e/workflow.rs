@@ -283,7 +283,7 @@ expr = "2"
 
     let rows: Vec<(String, JsonValue, JsonValue)> = sqlx::query_as(
         r#"
-        SELECT DISTINCT ON (t.name) t.name, s.evaluator, s.observable_state
+        SELECT DISTINCT ON (t.name) t.name, s.evaluator, read_publication(s.observable_state)
         FROM run_stage_snapshots s
         JOIN run_tasks t ON t.id = s.task_id
         WHERE s.run_id = $1
@@ -678,7 +678,7 @@ max_batch_size = 16
     ).bind(run_id).fetch_one(&harness.pool).await?;
     assert_eq!(retained, 128);
     let observable: JsonValue = sqlx::query_scalar(
-        "SELECT s.observable_state FROM run_stage_snapshots s JOIN run_tasks t ON t.id=s.task_id
+        "SELECT read_publication(s.observable_state) FROM run_stage_snapshots s JOIN run_tasks t ON t.id=s.task_id
          WHERE t.run_id=$1 AND t.name='sampling' ORDER BY s.id DESC LIMIT 1",
     )
     .bind(run_id)
@@ -806,8 +806,7 @@ sampler = { config = { kind = "naive_monte_carlo", seed = 1234 } }
             assert!((0.0..=100.0).contains(&row[index].as_f64().unwrap()));
         }
     }
-    // Real worker publication updates bounded task storage; raw legacy history
-    // is no longer a writable dashboard source. Long-history conversion and
+    // Real worker publication updates bounded task storage. Retention and
     // compact-window precision are covered by the PostgreSQL resource regression.
     let task_id: i64 =
         sqlx::query_scalar("SELECT id FROM run_tasks WHERE run_id=$1 AND state='active'")
@@ -820,12 +819,6 @@ sampler = { config = { kind = "naive_monte_carlo", seed = 1234 } }
             .fetch_one(&harness.pool)
             .await?;
     assert_eq!(publishers, 2);
-    let legacy: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM evaluator_performance_history WHERE run_id=$1")
-            .bind(run_id as i32)
-            .fetch_one(&harness.pool)
-            .await?;
-    assert_eq!(legacy, 0);
     let history_graphs: JsonValue = serde_json::from_str(
         &http_get_with_cookie(
             &url,
@@ -967,4 +960,80 @@ sampler = { config = { kind = "naive_monte_carlo", seed = 1234 } }
     );
     harness.cleanup().await?;
     Ok(())
+}
+
+#[cfg(feature = "symbolica")]
+#[tokio::test]
+#[ignore = "requires local postgres with CREATE DATABASE privilege"]
+async fn database_payload_traffic_small_training_run() -> anyhow::Result<()> {
+    let mut harness = FullStackHarness::new().await?;
+    let outcome:anyhow::Result<()>=async {
+        harness.add_run(&temp_config(r#"
+name = "database-traffic-e2e"
+[evaluator]
+kind = "unit"
+continuous_dims = 1
+observables = { histograms = 2, bins = 8, filled_bins_per_sample = 2 }
+[evaluator_runner_params]
+performance_snapshot_interval_ms = 20
+[sampler_aggregator_runner_params]
+performance_snapshot_interval_ms = 20
+frontend_sync_interval_ms = 20
+min_tick_time_ms = 1
+[sampler_aggregator_runner_params.queue]
+fixed_batch_size = 8
+max_batch_size = 8
+max_generation_size = 32
+[[task_queue]]
+name = "sample"
+kind = "sample"
+stop_condition = { max_samples = 256 }
+accumulator = { config = "gammaloop" }
+sampler = { config = { kind = "havana_training", seed = 42, bins = 8, samples_for_update = 32 } }
+[[task_queue]]
+name = "inference"
+kind = "sample"
+stop_condition = { max_samples = 64 }
+accumulator = { config = "gammaloop" }
+sampler = { config = { kind = "havana_inference" }, from_stage = "sample" }
+"#));
+        let run=harness.run_id("database-traffic-e2e").await?;
+        harness.start_nodes(&["traffic-e","traffic-s"]).await?;
+        harness.assign_node("traffic-s","sampler_aggregator","database-traffic-e2e");
+        harness.assign_node("traffic-e","evaluator","database-traffic-e2e");
+        harness.wait_for("traffic task completed",Duration::from_secs(45),||async {
+            let done:bool=sqlx::query_scalar("SELECT count(*)=2 FROM run_tasks WHERE run_id=$1 AND state='completed'").bind(run).fetch_one(&harness.pool).await?;Ok(done)
+        }).await?;
+        let task:i64=sqlx::query_scalar("SELECT id FROM run_tasks WHERE run_id=$1 AND name='sample'").bind(run).fetch_one(&harness.pool).await?;
+        let server=harness.start_server().await?;let cookie=login_cookie(&server).await?;
+        let fetch=||async {
+            let body=http_get_with_cookie(&server,&format!("/api/runs/{run}/performance?task_id={task}&view=overview"),&cookie).await?;
+            let response:JsonValue=serde_json::from_str(&body)?;
+            Ok::<_,anyhow::Error>(response["updates"].as_array().unwrap().iter().find(|u|u["panel"]["panel_id"]=="database_payload_traffic").ok_or_else(||anyhow::anyhow!("traffic panel missing"))?["panel"]["payload"]["traffic"].clone())
+        };
+        harness.wait_for("last evaluator resource report",Duration::from_secs(10),||async {
+            let data=fetch().await?;Ok(data["roles"].as_array().is_some_and(|rows|rows.iter().filter(|r|r["total"]["samples"]==256.).count()==2))
+        }).await?;
+        let data=fetch().await?;std::fs::write(harness.artifacts.join("database-traffic.json"),serde_json::to_vec_pretty(&data)?)?;let roles=data["roles"].as_array().unwrap();
+        let eval=&roles.iter().find(|r|r["role"]=="evaluator").unwrap()["total"]["categories"];
+        let sampler=&roles.iter().find(|r|r["role"]=="sampler_aggregator").unwrap()["total"]["categories"];
+        let n=|row:&JsonValue,c:usize,v:usize|row[c][v].as_f64().unwrap();
+        assert!(n(eval,0,1)>0.);assert_eq!(n(eval,0,1),n(sampler,0,0));
+        assert!(n(eval,1,0)>0.);assert!(n(sampler,1,1)>=n(eval,1,0));
+        assert!(n(eval,2,0)>0.);assert!(n(sampler,2,1)>=n(eval,2,0));
+        assert!(n(sampler,3,0)>0.,"final checkpoint publication must be reported");
+        assert_eq!(data["workers"].as_array().unwrap().len(),2);
+        let second:i64=sqlx::query_scalar("SELECT id FROM run_tasks WHERE run_id=$1 AND name='inference'").bind(run).fetch_one(&harness.pool).await?;
+        let response:JsonValue=serde_json::from_str(&http_get_with_cookie(&server,&format!("/api/runs/{run}/performance?task_id={second}&view=overview"),&cookie).await?)?;
+        let panel=&response["updates"].as_array().unwrap().iter().find(|u|u["panel"]["panel_id"]=="database_payload_traffic").unwrap()["panel"]["payload"]["traffic"];
+        let second_sampler=&panel["roles"].as_array().unwrap().iter().find(|r|r["role"]=="sampler_aggregator").unwrap()["total"];
+        assert_eq!(second_sampler["samples"],64.);
+        assert!(second_sampler["categories"][3][1].as_f64().unwrap()>0.,"handoff checkpoint reads are charged to the consuming task");
+        let graphs:JsonValue=serde_json::from_str(&http_get_with_cookie(&server,&format!("/api/runs/{run}/performance/graphs?task_id={task}"),&cookie).await?)?;
+        let graph=graphs["states"].as_array().unwrap().iter().find(|s|s["panel_id"]=="database_traffic_history").unwrap();
+        assert!(graph["series"].as_array().unwrap().iter().any(|s|!s["points"].as_array().unwrap().is_empty()));
+        Ok(())
+    }.await;
+    harness.cleanup().await?;
+    outcome
 }

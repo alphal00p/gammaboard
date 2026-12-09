@@ -1,15 +1,16 @@
 mod discrete_bins;
 mod empty;
 mod full;
-#[cfg(feature = "gammaloop")]
+#[cfg(feature = "symbolica")]
 mod gammaloop;
-#[cfg(not(feature = "gammaloop"))]
+#[cfg(not(feature = "symbolica"))]
 #[path = "gammaloop_disabled.rs"]
 mod gammaloop;
 mod gammaloop_diagnostics;
 mod gammaloop_statistics;
 pub(crate) mod metrics;
 mod partition_diagnostics;
+mod sampling_statistics;
 mod scalar;
 mod stratified;
 mod vector;
@@ -29,6 +30,7 @@ pub use self::gammaloop_diagnostics::GammaLoopDiagnostics;
 pub use self::metrics::{
     extract_accumulator_metric, extract_accumulator_metric_with_runtime, relative_error,
 };
+pub use self::sampling_statistics::{ComponentStatistics, SamplingStatistics};
 pub use self::scalar::ScalarAccumulatorState;
 pub use self::vector::{NamedScalarAccumulator, VectorAccumulatorState};
 
@@ -90,7 +92,7 @@ pub enum AccumulatorState {
     Stratified(Box<StratifiedAccumulatorState>),
     Empty(EmptyAccumulatorState),
     Vector(VectorAccumulatorState),
-    Gammaloop(GammaLoopAccumulatorState),
+    Gammaloop(Box<GammaLoopAccumulatorState>),
     FullVector(FullVectorAccumulatorState),
 }
 
@@ -120,26 +122,6 @@ impl AccumulatorState {
             Self::Vector(state) => Some(state),
             _ => self.gammaloop().map(|state| &state.estimate),
         }
-    }
-
-    pub fn from_gammaloop_persistent_json(value: &JsonValue) -> Result<Self, EngineError> {
-        serde_json::from_value(value.clone())
-            .map(Self::Gammaloop)
-            .map_err(|err| {
-                EngineError::build(format!(
-                    "invalid gammaloop persistent accumulator payload: {err}"
-                ))
-            })
-    }
-
-    pub fn from_vector_persistent_json(value: &JsonValue) -> Result<Self, EngineError> {
-        serde_json::from_value(value.clone())
-            .map(Self::Vector)
-            .map_err(|err| {
-                EngineError::build(format!(
-                    "invalid vector persistent accumulator payload: {err}"
-                ))
-            })
     }
 
     pub fn from_config(config: &AccumulatorConfig) -> Self {
@@ -176,7 +158,7 @@ impl AccumulatorState {
     }
 
     pub fn empty_gammaloop() -> Self {
-        Self::Gammaloop(GammaLoopAccumulatorState::default())
+        Self::Gammaloop(Box::default())
     }
 
     pub fn kind_str(&self) -> &'static str {
@@ -245,7 +227,7 @@ impl AccumulatorState {
             (Self::Stratified(left), Self::Stratified(right)) => left.merge(*right),
             (Self::Empty(left), Self::Empty(right)) => Accumulator::merge(left, right),
             (Self::Vector(left), Self::Vector(right)) => Accumulator::merge(left, right),
-            (Self::Gammaloop(left), Self::Gammaloop(right)) => left.merge_in_place(right),
+            (Self::Gammaloop(left), Self::Gammaloop(right)) => left.merge_in_place(*right),
             (Self::FullVector(left), Self::FullVector(right)) => Accumulator::merge(left, right),
             (left, right) => Err(EngineError::engine(format!(
                 "cannot merge {} accumulator with {} accumulator",
@@ -276,13 +258,7 @@ impl AccumulatorState {
     }
 
     pub fn to_persistent_json(&self) -> Result<JsonValue, EngineError> {
-        match self {
-            Self::Stratified(_) => self.to_json(),
-            Self::Empty(accumulator) => accumulator.to_persistent_json(),
-            Self::Vector(accumulator) => accumulator.to_persistent_json(),
-            Self::Gammaloop(accumulator) => accumulator.to_persistent_json(),
-            Self::FullVector(accumulator) => accumulator.to_persistent_json(),
-        }
+        self.to_json()
     }
 
     pub fn to_digest_json(&self, run_spec: &RunSpec) -> Result<JsonValue, EngineError> {
@@ -308,7 +284,7 @@ mod tests {
     use crate::evaluation::Point;
 
     #[test]
-    fn persistent_json_roundtrips_without_enum_tag() {
+    fn persistent_json_uses_the_canonical_enum_tag() {
         let mut vector = VectorAccumulatorState::from_config(
             vec!["value".into()],
             TrainingProjection::component("value"),
@@ -325,7 +301,8 @@ mod tests {
             .to_persistent_json()
             .expect("persistent snapshot");
 
-        assert_eq!(snapshot.get("kind"), None);
+        assert_eq!(snapshot["kind"], "vector");
+        assert!(AccumulatorState::from_json(&snapshot).is_ok());
     }
 
     #[test]

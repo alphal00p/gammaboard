@@ -118,6 +118,7 @@ fn build_performance_response(
     }
     let mut panels = Vec::new();
     let mut states = Vec::new();
+
     add_panel(
         &mut panels,
         &mut states,
@@ -294,6 +295,18 @@ fn build_performance_response(
         sampler_queue_panels(&mut panels, &mut states, latest, snapshot.observed_at);
     }
     add_sampler_timings(&mut panels, &mut states, &measurement.timings);
+    let traffic = crate::performance::traffic::rows(
+        &measurement.traffic,
+        range.map_or(0., |[a, b]| (b - a) as f64 / 1000.),
+    );
+    add_panel(
+        &mut panels,
+        &mut states,
+        "database_payload_traffic",
+        "Database payload traffic",
+        PanelKind::Table,
+        database_traffic_panel(&traffic),
+    );
     PanelResponse::new(
         format!(
             "task:{}:performance",
@@ -302,7 +315,7 @@ fn build_performance_response(
         None,
         panels,
         states.into_iter().map(replace_panel).collect(),
-        Some(5000),
+        Some(super::resources::polling::PERFORMANCE_MS),
     )
 }
 
@@ -497,3 +510,65 @@ fn add_sampler_timings(
 
 #[cfg(test)]
 mod tests;
+
+pub(in crate::server) fn database_traffic_panel(data: &Value) -> PanelState {
+    let mut rows = Vec::new();
+    for item in data["roles"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .chain(data["workers"].as_array().into_iter().flatten())
+    {
+        let total: crate::performance::traffic::Stats =
+            serde_json::from_value(item["total"].clone()).unwrap_or_default();
+        let selected: crate::performance::traffic::Stats =
+            serde_json::from_value(item["selected"].clone()).unwrap_or_default();
+        let seconds = item["seconds"].as_f64().unwrap_or(0.);
+        let a = total.totals();
+        let b = selected.totals();
+        let role = if item["role"] == "evaluator" {
+            "Evaluators"
+        } else {
+            "Sampler / aggregator"
+        };
+        rows.push(vec![
+            json!(role),
+            item["worker"].as_str().map_or(json!("All"), |s| json!(s)),
+            json!(format_bytes_human(a[0] as i64)),
+            json!(format_bytes_human(a[1] as i64)),
+            json!(
+                (seconds > 0.)
+                    .then(|| format!("{}/s", format_bytes_human((b[0] / seconds) as i64)))
+            ),
+            json!(
+                (seconds > 0.)
+                    .then(|| format!("{}/s", format_bytes_human((b[1] / seconds) as i64)))
+            ),
+            json!((selected.samples > 0.).then(|| b[0] / selected.samples)),
+            json!((selected.samples > 0.).then(|| b[1] / selected.samples)),
+            json!(a[2] + a[3]),
+            json!((seconds > 0.).then(|| (b[2] + b[3]) / seconds)),
+        ]);
+    }
+    table_panel_with_payload(
+        "database_payload_traffic",
+        [
+            "Role",
+            "Worker",
+            "Sent total",
+            "Received total",
+            "Sent rate",
+            "Received rate",
+            "Sent B/sample",
+            "Received B/sample",
+            "DB operations total",
+            "DB operations/s",
+        ]
+        .map(String::from)
+        .to_vec(),
+        rows,
+        Some(
+            json!({"description":"Encoded database payload estimates, not SSH/TCP byte counts. Totals retain usage across recovery; rates and bytes/sample use the selected interval and that role's processed samples. For hybrid traffic select the remote workers' counters. Roles stay separate: include only database legs crossing the network boundary of interest; if both roles are remote, both legs count. Names do not determine placement. Excludes SQL/protocol framing, transaction-control statements, monitoring/lease traffic, SSH/TLS overhead, TCP retransmissions, local subprocess pipes, dashboard HTTP and artifact/state-file transfers. Failed outgoing operations may overestimate delivered bytes. Small batches can have substantial additional overhead.","traffic":data,"categories":crate::database_traffic::CATEGORIES}),
+        ),
+    )
+}

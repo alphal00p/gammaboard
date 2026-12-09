@@ -60,7 +60,13 @@ timed application-image apptainer build --mksquashfs-args "${packing[*]}" \
 timed copy-image cp "${scratch}/image.sif" "${build_dir}/image.sif"
 if [[ "$family" == gammaboard ]]; then
     apptainer exec --cleanenv "${build_dir}/image.sif" gammaboard build-info > "${build_dir}/build-info.json"
-    timed smoke apptainer exec --cleanenv --bind "${build_dir}:/smoke" "${build_dir}/image.sif" bash /smoke/smoke.sh
+    timed provider-image apptainer build --mksquashfs-args "${packing[*]}" \
+        "${scratch}/provider-smoke.sif" "${build_dir}/provider-smoke.def"
+    cp "${scratch}/provider-smoke.sif" "${build_dir}/provider-smoke.sif"
+    timed smoke apptainer exec --cleanenv --bind "${build_dir}:/smoke" \
+        --env GAMMABOARD_SMOKE_PHYSICS=1 \
+        --env GAMMABOARD_SMOKE_PROVIDER=/smoke/provider-smoke.sif \
+        "${build_dir}/image.sif" bash /smoke/smoke.sh
 else
     timed smoke apptainer exec --cleanenv "${build_dir}/image.sif" gammaloop --help > "${build_dir}/smoke.log"
     printf '{"build_id":"%s"}\n' "$sha" > "${build_dir}/build-info.json"

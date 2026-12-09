@@ -73,16 +73,13 @@ fn native_mixed_dimensions_preserve_rows_vectors_and_ignore_padding() {
     let mut ids: Vec<_> = (0..padded.dimensions.len()).rev().collect();
     ids.extend([0, padded.sectors.len(), 0]);
     let (params, data) = request(&padded, &ids, 0.03);
-    let (baseline, _) = padded.evaluate(&params, &data, true).unwrap();
+    let (baseline, _) = padded.evaluate(&params, &data).unwrap();
     let (params, data) = request(&padded, &ids, 0.97);
-    assert_samples_close(&padded.evaluate(&params, &data, true).unwrap().0, &baseline);
+    assert_samples_close(&padded.evaluate(&params, &data).unwrap().0, &baseline);
     let (mut params, data) = request(&explicit, &ids, 0.0);
-    assert_samples_close(
-        &explicit.evaluate(&params, &data, true).unwrap().0,
-        &baseline,
-    );
+    assert_samples_close(&explicit.evaluate(&params, &data).unwrap().0, &baseline);
     params["outputs"]["components"] = json!(["eps_0", "eps_m2"]);
-    let (subset, _) = explicit.evaluate(&params, &data, true).unwrap();
+    let (subset, _) = explicit.evaluate(&params, &data).unwrap();
     for (full, subset) in baseline["samples"]
         .as_array()
         .unwrap()
@@ -96,8 +93,8 @@ fn native_mixed_dimensions_preserve_rows_vectors_and_ignore_padding() {
             }]}),
         );
     }
-    params["encoding"] = json!("gammaboard-evaluation-binary-v1");
-    let (_, binary) = explicit.evaluate(&params, &data, true).unwrap();
+    params["encoding"] = json!("gammaboard-evaluation-binary-v3");
+    let (_, binary) = explicit.evaluate(&params, &data).unwrap();
     let expected: Vec<u8> = subset["samples"]
         .as_array()
         .unwrap()
@@ -142,22 +139,22 @@ fn malformed_shapes_are_rejected_before_native_evaluation() {
     ] {
         let mut bad = params.clone();
         bad["xs_continuous_offsets"] = invalid;
-        assert!(worker.evaluate(&bad, &data, true).is_err());
+        assert!(worker.evaluate(&bad, &data).is_err());
     }
     let mut bad = params.clone();
     bad.as_object_mut().unwrap().remove("xs_continuous_offsets");
-    assert!(worker.evaluate(&bad, &data, true).is_err());
+    assert!(worker.evaluate(&bad, &data).is_err());
     for length in [0, data.len() - 1, data.len() + 1] {
         let mut bytes = data.clone();
         bytes.resize(length, 0);
-        assert!(worker.evaluate(&params, &bytes, true).is_err());
+        assert!(worker.evaluate(&params, &bytes).is_err());
     }
     let mut bad = params.clone();
     bad["nr_samples"] = json!(u64::MAX);
-    assert!(worker.evaluate(&bad, &data, true).is_err());
+    assert!(worker.evaluate(&bad, &data).is_err());
     let mut bad = params.clone();
     bad["xs_discrete_offsets"] = json!(vec![0; ids.len() + 1]);
-    assert!(worker.evaluate(&bad, &data, true).is_err());
+    assert!(worker.evaluate(&bad, &data).is_err());
     // Same total number of coordinates, but assigned to the wrong sector rows.
     let mut bad = params.clone();
     let mut widths: Vec<_> = ids.iter().map(|&id| worker.dimensions[id]).collect();
@@ -171,18 +168,18 @@ fn malformed_shapes_are_rejected_before_native_evaluation() {
         }))
         .collect();
     bad["xs_continuous_offsets"] = json!(offsets);
-    assert!(worker.evaluate(&bad, &data, true).is_err());
+    assert!(worker.evaluate(&bad, &data).is_err());
     let mut bytes = data.clone();
     bytes[..8].copy_from_slice(&(-1i64).to_le_bytes());
-    assert!(worker.evaluate(&params, &bytes, true).is_err());
+    assert!(worker.evaluate(&params, &bytes).is_err());
     let mut bytes = data.clone();
     bytes[..8].copy_from_slice(&(worker.dimensions.len() as i64).to_le_bytes());
-    assert!(worker.evaluate(&params, &bytes, true).is_err());
+    assert!(worker.evaluate(&params, &bytes).is_err());
     let mut bytes = data.clone();
     bytes[ids.len() * 8..(ids.len() + 1) * 8].copy_from_slice(&f64::NAN.to_le_bytes());
-    assert!(worker.evaluate(&params, &bytes, true).is_err());
+    assert!(worker.evaluate(&params, &bytes).is_err());
     // Errors do not poison the worker.
-    assert!(worker.evaluate(&params, &data, true).is_ok());
+    assert!(worker.evaluate(&params, &data).is_ok());
 }
 
 #[test]
@@ -205,7 +202,7 @@ fn defaults_zero_rows_and_mode_validation() {
         let mut worker = worker(mode);
         let (mut params, bytes) = request(&worker, &[], 0.0);
         assert_eq!(
-            worker.evaluate(&params, &bytes, true).unwrap(),
+            worker.evaluate(&params, &bytes).unwrap(),
             (json!({"samples": []}), vec![])
         );
         params
@@ -213,7 +210,7 @@ fn defaults_zero_rows_and_mode_validation() {
             .unwrap()
             .remove("xs_continuous_offsets");
         assert_eq!(
-            worker.evaluate(&params, &bytes, true).is_ok(),
+            worker.evaluate(&params, &bytes).is_ok(),
             mode == CoordinateMode::Padded
         );
     }

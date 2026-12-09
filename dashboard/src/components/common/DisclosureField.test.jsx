@@ -27,11 +27,12 @@ test("details and adjacent actions do not trigger surrounding row navigation", (
   expect(navigate).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole("button", { name: "Apply" }));
   expect(action).toHaveBeenCalledOnce();
+  expect(navigate).not.toHaveBeenCalled();
   expect(screen.getByRole("button", { name: "Value" })).toHaveAttribute("aria-expanded", "true");
 });
 
 test("plain values retain alignment without pretending to have more information", () => {
-  render(<DisclosureField label="Run ID" value="42" />);
+  render(<DisclosureField label="Run ID" value="42">{false}</DisclosureField>);
   expect(screen.queryByRole("button")).not.toBeInTheDocument();
   expect(screen.queryByText("▸")).not.toBeInTheDocument();
   expect(screen.getByText("42")).toBeVisible();

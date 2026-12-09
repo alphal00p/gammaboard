@@ -1,18 +1,17 @@
 """Shared evaluator descriptors, requested channels and unweighted sample output."""
 
-import copy
+import json
 import math
 import struct
 from dataclasses import dataclass
-from itertools import chain
 from typing import Any
 
 import numpy as np
 
 from .domain import Domain
 
-EVALUATION_PROTOCOL = "gammaboard-evaluation-v1"
-BINARY_ENCODING = "gammaboard-evaluation-binary-v1"
+EVALUATION_PROTOCOL = "gammaboard-evaluation-v3"
+BINARY_ENCODING = "gammaboard-evaluation-binary-v3"
 
 
 @dataclass
@@ -65,6 +64,7 @@ class EvaluationRequest:
     observables: bool = False
     details: bool = False
     diagnostics: bool = False
+    weights: Any = None
 
     def validate(self, descriptor):
         if (
@@ -82,18 +82,40 @@ class EvaluationRequest:
 
 
 @dataclass(slots=True)
-class EvaluationBatch:
-    """One output per original input, before host weights/masking/reduction.
+class ObservableContribution:
+    """One fully weighted draw from FeynKit, with its shared definition.
 
+    sample is an upstream ObservableSample (to_bytes/to_json) or its binary bytes.
+    No GammaLoop or FeynKit import is required to forward an opaque contribution.
+    """
+    definition: dict
+    sample: Any
+
+    def to_bytes(self):
+        return self.sample if isinstance(self.sample, bytes) else self.sample.to_bytes()
+
+    def to_dict(self):
+        if isinstance(self.sample, bytes):
+            raise ValueError("opaque observable contributions require binary transport")
+        value = self.sample.to_json()
+        return {"definition": self.definition, "sample": json.loads(value) if isinstance(value, str) else value}
+
+
+@dataclass(slots=True)
+class EvaluationBatch:
+    """One output per original input, before host masking and reduction.
+
+    Values and current FeynKit snapshot bundles are unweighted. Sparse
+    observable_samples already include request.weights exactly once.
     Values follow request.components (or are a mapping keyed by component name).
-    Optional channels are lists of per-sample dictionaries. None means unavailable,
-    not measured zero. Observable fills must be coalesced within each sample.
+    None means unavailable, not measured zero. Fills are coalesced per draw.
     """
 
     values: Any
     observables: list[dict] | None = None
     details: list[dict] | None = None
     diagnostics: list[dict] | None = None
+    observable_samples: list[ObservableContribution] | None = None
 
 
 DIAGNOSTIC_COUNTS = (
@@ -158,16 +180,133 @@ def _counter(value, maximum=(1 << 64) - 1):
     return value
 
 
+def continuous_edge(x_min, x_max, n_bins, index):
+    """FeynKit's published edge `(x_max - x_min) * (index / n_bins) + x_min`, exact at both ends."""
+    if index == 0:
+        return float(x_min)
+    if index == n_bins:
+        return float(x_max)
+    return (x_max - x_min) * (index / n_bins) + x_min
+
+
+def continuous_bin(value, x_min, x_max, n_bins, include_upper_edge=False):
+    """FeynKit's continuous lookup: a bin index, "underflow", "overflow", or None if non-finite.
+
+    A value fills the bin whose published edges enclose it, so a direct
+    `int((value - x_min) / width)` can disagree on interior edges.
+    """
+    if not math.isfinite(value):
+        return None
+    if value < x_min:
+        return "underflow"
+    if value >= x_max:
+        return n_bins - 1 if value == x_max and include_upper_edge else "overflow"
+    index = min(int((value - x_min) / (x_max - x_min) * n_bins), n_bins - 1)
+    while value < continuous_edge(x_min, x_max, n_bins, index):
+        index -= 1
+    while value >= continuous_edge(x_min, x_max, n_bins, index + 1):
+        index += 1
+    return index
+
+
+def one_draw_moment(left, right=None):
+    """Protocol 3 centered moment for one complete (possibly empty) draw."""
+    left = _float(left)
+    right = left if right is None else _float(right)
+    return {"count": 1, "mean_left": left, "mean_right": right, "co_moment": 0.0}
+
+
+def _check_draw_moment(moment, left, right):
+    if (not isinstance(moment, dict) or type(moment.get("count")) is not int
+            or moment["count"] not in (0, 1)):
+        raise ValueError("missing or invalid protocol-3 centered moment")
+    if moment["count"] == 0 and (left != 0 or right != 0):
+        raise ValueError("missing nonzero draw in centered moment")
+    if (moment.get("co_moment") != 0 or
+            not math.isclose(_float(moment["mean_left"]), left, rel_tol=1e-12) or
+            not math.isclose(_float(moment["mean_right"]), right, rel_tol=1e-12)):
+        raise ValueError("inconsistent centered moment")
+
+
+def _check_draw_correlations(histogram):
+    """Validate the recording layout before the process encodes the draw."""
+    correlations = histogram["correlations"]
+    n = len(histogram["bins"])
+    mode = correlations["mode"]["type"]
+    if (correlations["original_bin_count"] != n or correlations["rebinned"]
+            or mode not in {"none", "banded", "full", "dyadic"}):
+        raise ValueError("invalid process histogram recording policy")
+    rows = correlations["rows"]
+    if len(rows) != n + 2:
+        raise ValueError("invalid covariance row count")
+    for index, row in enumerate(rows):
+        width = 0
+        if mode == "full":
+            width = n + 1 - index
+        elif mode == "banded" and index < n:
+            width = min(_counter(correlations["mode"]["max_bin_distance"]), n - 1 - index)
+        if len(row) != width:
+            raise ValueError("invalid covariance row width")
+        for moment in row:
+            _check_cross_moment(moment)
+    leaves = 1 << (n - 1).bit_length() if n and mode == "dyadic" else 1
+    if len(correlations["aggregates"]) != leaves - 1:
+        raise ValueError("invalid dyadic covariance layout")
+    for node, aggregate in enumerate(correlations["aggregates"], start=1):
+        level_start = 1 << (node.bit_length() - 1)
+        width = leaves // level_start
+        start = min((node - level_start) * width, n)
+        if aggregate["start"] != start or aggregate["end"] != min(start + width, n):
+            raise ValueError("invalid dyadic bin range")
+        _check_cross_moment(aggregate["moment"])
+
+
+def _check_draw_geometry(histogram):
+    """Continuous snapshots must publish FeynKit's edges; the host rejects other grids."""
+    upper = histogram.get("include_upper_edge")
+    if type(upper) is not bool:
+        raise ValueError("observable snapshots require a boolean include_upper_edge")
+    if histogram["kind"] != "continuous":
+        if upper:
+            raise ValueError("discrete histograms cannot include an upper edge")
+        return
+    x_min, x_max, bins = _float(histogram["x_min"]), _float(histogram["x_max"]), histogram["bins"]
+    for index, b in enumerate(bins):
+        if (b["x_min"] != continuous_edge(x_min, x_max, len(bins), index)
+                or b["x_max"] != continuous_edge(x_min, x_max, len(bins), index + 1)):
+            raise ValueError(
+                f"bin {index} edges differ from (x_max - x_min) * (i / n_bins) + x_min; "
+                "use continuous_edge"
+            )
+
+
+def _check_cross_moment(moment):
+    centered = moment.get("centered", {})
+    left, right = _float(centered["mean_left"]), _float(centered["mean_right"])
+    _check_draw_moment(centered, left, right)
+    if not math.isclose(left * right, _float(moment["sum"]) + _float(moment["pending"]), rel_tol=1e-12):
+        raise ValueError("invalid one-draw covariance product")
+
+
 def validate_batch(result, request, count):
     for name in ("observables", "details", "diagnostics"):
         rows = getattr(result, name)
+        if name == "observables" and result.observable_samples is not None:
+            if rows is not None:
+                raise ValueError("mixed observable representations")
+            rows = result.observable_samples
+            if any(not isinstance(row, ObservableContribution) for row in rows):
+                raise ValueError("invalid sparse observable contribution")
         if getattr(request, name) and (
             rows is None or len(rows) != count or any(row is None for row in rows)
         ):
             raise ValueError(f"missing or invalid per-sample {name}")
-    if request.observables:
+    if request.observables and result.observable_samples is None:
         for bundle in result.observables:
             for histogram in bundle["histograms"].values():
+                if "correlations" not in histogram:
+                    raise ValueError("observable snapshots require the current FeynKit statistics schema")
+                _check_draw_correlations(histogram)
                 _counter(histogram["sample_count"])
                 if histogram["sample_count"] != 1:
                     raise ValueError(
@@ -175,6 +314,7 @@ def validate_batch(result, request, count):
                     )
                 for count in histogram["statistics"].values():
                     _counter(count)
+                _check_draw_geometry(histogram)
                 for b in [
                     *histogram["bins"],
                     histogram["underflow_bin"],
@@ -188,6 +328,21 @@ def validate_batch(result, request, count):
                         raise ValueError(
                             "observable second moment must square the complete sample contribution"
                         )
+                    _check_draw_moment(b.get("centered"), w, w)
+                    entries = _counter(b["entry_count"])
+                    if _counter(b["mitigated_fill_count"]) > entries:
+                        raise ValueError("mitigated fills exceed bin entries")
+                    if entries == 0 and (w != 0 or square != 0):
+                        raise ValueError("a bin without entries must have zero weight and moments")
+                for total in ("in_range_total", "including_flows_total"):
+                    moment = histogram["correlations"][total]
+                    # Validate the producer's centered mean against its recorded square.
+                    # Summing bins here could use a different floating-point order.
+                    centered = moment.get("centered", {})
+                    mean = _float(centered.get("mean_left", float("nan")))
+                    _check_draw_moment(centered, mean, mean)
+                    if not math.isclose(mean * mean, moment["sum"] + moment["pending"], rel_tol=1e-12):
+                        raise ValueError("inconsistent inclusive moment")
     if request.details:
         for d in result.details:
             _float(d["integrand_value_re"])
@@ -206,57 +361,6 @@ def validate_batch(result, request, count):
             for key in OPTIONAL_TIMES:
                 if d.get(key) is not None and _float(d[key]) < 0:
                     raise ValueError("negative diagnostic timing")
-
-
-def clear_schema(bundle):
-    schema = copy.deepcopy(bundle)
-    for h in schema["histograms"].values():
-        h["sample_count"] = 0
-        h["statistics"] = {key: 0 for key in h["statistics"]}
-        for b in [*h["bins"], h["underflow_bin"], h["overflow_bin"]]:
-            b.update(
-                entry_count=0,
-                sum_weights=0.0,
-                sum_weights_squared=0.0,
-                mitigated_fill_count=0,
-            )
-    return schema
-
-
-def _matches_schema(schema, bundle):
-    """Compare immutable layout fields without copying and clearing sample data."""
-    def same_fields(left, right, numeric_or_nested):
-        return left.keys() == right.keys() and all(
-            value == right[key]
-            for key, value in left.items()
-            if key not in numeric_or_nested
-        )
-
-    if not same_fields(schema, bundle, {"histograms"}):
-        return False
-    if schema["histograms"].keys() != bundle["histograms"].keys():
-        return False
-    for name, layout in schema["histograms"].items():
-        histogram = bundle["histograms"][name]
-        if not same_fields(
-            layout, histogram,
-            {"sample_count", "statistics", "bins", "underflow_bin", "overflow_bin"},
-        ):
-            return False
-        if layout["statistics"].keys() != histogram["statistics"].keys():
-            return False
-        if len(layout["bins"]) != len(histogram["bins"]):
-            return False
-        for left, right in zip(
-            chain(layout["bins"], (layout["underflow_bin"], layout["overflow_bin"])),
-            chain(histogram["bins"], (histogram["underflow_bin"], histogram["overflow_bin"])),
-        ):
-            if not same_fields(
-                left, right,
-                {"entry_count", "sum_weights", "sum_weights_squared", "mitigated_fill_count"},
-            ):
-                return False
-    return True
 
 
 class EvaluationEncoder:
@@ -282,49 +386,21 @@ class EvaluationEncoder:
         for i, row in enumerate(values):
             data.extend(np.asarray(row, dtype="<f8").tobytes())
             if request.observables:
-                bundle = result.observables[i]
-                if self.schema is None:
-                    self.schema = clear_schema(bundle)
-                elif not _matches_schema(self.schema, bundle):
-                    raise ValueError("observable schema changed; use JSON transport")
-                for name in sorted(bundle["histograms"]):
-                    h = bundle["histograms"][name]
-                    bins = [*h["bins"], h["underflow_bin"], h["overflow_bin"]]
-                    occupied = [
-                        (j, b)
-                        for j, b in enumerate(bins)
-                        if b["entry_count"]
-                        or b["mitigated_fill_count"]
-                        or struct.pack(
-                            "<dd", b["sum_weights"], b["sum_weights_squared"]
-                        )
-                        != bytes(16)
-                    ]
-                    data.extend(
-                        struct.pack(
-                            "<QQQI",
-                            *[
-                                _counter(h["statistics"][key])
-                                for key in (
-                                    "in_range_entry_count",
-                                    "nan_value_count",
-                                    "mitigated_pair_count",
-                                )
-                            ],
-                            len(occupied),
-                        )
-                    )
-                    for j, b in occupied:
-                        data.extend(
-                            struct.pack(
-                                "<IQddQ",
-                                j,
-                                _counter(b["entry_count"]),
-                                _float(b["sum_weights"]),
-                                _float(b["sum_weights_squared"]),
-                                _counter(b["mitigated_fill_count"]),
-                            )
-                        )
+                if result.observable_samples is not None:
+                    contribution = result.observable_samples[i]
+                    schema = contribution.definition
+                    if self.schema is None:
+                        self.schema = schema
+                    elif self.schema != schema:
+                        raise ValueError("observable schema changed")
+                    payload = contribution.to_bytes()
+                    tag = 1
+                else:
+                    bundle = result.observables[i]
+                    payload = json.dumps(bundle, allow_nan=False, separators=(",", ":")).encode()
+                    tag = 0
+                data.extend(struct.pack("<BI", tag, len(payload)))
+                data.extend(payload)
             if request.details:
                 d = result.details[i]
                 data.extend(
@@ -355,7 +431,9 @@ def json_response(result, request, values):
     for i, value in enumerate(values):
         row = {"values": value.tolist()}
         for name in ("observables", "details", "diagnostics"):
-            if getattr(request, name):
+            if name == "observables" and request.observables and result.observable_samples is not None:
+                row["observable_sample"] = result.observable_samples[i].to_dict()
+            elif getattr(request, name):
                 row[name] = getattr(result, name)[i]
         rows.append(row)
     return {"samples": rows}
@@ -387,8 +465,8 @@ class EvaluationDecoder:
                     self.schema is not None and self.schema != schema
                 ):
                     raise ValueError("observable schema changed or repeated")
-                if clear_schema(schema) != schema:
-                    raise ValueError("observable schema is not cleared")
+                if "histograms" in schema:
+                    raise ValueError("observable_schema must be a sparse definition")
                 self.schema = schema
                 self.received_schema = True
             position = 0
@@ -412,39 +490,19 @@ class EvaluationDecoder:
             for _ in range(count):
                 row = {"values": list(read("<" + "d" * len(request.components)))}
                 if request.observables:
-                    if self.schema is None:
-                        raise ValueError("missing observable schema")
-                    bundle = copy.deepcopy(self.schema)
-                    for name in sorted(bundle["histograms"]):
-                        h = bundle["histograms"][name]
-                        h["sample_count"] = 1
-                        counts = read("<QQQI")
-                        h["statistics"] = dict(
-                            zip(
-                                (
-                                    "in_range_entry_count",
-                                    "nan_value_count",
-                                    "mitigated_pair_count",
-                                ),
-                                counts[:3],
-                            )
-                        )
-                        bins = [*h["bins"], h["underflow_bin"], h["overflow_bin"]]
-                        previous = -1
-                        if counts[3] > len(bins):
-                            raise ValueError("too many populated bins")
-                        for _ in range(counts[3]):
-                            index, entries, weight, square, mitigated = read("<IQddQ")
-                            if not previous < index < len(bins):
-                                raise ValueError("invalid sparse bin index")
-                            previous = index
-                            bins[index].update(
-                                entry_count=entries,
-                                sum_weights=weight,
-                                sum_weights_squared=square,
-                                mitigated_fill_count=mitigated,
-                            )
-                    row["observables"] = bundle
+                    tag, size = read("<BI")
+                    if size > len(binary) - position:
+                        raise ValueError("truncated observable frame")
+                    payload = binary[position:position + size]
+                    position += size
+                    if tag == 0:
+                        row["observables"] = json.loads(payload)
+                    elif tag == 1:
+                        if self.schema is None:
+                            raise ValueError("missing observable definition")
+                        row["observable_sample"] = ObservableContribution(self.schema, bytes(payload))
+                    else:
+                        raise ValueError("unsupported observable representation")
                 if request.details:
                     re, im = read("<dd")
                     row["details"] = dict(
@@ -469,6 +527,9 @@ class EvaluationDecoder:
                 for name in ("observables", "details", "diagnostics")
             },
         )
+        if request.observables and rows and "observable_sample" in rows[0]:
+            result.observables = None
+            result.observable_samples = [row["observable_sample"] for row in rows]
         normalize_values(result.values, count, request.components)
         validate_batch(result, request, count)
         return rows

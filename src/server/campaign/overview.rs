@@ -60,9 +60,23 @@ pub(super) async fn load(
     let failed = raw["children_failed"].as_i64().unwrap_or(0);
     let completed = raw["children_completed"].as_i64().unwrap_or(0);
     let end = recorded.last;
+    let resource = json!({"kind":"performance","version":super::super::resources::VERSION,
+        "scope":{"kind":"task","run_id":run,"task_id":task.to_string()},
+        "revision":super::super::resources::revision(&(&mirror.revision,range.window_seconds,range.start_ms,range.end_ms,&range.node_name,settings.defined_children,&settings.state,&raw)),
+        "recorded_until_ms":end,"sources":recorded.children,"published_sources":recorded.reporting_children,
+        "refreshed_children":mirror.refreshed,"resolution_ms":mirror.resolution,"selection":mirror.selection});
+    let poll_after_ms = (["active", "pending"].contains(&settings.state.as_str()) || live > 0)
+        .then_some(super::super::resources::polling::PERFORMANCE_MS);
+    if range.if_revision.as_deref() == resource["revision"].as_str() {
+        return Ok(json!({"not_modified":true,"resource":resource,"poll_after_ms":poll_after_ms}));
+    }
     let mut result = response(
         format!("campaign:{run}:{task}:overview"),
         vec![
+            (
+                "Database payload traffic",
+                performance_panels::database_traffic_panel(&m["database_traffic"]),
+            ),
             (
                 "Current resources",
                 key_value_panel(
@@ -240,10 +254,8 @@ pub(super) async fn load(
             ),
         ],
     );
-    result["resource"] = json!({"kind":"performance","version":super::super::resources::VERSION,
-        "scope":{"kind":"task","run_id":run,"task_id":task.to_string()},"revision":super::super::resources::revision(&(&mirror.revision,range,settings.defined_children)),
-        "recorded_until_ms":end,"sources":recorded.children,"published_sources":recorded.reporting_children,
-        "refreshed_children":mirror.refreshed,"resolution_ms":mirror.resolution,"selection":mirror.selection});
+    result["resource"] = resource;
+    result["poll_after_ms"] = json!(poll_after_ms);
     result["state"] = json!(settings.state);
     result["run_id"] = json!(run);
     result["task_id"] = json!(task.to_string());

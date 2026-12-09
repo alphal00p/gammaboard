@@ -207,17 +207,12 @@ impl Worker {
         })
     }
 
-    fn evaluate(
-        &mut self,
-        params: &Value,
-        binary: &[u8],
-        selected: bool,
-    ) -> Result<(Value, Vec<u8>)> {
+    fn evaluate(&mut self, params: &Value, binary: &[u8]) -> Result<(Value, Vec<u8>)> {
         let batch = self
             .coordinate_mode
             .decode(params, binary, &self.dimensions)?;
         let count = batch.sectors.len();
-        let selection = if selected { &params["outputs"] } else { params };
+        let selection = &params["outputs"];
         for channel in ["observables", "details", "diagnostics"] {
             if selection[channel].as_bool().unwrap_or(false) {
                 return Err(format!("unsupported output channel {channel}").into());
@@ -225,7 +220,6 @@ impl Worker {
         }
         let names: Vec<String> = match selection.get("components") {
             Some(value) => serde_json::from_value(value.clone())?,
-            None if !selected => COMPONENTS.iter().map(|s| s.to_string()).collect(),
             None => return Err("missing output components".into()),
         };
         let columns: Vec<usize> = names
@@ -238,7 +232,7 @@ impl Worker {
             })
             .collect::<std::result::Result<_, _>>()?;
         let encoding = params["encoding"].as_str();
-        if selected && !matches!(encoding, Some("json" | "gammaboard-evaluation-binary-v1")) {
+        if !matches!(encoding, Some("json" | "gammaboard-evaluation-binary-v3")) {
             return Err("unsupported selected-output encoding".into());
         }
         // Group native vector batches by sector, then restore original sample order.
@@ -281,7 +275,7 @@ impl Worker {
             return Err("nonfinite result".into());
         }
         self.evaluated += count;
-        if selected && encoding == Some("json") {
+        if encoding == Some("json") {
             let samples: Vec<_> = values
                 .iter()
                 .map(|row| {
@@ -296,11 +290,7 @@ impl Worker {
                 .iter()
                 .flat_map(|row| columns.iter().flat_map(move |&c| row[c].to_le_bytes()))
                 .collect();
-            let reply = if selected {
-                json!({"encoding": "gammaboard-evaluation-binary-v1"})
-            } else {
-                json!({})
-            };
+            let reply = json!({"encoding":"gammaboard-evaluation-binary-v3"});
             Ok((reply, data))
         }
     }
@@ -336,18 +326,17 @@ fn serve(writer: &mut impl Write) -> Result<()> {
                     loaded.set_scale(q2)?;
                     loaded.set_coordinate_mode(CoordinateMode::from_args(&request.params["args"])?);
                     let reply = json!({
-                        "ok": true, "evaluation_protocol": "gammaboard-evaluation-v1",
-                        "evaluation_encodings": ["gammaboard-evaluation-binary-v1", "json"], "descriptor": loaded.descriptor(),
+                        "ok": true, "evaluation_protocol": "gammaboard-evaluation-v3",
+                        "evaluation_encodings": ["gammaboard-evaluation-binary-v3", "json"], "descriptor": loaded.descriptor(),
                         "metadata": loaded.metadata
                     });
                     worker = Some(loaded);
                     Ok((reply, Vec::new()))
                 }
-                "evaluate" | "eval_batch" => worker.as_mut().ok_or("not initialized")?.evaluate(
-                    &request.params,
-                    &request.binary,
-                    request.method == "evaluate",
-                ),
+                "evaluate" => worker
+                    .as_mut()
+                    .ok_or("not initialized")?
+                    .evaluate(&request.params, &request.binary),
                 "metadata" => Ok((
                     worker.as_ref().ok_or("not initialized")?.metadata.clone(),
                     Vec::new(),

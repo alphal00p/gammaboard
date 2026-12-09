@@ -1,0 +1,113 @@
+{
+  "machine": {
+    "platform": "Linux-6.18.45-x86_64-with-glibc2.42",
+    "python": "3.13.12",
+    "cpu_model": "AMD EPYC 9754 128-Core Processor",
+    "started_at": "2026-12-07T01:31:39Z"
+  },
+  "cpus": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    20,
+    21,
+    22,
+    23,
+    24,
+    27
+  ],
+  "arms": {
+    "main": {
+      "revision": "7cfb6187dda6d1283e92fa06834390c33431f7c9",
+      "source_checkout": "/home/codex-2/.codex/worktrees/dashboard-resources-main/gammaboard",
+      "build_info": {
+        "build_id": "0.3.0:7cfb6187dda6d1283e92fa06834390c33431f7c9:symbolica,gammaloop",
+        "features": [
+          "symbolica",
+          "gammaloop"
+        ],
+        "git_revision": "7cfb6187dda6d1283e92fa06834390c33431f7c9",
+        "model_version": 14,
+        "version": "0.3.0"
+      },
+      "binaries": {
+        "synthetic_evaluator": "9402a8b7d6e2f9ca03875b6f1117a820e5d0babdedfb8837de5949e00d4f5736",
+        "gammaboard": "5d688ff7e4d50fe8f616e4d7048ba692041604c75cb41f7da0f3022b1ebd0d9a",
+        "gammaloop_process": "3e5400b2d813eda9ab3782c01d04d878e717e2211570fdd5b5bcbf75eb354892",
+        "gb": "9ae3f4df9709d2b3e4424222f6e225fea62fd119ca370174d5890bae077dd536",
+        "campaign_tick": "0091fa2b469994d21604049cd562d8bb925cc28aa61e7b84b0600987bb81e57b",
+        "task_performance": "9a27b2816a7e8ca838ec72441036c0602d6565c959a78bda0ae3890480f836ac",
+        "campaign_fixture": "9bc053f4f40f6fed37fec7133b0e9f513f4bcc09a98b281720f4031eb4b79085"
+      },
+      "gammaloop_revision": "00d7f4c9bb39c17f9cf95a122c3219e55daccb98",
+      "patch_sha256": "cece18202ab132e48b028904a8541c75a1806b13f25d90b1dc19a6d39f46d1e2",
+      "label": "7cfb6187"
+    },
+    "candidate": {
+      "revision": "530278c2272bdde0018d5cf87204f2589eef172c",
+      "source_checkout": "/shared/codex-2/nfink/gammaboard",
+      "build_info": {
+        "build_id": "0.3.0:530278c2272bdde0018d5cf87204f2589eef172c:symbolica,gammaloop",
+        "features": [
+          "symbolica",
+          "gammaloop"
+        ],
+        "git_revision": "530278c2272bdde0018d5cf87204f2589eef172c",
+        "model_version": 15,
+        "version": "0.3.0"
+      },
+      "binaries": {
+        "gammaboard": "8a76695eeb38b406bba1861f90d2a77d892fe9e09d9208a449bd716c52bdd248",
+        "gb": "c232c31d0828521e5bc649c2400ebe6b508096f93c9a3351f00e4a0e3548dbcb",
+        "synthetic_evaluator": "29e540c76be45a8a302ec9902bbc29fcea66ff58f4ebe2e6335215d839d4b181",
+        "gammaloop_process": "cbc04de6ef63176b9071b5218a2340e4218dda3632943079eae7602855cc99f1",
+        "campaign_tick": "d572cfca0ddd85a67fe78469f73084956c2e75c41eec7d9e35a4b3e15c8df3c7",
+        "task_performance": "a0e5305ea2c918533f1a0fa284b8006ae6e6b7b71e6ae0b7500591e1d4c133c7",
+        "campaign_fixture": "ad8eb51729600e8835f816e29b50d765cfbab091131eab5914b2bcec742ed945"
+      },
+      "gammaloop_revision": "9e4021da0e00b435b9158424297514adad891a9a",
+      "patch_sha256": "63c2c51cb96e05e1b3c03a166439aaeedefd918ed87c65a1fc8d3ed6804ad38c",
+      "label": "530278c2 + retained receivers"
+    }
+  },
+  "inputs": {
+    "lo-gl0": {
+      "sha256": "69bfb1b0942234286b897d634e09b93393c4bd55484d5f220e709f6690fc4c03",
+      "leaves": 2,
+      "samples": 8192
+    },
+    "lo-gl1": {
+      "sha256": "868987639a741a64b3590f03e5d4f446c99aba615516672046ffbc7abcf16272",
+      "leaves": 1,
+      "samples": 8192
+    },
+    "gg-hhh": {
+      "sha256": "2344e518575cb9b453883de3dd180b2db2f5830c5b78b56f20b777258d1817d6",
+      "leaves": 1,
+      "samples": 8192
+    },
+    "nlo-os": {
+      "sha256": "f833759e9ce9b41884c77be685708f2221d748d9bf049a9fe5336b007bcd53df",
+      "leaves": 4,
+      "samples": 8192
+    }
+  },
+  "tolerance": {
+    "relative": 2e-09,
+    "absolute": 1e-24
+  },
+  "proposal": "Uniform conditional branch choices and independent coordinates; fixed seed 1729. Repeated streams are throughput fixtures, not convergence estimates.",
+  "replay_python": "/shared/codex-2/nfink/gammaboard/artifacts/benchmarks/hepkit-main-baseline/python/bin/python",
+  "budget_source": "artifacts/benchmarks/hepkit-pipeline-20261206/budgets.json",
+  "comparison_policy": "Fresh paired timings against frozen main; same science inputs and budgets as previous experiment."
+}

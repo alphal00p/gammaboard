@@ -60,10 +60,74 @@ and target bands in the dashboard.
 
 For GammaLoop, regenerate states with the revision pinned by GammaBoard. Changing
 channel definitions/order requires a new run and trained grid. `graph_groups`
-selects graph groups from the loaded integration view. Optional `preprocessing`
-runs ordered commands; `read_only = true` protects the loaded state by default.
-`use_f128 = true` skips double-precision stability levels. See the
+selects/reorders groups after the saved named-group filter. `runtime_overrides`
+accepts GammaLoop's supported data-only settings changes (for example sampling,
+observables and stability). Unsupported physics changes or nonempty
+`preprocessing.commands` require explicit state preparation; validation never
+executes them. `use_f128 = true` skips double-precision stability levels. See the
 [GammaLoop card](../resources/templates/runs/gammaloop-four-phases.toml) for field names.
+
+The evaluator's `training_projection` selects the per-draw value used for sampler
+training, Voronoi stratification, training ESS and campaign allocation/stopping under the
+`gammaloop` accumulator, and the synthetic `value` of scalar tasks; the cross-section
+estimate does not depend on it. Choose `real`, `imag`, `abs` or `abs_sq` of the complex
+integrand, or `{ component = "<name>" }` to train on one of the evaluator's observable
+components.
+
+Observable components are extra real outputs beside `real` and `imag`, each a weighted
+combination of one configured observable's bins:
+
+```toml
+[evaluator]
+kind = "gammaloop"
+training_projection = { component = "afb" }
+
+[evaluator.observable_components]
+# F − B of a two-bin CosTheta histogram named "b_hemispheres".
+afb = { observable = "b_hemispheres", bins = [[0, -1.0], [1, 1.0]] }
+# A labelled discrete histogram can name its bins instead (or mix both forms).
+channel_asymmetry = { observable = "channel", bins = [["forward", 1.0], ["backward", -1.0]] }
+# The same combination squared, as a nonnegative training target.
+afb_sq = { observable = "b_hemispheres", bins = [[0, -1.0], [1, 1.0]], projection = "abs_sq" }
+```
+
+Per draw, a component is `c = Σ λᵢ hᵢ / w`, where `hᵢ` is the draw's weighted contribution
+to bin `i` and `w` its sampler weight, so `c` is unweighted like `real` and `imag` and every
+accumulator applies `w` once. The optional `projection` (`real` by default, `abs`, `abs_sq`)
+gives `c`, `|c|` or `c²`: the mean of `afb` estimates F − B, of an `abs` component `∫|c|`,
+and of an `abs_sq` component `∫c²`, a training target rather than an observable. Each
+histogram is phase-projected by its definition, so `imag` is rejected; configure a
+real/imaginary observable pair with identical binning to combine complex values. A draw
+without the histogram contributes zero. Component names must differ from `real`, `imag`
+and `value`.
+
+`bins` holds `[bin, weight]` pairs with finite weights, each bin selected once. A bin is a
+canonical index or a label. Continuous bins use their order; for `B` bins, `B` is
+underflow and `B + 1` overflow. A discrete bin's index is `bin_id − min_bin_id`, not its
+display position. A label is the one a discrete bin carries in the definition, whether
+configured (`custom`) or inferred (for example `graph_name` or `bin_id`'s `#3`), and must
+name exactly one bin; flows have no label. Observables, labels and indices are checked
+against the state's observables when the run is configured. Tasks keep the components as
+written, so the dashboard shows the labels; evaluator workers bind them to canonical indices
+when they load the state. `reference_gaussian` forbids native observables and so cannot
+use them.
+
+Request a component like any other: a draw prepares its events for it, but histograms
+are only accumulated and transferred when a task uses `accumulator = { config = "gammaloop" }`.
+A training phase that should not move observable data uses a vector or scalar accumulator:
+
+```toml
+# Train and stop on F − B; workers return component moments, not histograms.
+accumulator = { config = { kind = "vector", components = ["afb"], training_projection = { kind = "component", name = "afb" } } }
+# Equivalently, a scalar task's `value` is the evaluator's training component.
+accumulator = { config = "scalar" }
+```
+
+Vector accumulators also estimate a component per stratum in stratified
+(frozen-probability) phases. Under the `gammaloop` accumulator, strata estimate `real` and
+`imag` only, so stop conditions and scans on the training-projection mean, error or RSD
+report a component projection as unavailable there; per-stratum training ESS remains
+available.
 
 For a precompiled Symbolica evaluator, provide a shared library and its exported
 function name. Fixed bindings are separate from sampled arguments:

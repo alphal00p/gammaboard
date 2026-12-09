@@ -1,16 +1,18 @@
 use super::*;
 
-#[cfg(feature = "gammaloop")]
+#[cfg(feature = "symbolica")]
 #[tokio::test]
 #[ignore = "requires local postgres with CREATE DATABASE privilege"]
 async fn campaign_observable_exports_load_children_on_demand() -> anyhow::Result<()> {
     use gammaboard::api::runs::{ChildRunRequest, create_child_run};
-    use gammaboard::core::{RunTaskSpec, RunTaskStore};
-    use gammaboard::evaluation::{AccumulatorState, Point, accumulator::GammaLoopAccumulatorState};
-    use gammalooprs::observables::{
+    use gammaboard::core::{
+        AggregationPublication, AggregationStore, RunReadStore, RunTaskSpec, RunTaskStore,
+    };
+    use gammaboard::evaluation::observables::{
         HistogramAccumulatorState, ObservablePhase, ObservableSnapshotBundle,
         ObservableValueTransform,
     };
+    use gammaboard::evaluation::{AccumulatorState, Point, accumulator::GammaLoopAccumulatorState};
     let mut harness = FullStackHarness::new().await?;
     let result: anyhow::Result<()> = async {
         let child = r#"
@@ -53,8 +55,7 @@ run = '''{child}'''
             let sample = store.list_run_tasks(run.run_id).await?.remove(0);
             let values = if index == 0 { vec![1.0, 3.0] } else { vec![2.0, 4.0, 6.0] };
             let mut state = GammaLoopAccumulatorState::default();
-            let mut histogram = HistogramAccumulatorState::continuous("Energy".into(), "LO".into(),
-                ObservablePhase::Real, ObservableValueTransform::Identity, 0.0, 1.0, false, false, 1);
+            let mut histogram = HistogramAccumulatorState::continuous(feynkit_observables::ContinuousHistogramConfig { title: "Energy".into(), type_description: "LO".into(), phase: ObservablePhase::Real, value_transform: ObservableValueTransform::Identity, x_min: 0.0, x_max: 1.0, include_upper_edge: false, log_x_axis: false, log_y_axis: false, n_bins: 1 }).unwrap();
             for weight in &values {
                 histogram.fill_continuous_sample(&[(0.5, *weight)]).map_err(|err| anyhow::anyhow!(err.to_string()))?;
                 state.estimate.ingest_vector(&[*weight, 0.0], &Point::new(vec![0.5], vec![], 1.0))?;
@@ -62,20 +63,18 @@ run = '''{child}'''
             histogram.update_results();
             state.bundle.histograms.insert("energy".into(), histogram.snapshot());
             originals.push(serde_json::to_value(&state.bundle)?);
-            let accumulator = serde_json::to_value(AccumulatorState::Gammaloop(state))?;
+            let accumulator = serde_json::to_value(AccumulatorState::Gammaloop(Box::new(state)))?;
             sqlx::query("UPDATE run_tasks SET state='completed',nr_produced_samples=$2,nr_completed_samples=$2 WHERE id=$1")
                 .bind(sample.id).bind(values.len() as i64).execute(&harness.pool).await?;
-            sqlx::query("INSERT INTO run_stage_snapshots(run_id,task_id,name,sequence_nr,queue_empty,observable_state,batch_transforms) VALUES($1,$2,'sample',1,true,$3,'[]')")
-                .bind(run.run_id).bind(sample.id).bind(accumulator).execute(&harness.pool).await?;
+            store.publish_aggregation(run.run_id,sample.id,AggregationPublication {current:accumulator,output:None,publish_current:true},0,100.).await?;
         }
         let server = harness.start_server().await?;
         let cookie = login_cookie(&server).await?;
         let client = reqwest::Client::new();
         let url = format!("{server}/api/histogram-bundle/campaign-export");
         let base = json!({"run_id": parent, "task_id": task.id.to_string(), "format": "json"});
-        let mut aggregate = JsonValue::Null;
         assert_eq!(client.post(&url).header("Content-Type", "application/json").body(base.to_string()).send().await?.status(), reqwest::StatusCode::UNAUTHORIZED);
-        // No persisted campaign output is needed: the request reads child stages.
+        // No persisted campaign output is needed: the request reduces published child sources.
         for include in [false, true] {
             let mut request = base.clone(); request["include_children"] = json!(include);
             let response = client.post(&url).header("Cookie", &cookie).header("Content-Type", "application/json")
@@ -84,16 +83,21 @@ run = '''{child}'''
             anyhow::ensure!(status.is_success(), "export failed: {body}");
             let response: JsonValue = serde_json::from_str(&body)?;
             let exported: JsonValue = serde_json::from_str(response["contents"].as_str().unwrap())?;
-            if !include { aggregate = exported.clone(); }
             assert_eq!(exported.get("children").is_some(), include);
-            let decoded: ObservableSnapshotBundle = serde_json::from_value(exported.clone())?;
-            let histogram = &decoded.histograms["energy"];
-            assert_eq!(histogram.sample_count, 5);
-            assert!((histogram.bins[0].average(5) - 2.0).abs() < 1e-12);
-            assert!((histogram.bins[0].error(5).powi(2) - (4.0 + 1.0 / 3.0)).abs() < 1e-12);
+            assert_eq!(exported["statistics_kind"],"independent_estimates");
+            assert!(serde_json::from_value::<ObservableSnapshotBundle>(exported.clone()).is_err());
+            let histogram = &exported["histograms"]["energy"];
+            assert_eq!(histogram["sample_count"],5);
+            assert!((histogram["bins"][0]["value"].as_f64().unwrap()-2.0).abs() < 1e-12);
+            assert!((histogram["bins"][0]["error"].as_f64().unwrap().powi(2)-(4.0+1.0/3.0)).abs() < 1e-12);
             if include {
                 for (child, original) in exported["children"].as_array().unwrap().iter().zip(&originals) {
-                    assert_eq!(child["bundle"]["histograms"], original["histograms"]);
+                    for (name,histogram) in original["histograms"].as_object().unwrap() {
+                        for (actual,expected) in child["bundle"]["histograms"][name]["bins"].as_array().unwrap().iter().zip(histogram["bins"].as_array().unwrap()) {
+                            for field in ["sum_weights","sum_weights_squared","entry_count"] { assert_eq!(actual[field],expected[field]); }
+                        }
+                        assert_eq!(child["bundle"]["histograms"][name]["correlations"], histogram["correlations"]);
+                    }
                 }
             }
             request["format"] = json!("hwu");
@@ -104,15 +108,56 @@ run = '''{child}'''
         }
         assert_eq!(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM persisted_observable_snapshots WHERE run_id=$1")
             .bind(parent).fetch_one(&harness.pool).await?, 0);
-        sqlx::query("INSERT INTO persisted_observable_snapshots(run_id,task_id,persisted_observable) VALUES($1,$2,$3)")
-            .bind(parent).bind(task.id).bind(json!({"observables": aggregate})).execute(&harness.pool).await?;
         let panels = client.post(format!("{server}/api/runs/{parent}/tasks/{}/output", task.id))
-            .header("Cookie", &cookie).header("Content-Type", "application/json").body("{}")
+            .header("Cookie", &cookie).header("Content-Type", "application/json").body(r#"{"section":"observables","phase":"current"}"#)
             .send().await?.error_for_status()?.text().await?;
         let panels: JsonValue = serde_json::from_str(&panels)?;
         let panel = panels["updates"].as_array().unwrap().iter().find(|update| update["panel"]["panel_id"] == "campaign_histograms").unwrap();
-        assert_eq!(panel["panel"]["payload"]["export_source"], json!({"run_id":parent,"task_id":task.id.to_string()}));
+        assert_eq!(panel["panel"]["payload"]["export_source"]["run_id"],parent);
+        assert!(panel["panel"]["payload"]["export_source"]["publication_id"].is_string());
         assert!(panel["panel"]["payload"].get("children").is_none());
+        // Publish a replacement after the inactive baseline pins the negative
+        // contribution. Release must subtract the exact old source, and collect
+        // its pin even before the parent is viewed again.
+        let members = store.get_child_runs_for_task(parent,task.id,"integration_campaign").await?;
+        let left = members.iter().find(|r| r.spawn_label.as_deref()==Some("left")).unwrap().run_id;
+        let right = members.iter().find(|r| r.spawn_label.as_deref()==Some("right")).unwrap().run_id;
+        let right_task=store.list_run_tasks(right).await?.remove(0);
+        let old_pin:i64=sqlx::query_scalar("SELECT output_id FROM campaign_observable_sources WHERE task_id=$1 AND child_run_id=$2")
+            .bind(task.id).bind(right).fetch_one(&harness.pool).await?;
+        let replacement=store.load_current_accumulator(left).await?.unwrap();
+        store.publish_aggregation(right,right_task.id,AggregationPublication {current:replacement,output:None,publish_current:true},0,100.).await?;
+        let edit=json!({"action":"release","run_id":right});
+        let preview=store.preview_campaign_edit(parent,task.id,&serde_json::from_value(edit.clone())?).await?;
+        let mut edit=edit;
+        edit["expected"]=preview;
+        edit["request_id"]=json!("release-negative-source");
+        store.apply_campaign_edit(parent,task.id,serde_json::from_value(edit)?).await?;
+        store.maintain_campaign_controls().await?;
+        assert!(!sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM persisted_observable_snapshots WHERE id=$1)")
+            .bind(old_pin).fetch_one(&harness.pool).await?);
+        assert!(store.get_run_progress(right).await?.unwrap().parent_run_id.is_none());
+        let export = || client.post(&url).header("Cookie",&cookie).json(&base);
+        let parse = |body:JsonValue| serde_json::from_str::<JsonValue>(body["contents"].as_str().unwrap());
+        let warm=parse(export().send().await?.error_for_status()?.json().await?)?;
+        assert_eq!(warm["histograms"]["energy"]["sample_count"],2);
+        assert_eq!(warm["histograms"]["energy"]["bins"][0]["value"],4.0);
+        sqlx::query("DELETE FROM campaign_observable_baselines WHERE task_id=$1").bind(task.id).execute(&harness.pool).await?;
+        sqlx::query("DELETE FROM campaign_observable_outputs WHERE task_id=$1").bind(task.id).execute(&harness.pool).await?;
+        let cold=parse(export().send().await?.error_for_status()?.json().await?)?;
+        assert_eq!(warm["histograms"]["energy"]["bins"][0]["value"],cold["histograms"]["energy"]["bins"][0]["value"]);
+        let error=|doc:&JsonValue|doc["histograms"]["energy"]["bins"][0]["error"].as_f64().unwrap();
+        assert!((error(&warm)-error(&cold)).abs()<1e-12);
+        sqlx::query("UPDATE run_tasks SET state='completed' WHERE id=$1").bind(task.id).execute(&harness.pool).await?;
+        let portable=gammaboard::api::results::run_results(&store,parent,None).await?;
+        let archived=gammaboard::api::results::import_results(&store,portable,Some("observable-archive".into())).await?;
+        let archive=archived["run_id"].as_i64().unwrap() as i32;
+        let archived_task=store.list_run_tasks(archive).await?.remove(0);
+        let result=client.post(format!("{server}/api/runs/{archive}/tasks/{}/output",archived_task.id))
+            .header("Cookie",&cookie).json(&json!({"section":"observables","phase":"current"})).send().await?.error_for_status()?.text().await?;
+        let result:JsonValue=serde_json::from_str(&result)?;
+        assert_eq!(result["updates"][0]["panel"]["payload"]["histograms"]["energy"]["bins"][0]["value"],4.0);
+
         Ok(())
     }.await;
     harness.cleanup().await?;
@@ -589,7 +634,7 @@ async fn full_stack_server_run_removal_handles_long_deletes_and_rolls_back_failu
                 .bind(run).bind(task).bind(count).execute(&harness.pool).await?;
             sqlx::query("INSERT INTO batch_inputs (batch_id,latent_batch) SELECT id,decode(repeat('ab',1024),'hex') FROM batches WHERE run_id=$1")
                 .bind(run).execute(&harness.pool).await?;
-            sqlx::query("INSERT INTO batch_results (batch_id,batch_observable,completed_at) SELECT id,jsonb_build_object('padding',repeat('x',4096)),now() FROM batches WHERE run_id=$1")
+            sqlx::query("INSERT INTO batch_results (batch_id,accumulator_payload,completed_at) SELECT id,convert_to(repeat('x',4096),'UTF8'),now() FROM batches WHERE run_id=$1")
                 .bind(run).execute(&harness.pool).await?;
             sqlx::query("INSERT INTO run_sampler_checkpoints (run_id,task_id,sampler_checkpoint) VALUES ($1,$2,'{}')")
                 .bind(run).bind(task).execute(&harness.pool).await?;
@@ -692,7 +737,7 @@ async fn full_stack_server_run_removal_outlives_http_requests() -> anyhow::Resul
     .execute(&harness.pool)
     .await?;
     sqlx::query(
-        "INSERT INTO evaluator_performance_history (run_id, worker_id) VALUES ($1, 'history-worker')",
+        "INSERT INTO evaluator_performance_latest (id, run_id, worker_id) VALUES (0, $1, 'history-worker')",
     )
     .bind(child_id)
     .execute(&harness.pool)
@@ -719,7 +764,7 @@ async fn full_stack_server_run_removal_outlives_http_requests() -> anyhow::Resul
     // Hold the history cascade indefinitely: submission and status requests must
     // still finish before the HTTP client's short timeout.
     let mut blocker = harness.pool.begin().await?;
-    sqlx::query("LOCK TABLE evaluator_performance_history IN ACCESS EXCLUSIVE MODE")
+    sqlx::query("LOCK TABLE evaluator_performance_latest IN ACCESS EXCLUSIVE MODE")
         .execute(&mut *blocker)
         .await?;
     let response = client
@@ -796,7 +841,7 @@ async fn full_stack_server_run_removal_outlives_http_requests() -> anyhow::Resul
         .await?;
     assert_eq!(remaining, vec![keep_id]);
     let history_count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM evaluator_performance_history")
+        sqlx::query_scalar("SELECT COUNT(*) FROM evaluator_performance_latest")
             .fetch_one(&harness.pool)
             .await?;
     assert_eq!(history_count, 0);

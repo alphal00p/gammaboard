@@ -1,0 +1,14 @@
+{
+  "gammaloop_revision": "e2cd9a8356c0b25d91fd899d3932fbbca446800e",
+  "slurm_source_revision": "f9ed7176",
+  "release_build": "passed: cargo build --release --locked --workspace --bins --example prepare_gammaloop",
+  "slurm_hybrid_tests": 98,
+  "shell_syntax": "passed",
+  "rust_format": "passed",
+  "bundled_card_syntax": "passed; no state generated",
+  "full_suite_rerun": false,
+  "performance_rerun": false,
+  "prior_results_revision": "e12e44ee",
+  "state_format": 26,
+  "cleanup_allocated_gib": 1.7850933074951172
+}

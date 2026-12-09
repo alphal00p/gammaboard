@@ -10,11 +10,12 @@ setup and callback signatures. Configuration syntax is in [configuration](config
 ## Ownership and flow
 
 **Evaluator model:** a numerical function of one integrand point. It emits one
-unweighted component vector and, optionally, one observable bundle per input.
-A batch is a throughput optimization: count, order and grouping by original
-sample are preserved. Evaluators do not apply outer sampling weights, classify
-strata, accumulate across calls or change results according to worker placement.
-Caches are allowed when they do not change numerical results.
+unweighted component vector and optional observable data per input. FeynKit sparse
+observable contributions include the outer weight; the per-draw snapshot channel
+leaves weighting to the host. A batch preserves count, order and grouping by
+original draw. Evaluators do not classify strata, accumulate numerical results
+across calls or change results according to worker placement. Caches are allowed
+when they do not change numerical results.
 
 **Sampler model:** a stateful proposal generator and optional adaptation algorithm.
 It owns RNG state, proposal parameters, training windows and private pending draws.
@@ -270,32 +271,26 @@ partial accumulator updates, or feed the sampler an accepted partial result.
 
 ### GammaLoop/observable output
 
-Native GammaLoop and process observable evaluators emit one unweighted result
-per input draw. Ordinary values and observables use the same evaluation boundary:
-no evaluator returns a statistical accumulator. Batching changes throughput, not
-the statistical unit. GammaBoard rejects missing/extra results, non-finite values,
-histograms with sample counts other than one, and per-sample squared bin sums
-that do not equal the square of the complete sample contribution.
+Evaluators emit one numerical result per draw, excluding the outer sampling
+weight. Native GammaLoop additionally emits a fully weighted FeynKit sparse
+`ObservableSample` when observables are requested. The receiver applies stratum
+masks before forming moments, then sends independent-draw deltas through the queue.
+Values and training feedback still receive their outer weight in the host.
 
-Python providers implement `descriptor()` and
-`evaluate(xs_discrete, xs_continuous, request) -> EvaluationBatch`. Rust providers
-implement `Evaluator::descriptor` and `Evaluator::evaluate`, emitting `SampleOutput`.
-The descriptor declares domain, components, optional observables/details/diagnostics
-and an optional scalar projection. The runtime plans outputs from each task's
-accumulator and handles synthetic `value` projections centrally. The same provider
-configuration supports training, inference, images and lines.
+Python providers implement `descriptor()` and `evaluate(..., request)`, returning
+`EvaluationBatch`. `request.weights` supplies the outer weights for sparse
+`ObservableContribution` objects. Legacy per-draw snapshot bundles remain
+unweighted and receive their weights in the host. Do not return both representations.
+The descriptor declares components, optional channels and an optional observable
+definition. Rust providers use the same `Evaluator`/`SampleOutput` boundary.
 
-Each histogram counts the original draw once, including empty fills; correlated
-events from that draw are summed per bin before squaring. Callbacks receive neither
-sampling weights nor partition metadata. Values already contain the evaluator's
-parameterization Jacobian; optional raw integrand/Jacobian details are informational.
-The runtime applies the outer weight once to values, observables and feedback.
-Diagnostics are optional: absence means unavailable, rather than zero measurements.
+FeynKit owns observable definitions, sparse contributions, covariance and receiving
+statistics. A worker never creates dense native observable arrays; only the
+receiving accumulator and explicitly requested display snapshots do so. Empty
+fills and masked draws still count once. Contributions from a correlated draw
+must be combined before forming moments; independent deltas are merged separately.
+GammaBoard retains ordered batch delivery and retry deduplication.
 
-Native GammaLoop consumes events one sample at a time; the process protocol buffers
-a batch using typed JSON or compact binary with the same semantics. Existing fixed
-`eval(...)`/`eval_batch` workers are adapted to this shared boundary. Observable model
-imports pass through `evaluation::observables`; a separate model crate is future work.
 See the [selected-output wire contract](../process_api/protocol.md#selected-output-evaluator-contract).
 Only reduced batch statistics and requested feedback cross the worker queue.
 

@@ -2,6 +2,7 @@ use crate::core::{
     ControllerTaskOutput, RunTask, RunTaskInput, RunTaskSpec, RunTaskState, SamplerQueueTuning,
     TaskMeasurementOutput, canonical_task_toml, generated_task_name,
 };
+use crate::database_traffic as traffic;
 use chrono::{DateTime, Utc};
 use serde_json::Value as JsonValue;
 use sqlx::{PgConnection, PgPool};
@@ -13,7 +14,9 @@ struct RunTaskRow {
     run_id: i32,
     name: String,
     sequence_nr: i32,
+    #[sqlx(try_from = "traffic::JsonPayload<JsonValue>")]
     task: JsonValue,
+    #[sqlx(try_from = "traffic::ConfigText")]
     task_toml: String,
     spawned_from_snapshot_id: Option<i64>,
     state: String,
@@ -25,8 +28,8 @@ struct RunTaskRow {
     completed_at: Option<DateTime<Utc>>,
     failed_at: Option<DateTime<Utc>>,
     created_at: DateTime<Utc>,
-    measurement_output: Option<JsonValue>,
-    controller_output: Option<JsonValue>,
+    measurement_output: Option<traffic::JsonPayload<JsonValue>>,
+    controller_output: Option<traffic::JsonPayload<JsonValue>>,
 }
 
 const RUN_TASK_COLUMNS: &str = r#"
@@ -93,12 +96,12 @@ fn decode_task_row(row: RunTaskRow) -> Result<RunTask, sqlx::Error> {
         task_toml: row.task_toml,
         measurement_output: row
             .measurement_output
-            .map(serde_json::from_value)
+            .map(|value| serde_json::from_value(value.0))
             .transpose()
             .map_err(|err| sqlx::Error::Decode(Box::new(err)))?,
         controller_output: row
             .controller_output
-            .map(serde_json::from_value)
+            .map(|value| serde_json::from_value(value.0))
             .transpose()
             .map_err(|err| sqlx::Error::Decode(Box::new(err)))?,
     })
@@ -112,7 +115,7 @@ pub(crate) async fn append_run_tasks(
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT id FROM runs WHERE id=$1 FOR UPDATE")
         .bind(run_id)
-        .fetch_one(&mut *tx)
+        .fetch_one(traffic::read(&mut *tx))
         .await?;
     let inserted = append_tasks_in_transaction(&mut tx, run_id, tasks).await?;
     tx.commit().await?;
@@ -132,7 +135,7 @@ async fn append_tasks_in_transaction(
         "#,
     )
     .bind(run_id)
-    .fetch_one(&mut *connection)
+    .fetch_one(traffic::read(&mut *connection))
     .await?;
 
     let mut inserted = Vec::with_capacity(tasks.len());
@@ -162,7 +165,7 @@ async fn append_tasks_in_transaction(
         .bind(canonical_task_toml(task).map_err(|err| {
             sqlx::Error::Protocol(format!("failed to serialize task TOML: {err}"))
         })?)
-        .fetch_one(&mut *connection)
+        .fetch_one(traffic::read(&mut *connection))
         .await?;
         inserted.push(decode_task_row(row)?);
     }
@@ -178,7 +181,7 @@ pub(crate) async fn list_leaf_tasks(
         "SELECT {RUN_TASK_COLUMNS} FROM run_tasks WHERE run_id=$1 ORDER BY sequence_nr,id"
     ))
     .bind(run_id)
-    .fetch_all(connection)
+    .fetch_all(traffic::read(connection))
     .await?;
     rows.into_iter().map(decode_task_row).collect()
 }
@@ -196,7 +199,7 @@ pub(crate) async fn list_run_tasks(
         "#
     ))
     .bind(run_id)
-    .fetch_all(pool)
+    .fetch_all(traffic::read(pool))
     .await?;
 
     let mut tasks = rows
@@ -238,7 +241,7 @@ async fn apply_child_task_totals(
         "#,
     )
     .bind(run_id)
-    .fetch_all(pool)
+    .fetch_all(traffic::read(pool))
     .await?;
 
     let child_totals = rows
@@ -274,7 +277,7 @@ pub(crate) async fn remove_pending_run_task(
     )
     .bind(task_id)
     .bind(run_id)
-    .execute(pool)
+    .execute(traffic::write(pool))
     .await?;
     Ok(result.rows_affected() > 0)
 }
@@ -292,7 +295,7 @@ pub(crate) async fn update_run_task_queue_tuning(
         "SELECT {RUN_TASK_COLUMNS} FROM run_tasks WHERE id=$1 FOR UPDATE"
     ))
     .bind(task_id)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(traffic::read(&mut *tx))
     .await?
     .map(decode_task_row)
     .transpose()?
@@ -339,7 +342,7 @@ pub(crate) async fn update_run_task_queue_tuning(
     .bind(run_id)
     .bind(encode_task(&next_task_spec)?)
     .bind(next_task_toml)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(traffic::read(&mut *tx))
     .await?
     .ok_or_else(|| {
         sqlx::Error::Protocol(format!(
@@ -366,7 +369,7 @@ pub(crate) async fn load_active_run_task(
         "#
     ))
     .bind(run_id)
-    .fetch_optional(pool)
+    .fetch_optional(traffic::read(pool))
     .await?;
 
     row.map(decode_task_row).transpose()
@@ -385,7 +388,7 @@ pub(crate) async fn load_run_task(
         "#
     ))
     .bind(task_id)
-    .fetch_optional(pool)
+    .fetch_optional(traffic::read(pool))
     .await?;
 
     row.map(decode_task_row).transpose()
@@ -399,7 +402,7 @@ pub(crate) async fn activate_next_run_task(
     // Use the same run-before-task lock order as definition edits.
     sqlx::query("SELECT id FROM runs WHERE id=$1 FOR UPDATE")
         .bind(run_id)
-        .execute(&mut *tx)
+        .execute(traffic::write(&mut *tx))
         .await?;
     // Wait for definition edits: skipping locked tasks could reorder the queue
     // or make the controller mistake a locked queue for an exhausted one.
@@ -423,7 +426,7 @@ pub(crate) async fn activate_next_run_task(
         "#
     ))
     .bind(run_id)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(traffic::read(&mut *tx))
     .await?;
 
     let task = row.map(decode_task_row).transpose()?;
@@ -437,7 +440,7 @@ pub(crate) async fn activate_next_run_task(
         // Initialization/restoration uses durable stage/checkpoint snapshots.
         sqlx::query("UPDATE runs SET current_observable=NULL WHERE id=$1")
             .bind(run_id)
-            .execute(&mut *tx)
+            .execute(traffic::write(&mut *tx))
             .await?;
     }
     tx.commit().await?;
@@ -463,7 +466,7 @@ pub(crate) async fn update_run_task_progress(
     .bind(task_id)
     .bind(nr_produced_samples)
     .bind(nr_completed_samples)
-    .execute(pool)
+    .execute(traffic::write(pool))
     .await?;
     Ok(())
 }
@@ -483,7 +486,7 @@ pub(crate) async fn set_run_task_spawn_origin(
     )
     .bind(task_id)
     .bind(spawned_from_snapshot_id)
-    .execute(pool)
+    .execute(traffic::write(pool))
     .await?;
     Ok(())
 }
@@ -508,7 +511,7 @@ async fn flush_task_cpu_time(
         "#,
     )
     .bind(task_id)
-    .execute(connection)
+    .execute(traffic::write(connection))
     .await?;
     Ok(())
 }
@@ -529,7 +532,7 @@ pub(crate) async fn complete_run_task(pool: &PgPool, task_id: i64) -> Result<(),
         "#,
     )
     .bind(task_id)
-    .execute(&mut *tx)
+    .execute(traffic::write(&mut *tx))
     .await?;
     tx.commit().await?;
     Ok(())
@@ -554,7 +557,7 @@ pub(crate) async fn persist_task_measurement_output(
     )
     .bind(task_id)
     .bind(output)
-    .execute(pool)
+    .execute(traffic::write(pool))
     .await?;
     Ok(())
 }
@@ -576,7 +579,7 @@ pub(crate) async fn persist_task_controller_output(
     )
     .bind(task_id)
     .bind(output)
-    .execute(pool)
+    .execute(traffic::write(pool))
     .await?;
     Ok(())
 }
@@ -601,7 +604,7 @@ pub(crate) async fn fail_run_task(
     )
     .bind(task_id)
     .bind(reason)
-    .execute(&mut *tx)
+    .execute(traffic::write(&mut *tx))
     .await?;
     tx.commit().await?;
     Ok(())
@@ -630,7 +633,7 @@ pub(crate) async fn apply_task_queue_change_in_transaction(
     use crate::core::{StoreError, traits::TaskQueueChange};
     use crate::stores::pg_store::map_sqlx;
     let blocked: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM run_drain_requests WHERE run_id=$1) OR EXISTS(SELECT 1 FROM runs r JOIN run_tasks t ON t.id=r.parent_task_id WHERE r.id=$1 AND t.state NOT IN ('pending','active'))")
-        .bind(run_id).fetch_one(&mut **tx).await?;
+        .bind(run_id).fetch_one(traffic::read(&mut **tx)).await?;
     if blocked {
         return Err(StoreError::invalid_input(
             "run is draining or its campaign is no longer editable",
@@ -638,12 +641,12 @@ pub(crate) async fn apply_task_queue_change_in_transaction(
     }
     sqlx::query("SELECT id FROM runs WHERE id=$1 FOR UPDATE")
         .bind(run_id)
-        .fetch_one(&mut **tx)
+        .fetch_one(traffic::read(&mut **tx))
         .await
         .map_err(map_sqlx)?;
     let current = sqlx::query_as::<_, RunTaskRow>(&format!(
         "SELECT {RUN_TASK_COLUMNS} FROM run_tasks WHERE run_id=$1 ORDER BY sequence_nr, id FOR UPDATE"
-    )).bind(run_id).fetch_all(&mut **tx).await.map_err(map_sqlx)?;
+    )).bind(run_id).fetch_all(traffic::read(&mut **tx)).await.map_err(map_sqlx)?;
     let matches = current.len() == expected.len()
         && current.iter().zip(expected).all(|(row, expected)| {
             row.id == expected.id
@@ -683,14 +686,14 @@ pub(crate) async fn apply_task_queue_change_in_transaction(
                     )).bind(run_id).bind(task_id).bind(&task.name)
                         .bind(encode_task(&task.task).map_err(map_sqlx)?)
                         .bind(canonical_task_toml(&task).map_err(|err| StoreError::store(err.to_string()))?)
-                        .fetch_one(&mut **tx).await.map_err(map_sqlx)?;
+                        .fetch_one(traffic::read(&mut **tx)).await.map_err(map_sqlx)?;
                     vec![decode_task_row(row).map_err(map_sqlx)?]
                 }
                 TaskQueueChange::Remove { task_id } => {
                     sqlx::query("DELETE FROM run_tasks WHERE run_id=$1 AND id=$2")
                         .bind(run_id)
                         .bind(task_id)
-                        .execute(&mut **tx)
+                        .execute(traffic::write(&mut **tx))
                         .await
                         .map_err(map_sqlx)?;
                     Vec::new()

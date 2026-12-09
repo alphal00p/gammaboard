@@ -3,17 +3,17 @@ import { fetchRunTaskPanels } from "../services/api";
 import { mergePanelState, usePanelSource } from "./usePanelSource";
 import { readResourceCache, writeResourceCache, getResourceRevision, isResourceCurrent } from "../services/resourceCache";
 
-export const useTaskOutput = ({ runId, taskId, section = "result", pollMs = 3000, panelLimit = 256, refreshKey, paused = false } = {}) => {
+export const useTaskOutput = ({ runId, taskId, section = "result", pollMs = 10000, panelLimit = 256, refreshKey, paused = false } = {}) => {
   const enabled = runId != null && taskId != null;
   const key = enabled ? `task:${runId}:${taskId}:${section}` : null;
-  const fetchCurrent = useCallback(async ({ panelState, panelActions }, signal) => {
+  const fetchCurrent = useCallback(async ({ panelState, panelActions, revision: resourceRevision }, signal) => {
     const version = getResourceRevision();
-    const response = await fetchRunTaskPanels(runId, taskId, { limit: panelLimit, panelState, panelActions, section, phase: "current" }, signal);
+    const response = await fetchRunTaskPanels(runId, taskId, { limit: panelLimit, panelState, panelActions, revision: resourceRevision, section, phase: "current" }, signal);
     if (!signal.aborted && isResourceCurrent(version) && response?.available_sections) writeResourceCache(`task-meta:${runId}:${taskId}`, response.available_sections, version);
     return response;
   },
   [panelLimit, runId, taskId, section]);
-  const current = usePanelSource({ enabled, pollMs, fetchPanels: fetchCurrent, useCursor: false, refreshKey, paused, cacheKey: key && `${key}:current` });
+  const current = usePanelSource({ enabled, pollMs, fetchPanels: fetchCurrent, useCursor: false, refreshKey, paused, cacheKey: key && `${key}:current`, initialSourceId: enabled ? `run:${runId}:task:${taskId}:${section}` : null });
   const hasHistory = current.panelSpecs.some((spec) => spec.history === "append" || spec.history === "replace");
   const fetchHistory = useCallback(({ cursor }, signal) =>
     fetchRunTaskPanels(runId, taskId, { limit: panelLimit, cursor, section, phase: "history" }, signal),

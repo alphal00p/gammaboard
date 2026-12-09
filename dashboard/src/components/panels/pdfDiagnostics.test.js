@@ -32,7 +32,7 @@ const ordinary = {
       edges: [0, 0.2, 1],
       densities: [[2, 0.75]]
     },
-    global_abs_integrand_norm: 3
+    reference: { value: 3, source: "sampler_source" }
   }
 };
 test('ordinary and stratified comparisons share normalization; native bins override coarse quadrature', () => {

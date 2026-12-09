@@ -1,5 +1,5 @@
 import { afterEach, expect, test, vi } from "vitest";
-import { clearResourceCache, readResourceCache, writeResourceCache, requestResource } from "./resourceCache";
+import { clearResourceCache, readResourceCache, writeResourceCache, requestResource, resourceBytes } from "./resourceCache";
 afterEach(() => { clearResourceCache(); vi.useRealTimers(); });
 test("session cache evicts least-used entries and expires old snapshots", () => {
   vi.useFakeTimers();
@@ -53,4 +53,17 @@ test("invalidation rejects shared reads even when the transport ignores abort", 
   await rejected;
   resolve("old session");
   await expect(requestResource("late", async () => "new session")).resolves.toBe("new session");
+});
+
+
+test("cache accounting handles shared data and stops before oversized graphs are traversed", () => {
+  const shared = { values: [1, 2, 3] };
+  expect(resourceBytes({ a: shared, b: shared })).toBeLessThan(resourceBytes({ a: shared, b: { values: [1, 2, 3] } }));
+  const cyclic = {}; cyclic.self = cyclic;
+  expect(Number.isFinite(resourceBytes(cyclic))).toBe(true);
+  const stringify = vi.spyOn(JSON, "stringify");
+  writeResourceCache("plot", shared);
+  expect(stringify).not.toHaveBeenCalled();
+  stringify.mockRestore();
+  expect(resourceBytes("x".repeat(100), 10)).toBeGreaterThan(10);
 });

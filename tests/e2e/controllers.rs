@@ -374,7 +374,7 @@ seed = 2
     );
 
     let result: JsonValue = sqlx::query_scalar(
-        "SELECT persisted_observable FROM persisted_observable_snapshots WHERE id = $1",
+        "SELECT read_publication(persisted_observable) FROM persisted_observable_snapshots WHERE id = $1",
     )
     .bind(
         output["result_snapshot_id"]
@@ -1305,5 +1305,128 @@ sampler = {{ config = {{ kind = "naive_monte_carlo", seed = {seed} }} }}
         }
         harness.cleanup().await?;
     }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires local postgres with CREATE DATABASE privilege"]
+async fn released_sampling_child_resumes_from_drain_checkpoint_as_standalone() -> anyhow::Result<()>
+{
+    let mut harness = FullStackHarness::new().await?;
+    let result = release_and_resume(&mut harness).await;
+    harness.cleanup().await?;
+    result
+}
+
+async fn release_and_resume(harness: &mut FullStackHarness) -> anyhow::Result<()> {
+    use gammaboard::core::{AggregationStore, RunTaskStore};
+    let child = r#"
+name = "release-child"
+[evaluator]
+kind = "unit"
+continuous_dims = 1
+timing = { per_sample_seconds = 0.002 }
+[[task_queue]]
+name = "infer"
+kind = "sample"
+stop_condition = { max_samples = 2048 }
+accumulator = { config = "scalar" }
+sampler = { config = { kind = "naive_monte_carlo", seed = 17 } }
+"#;
+    let card = format!(
+        "kind='integration_campaign'\nname='release-campaign'\nstop_condition={{max_total_samples=1024}}\nallocation={{max_active_runs=1,min_evaluators_per_run=1,allocation_window_samples=256,min_samples_per_child=32}}\n[[children]]\nname='a'\nrun='''{child}'''\n[[children]]\nname='b'\nrun='''{child}'''\n"
+    );
+    harness.add_run(&temp_config(&card));
+    let parent = harness.run_id("release-campaign").await?;
+    harness.start_nodes(&["campaign-e", "campaign-s"]).await?;
+    harness
+        .cli()
+        .args(["run", "start", &parent.to_string()])
+        .assert()
+        .success();
+    let store = gammaboard::PgStore::new(harness.pool.clone());
+    let task = store.list_run_tasks(parent).await?.remove(0);
+    // Catch produced work, before the campaign cap can finish the child.
+    let issued = "SELECT r.id FROM runs r JOIN batches b ON b.run_id=r.id WHERE r.parent_task_id=$1 AND b.status IN ('pending','claimed') ORDER BY b.id LIMIT 1";
+    let child = tokio::time::timeout(Duration::from_secs(45), async {
+        loop {
+            if let Some(id) = sqlx::query_scalar::<_, i32>(issued)
+                .bind(task.id)
+                .fetch_optional(&harness.pool)
+                .await?
+            {
+                return Ok::<_, sqlx::Error>(id);
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await??;
+    let mut request = json!({"action": "release", "run_id": child, "request_id": "live-release"});
+    let edit = serde_json::from_value(request.clone())?;
+    request["expected"] = store.preview_campaign_edit(parent, task.id, &edit).await?;
+    store
+        .apply_campaign_edit(parent, task.id, serde_json::from_value(request)?)
+        .await?;
+    harness
+        .wait_for("released child", Duration::from_secs(60), || async {
+            Ok(
+                sqlx::query_scalar::<_, bool>("SELECT parent_run_id IS NULL FROM runs WHERE id=$1")
+                    .bind(child)
+                    .fetch_one(&harness.pool)
+                    .await?,
+            )
+        })
+        .await?;
+    let checkpoint = store
+        .load_sampler_checkpoint(child)
+        .await?
+        .expect("drained checkpoint");
+    let history = store.campaign_children_editor(parent, task.id).await?;
+    let spent = &history["operations"][0]["removed_work"];
+    assert!(checkpoint.completed_samples > 0);
+    assert_eq!(spent["completed_samples"], checkpoint.completed_samples);
+    assert_eq!(spent["produced_samples"], checkpoint.completed_samples);
+    assert!(spent["cpu_seconds"].as_f64().unwrap() > 0.);
+    harness
+        .start_nodes(&["standalone-s", "standalone-e"])
+        .await?;
+    for (worker, role) in [
+        ("standalone-s", "sampler_aggregator"),
+        ("standalone-e", "evaluator"),
+    ] {
+        harness
+            .cli()
+            .args([
+                "worker",
+                "assign",
+                worker,
+                &child.to_string(),
+                "--role",
+                role,
+            ])
+            .assert()
+            .success();
+    }
+    wait_for_task_state(harness, child, "completed", Duration::from_secs(90)).await?;
+    wait_for_task_state(harness, parent, "completed", Duration::from_secs(90)).await?;
+    let resumed = store.load_run_task(checkpoint.task_id).await?.unwrap();
+    assert_eq!(
+        (resumed.nr_produced_samples, resumed.nr_completed_samples),
+        (2048, 2048)
+    );
+    let completed = store
+        .load_run_task(task.id)
+        .await?
+        .unwrap()
+        .controller_output
+        .unwrap();
+    assert_eq!(
+        completed.integration_campaign().unwrap().total_samples,
+        1024
+    );
+    assert_eq!(
+        store.campaign_children_editor(parent, task.id).await?["operations"][0]["removed_work"],
+        *spent
+    );
     Ok(())
 }

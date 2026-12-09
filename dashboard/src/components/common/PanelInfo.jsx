@@ -2,12 +2,12 @@ import { useId, useState } from "react";
 import { IconButton, Popover, Stack, Typography } from "@mui/material";
 import InfoOutlinedIcon from "@mui/icons-material/InfoOutlined";
 
-export default function PanelInfo({ title, notes }) {
+export default function PanelInfo({ title, notes = [] }) {
   const [anchor, setAnchor] = useState(null);
   const id = useId();
-  const paragraphs = [...new Set(notes.filter((note) => typeof note === "string" && note.trim()))];
+  const paragraphs = [...new Set(notes.filter((note) => typeof note === "string").map((note) => note.trim()).filter(Boolean))];
   if (!paragraphs.length) return null;
-  const label = `${title || "Observables"} information`;
+  const label = `${title || "Panel"} information`;
   return <>
     <IconButton size="small" aria-label={label} aria-haspopup="dialog" aria-expanded={Boolean(anchor)}
       aria-controls={anchor ? id : undefined} onClick={(event) => setAnchor(event.currentTarget)}>

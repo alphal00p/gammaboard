@@ -180,6 +180,13 @@ pub trait ControlPlaneStore: Send + Sync {
 /// Accesses the batch work queue.
 #[async_trait]
 pub trait WorkQueueStore: Send + Sync {
+    /// Charge source configuration/checkpoint reads to their consuming task.
+    fn select_database_task(&self, _task: i64) {}
+
+    fn database_traffic(&self, _task: i64) -> Option<crate::database_traffic::Report> {
+        None
+    }
+
     /// Signal that a refill is available. This is a hint; claims stay authoritative.
     async fn notify_work_available(&self, _run_id: i32) -> Result<(), StoreError> {
         Ok(())
@@ -363,20 +370,19 @@ pub trait AggregationStore: Send + Sync {
         persisted_observable: Option<&JsonValue>,
         delta_batches_completed: i32,
     ) -> Result<(), StoreError>;
-    async fn save_aggregation_with_uptime(
+    async fn publish_aggregation(
         &self,
         run_id: i32,
         task_id: i64,
-        current_accumulator: &JsonValue,
-        persisted_observable: Option<&JsonValue>,
+        publication: super::AggregationPublication,
         delta_batches_completed: i32,
         _sampler_uptime_ms: f64,
     ) -> Result<(), StoreError> {
         self.save_aggregation(
             run_id,
             task_id,
-            current_accumulator,
-            persisted_observable,
+            &publication.current,
+            publication.output(),
             delta_batches_completed,
         )
         .await
@@ -440,13 +446,6 @@ pub trait RunTaskStore: Send + Sync {
     async fn campaign_is_draining(&self, _task: i64) -> Result<bool, StoreError> {
         Ok(false)
     }
-    async fn campaign_removed_produced(&self, _task: i64) -> Result<i64, StoreError> {
-        Ok(0)
-    }
-    async fn campaign_removed_samples(&self, _task: i64) -> Result<i64, StoreError> {
-        Ok(0)
-    }
-
     /// Apply durable campaign overrides before any child receives new work.
     async fn apply_campaign_queue_tuning(&self, _task_id: i64) -> Result<(), StoreError> {
         Ok(())

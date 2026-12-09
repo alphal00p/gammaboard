@@ -2,7 +2,12 @@
 
 The branch reduces the work and waiting between a sampler draw and its feedback. It overlaps queue operations and accumulator preparation, sends compact results through PostgreSQL, and chooses evaluator packets that suit the cost of the integrand. Sampler state mutation remains serialized. Feedback, accumulated statistics and recovery checkpoints retain explicit ordering boundaries.
 
-This is the current implementation reference. Comparisons labeled “Main” refer to
+Observable transport was subsequently migrated to FeynKit sparse deltas and
+GammaLoop metadata discovery; see [the current observable contract](gammaloop-observables.md).
+The descriptions of the two old observable encodings below document the earlier
+optimization and are superseded by that migration.
+
+This is the training scheduling and recovery implementation reference. Comparisons labeled “Main” refer to
 the fixed baseline `36bd97a9`, before the changes consolidated in `9300922d`.
 They do not refer to a moving remote branch. Use the [packet source map](sampler-to-evaluator-pipeline.md)
 for the route through the code and [dashboard resources](dashboard-resources.md)
@@ -371,7 +376,10 @@ These are useful diagnostics: active versus waiting insertion jobs, prefetched c
 | Legacy observable binary | `gammaboard-observables-binary-v1` | unchanged |
 | Evaluator input queue envelope | `GBQ` v4 | v4 for normal packets; v5 disables input prefetch on guided packets |
 
-Histogram payloads still require the GammaLoop feature in the Rust host; scalar/vector paths retain minimal-build support. The migration files are preserved rather than rewritten, so previously recorded migration checksums remain meaningful. Format compatibility does not mean that mixed old/new workers should be used against a newly migrated database; the service and workers should use the same revision.
+This table records the training-pipeline consolidation revision. The later
+[FeynKit migration](gammaloop-observables.md) changes observable ownership,
+formats and fresh-install requirements; current versions are listed in
+[compatibility](compatibility.md).
 
 The consolidation keeps the implementation and its tests organized by their guarantees:
 

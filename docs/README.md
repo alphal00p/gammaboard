@@ -5,6 +5,7 @@
 | Install and run examples | [Setup and examples](quickstart.md) |
 | Find commands and understand local/remote scope | [CLI reference](local-cli.md) |
 | Configure instances, access and hosting | [Deployment](deployment.md) |
+| Keep control and sampling local with Slurm evaluators | [Hybrid deployments](hybrid-slurm.md) |
 | Define runs, tasks, tuning and campaigns | [Configuration reference](config.md) |
 | Use the dashboard, inspect results and recover work | [Operations](operations.md) |
 | Understand strata, weights and uncertainties | [Stratification](stratification.md) |
@@ -12,8 +13,8 @@
 | Measure throughput, protocol overhead and dashboard loading | [Benchmarking](benchmarking.md) |
 
 Deployment profiles: [local](../ops/local/README.md),
-[ITPhlies](../ops/itphlies/README.md), and [Slurm/Apptainer](../ops/slurm/README.md)
-with a UBELIX example.
+[ITPhlies](../ops/itphlies/README.md), [Slurm/Apptainer](../ops/slurm/README.md),
+and [hybrid](../ops/hybrid/README.md), with UBELIX examples.
 
 ## Extend GammaBoard
 

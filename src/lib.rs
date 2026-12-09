@@ -20,6 +20,7 @@ pub mod benchmark;
 pub mod compatibility;
 pub mod config;
 pub mod core;
+pub mod database_traffic;
 pub mod evaluation;
 pub mod instance;
 #[doc(hidden)]

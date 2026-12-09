@@ -35,7 +35,7 @@ function RunSummaryPanels({ panelSpecs, panelStates, children }) {
 }
 
 const RunInfo = ({ runId, refreshKey, section = "summary", children }) => {
-  const { panelSpecs, panelStates, error, isLoading, isRevalidating } = useRunPanels({ runId, refreshKey });
+  const { panelSpecs, panelStates, error, isLoading, isRevalidating } = useRunPanels({ runId, section, refreshKey });
 
   if (runId == null) return null;
 

@@ -29,6 +29,7 @@ import { asArray } from "../../utils/collections";
 import { isObject } from "./panelView";
 import StatusChip from "../common/StatusChip";
 import DisclosureField from "../common/DisclosureField";
+import FieldDetails, { hasNumericPrecision, PrecisionText } from "../common/FieldDetails";
 import ConfigurationTree from "./ConfigurationTree";
 import { fieldHelp } from "./fieldHelp";
 import { PanelHeader } from "../common/PanelChrome";
@@ -190,10 +191,6 @@ export function ScientificValue({ text }) {
   return <>{match[1]}{Number(match[2]) !== 0 && <> × 10<sup>{Number(match[2])}</sup></>}</>;
 }
 
-function PrecisionText({ children }) {
-  return <Typography component="pre" variant="body2" sx={{ fontFamily: "monospace" }}>{children}</Typography>;
-}
-
 export const EstimateValueBlock = ({ value, label, help }) => {
   const central = value?.value == null ? null : Number(value.value);
   const error = value?.error == null ? null : Number(value.error);
@@ -243,17 +240,15 @@ function ValueField({ entry, state }) {
   if (isTargetComparisonValue(value)) return <TargetComparisonValueBlock label={label} value={value} />;
   if (isObject(value) || Array.isArray(value)) return <DisclosureField label={label}
     value={key === "domain" ? domainSummaryText(value) : `${Object.keys(value).length} ${Array.isArray(value) ? "items" : "fields"}`}>
+    {help && <FieldDetails help={help} />}
     <ConfigurationTree value={value} />
   </DisclosureField>;
-  const precise = typeof value === "number" && !Number.isInteger(value);
+  const precise = hasNumericPrecision(value);
   return <DisclosureField label={label} value={["state", "status"].includes(label?.toLowerCase()) && typeof value === "string"
     ? <StatusChip status={value} /> : <Typography component="span" variant="body2" sx={{ overflowWrap: "anywhere",
       color: display.tone === "good" ? "success.main" : display.tone === "warning" ? "warning.main" : display.tone === "critical" ? "error.main" : "inherit" }}>
       {key === "estimator" ? estimatorLabel(value) : renderStructuredValue(value)}</Typography>}>
-    {help || precise ? <>
-      {help && <Typography variant="body2" sx={{ mb: precise ? 1 : 0 }}>{help}</Typography>}
-      {precise && <PrecisionText>{formatF64Full(value)}</PrecisionText>}
-    </> : null}
+    {help || precise ? <FieldDetails help={help} value={value} precise={precise} /> : null}
   </DisclosureField>;
 }
 

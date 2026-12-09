@@ -68,13 +68,15 @@ cargo build --release --locked --no-default-features --bin gammaboard \
 ```
 
 Use `target/minimal/release/gammaboard` for that instance's service and worker
-processes; the separately built wrapper still contains GammaLoop. No process
-protocol change or Python SDK is needed. The host applies sampling weights,
-stratification and statistical reduction. The wrapper receives unit-weight
-coordinates and returns the integrand including the parameterization Jacobian.
+processes; the separately built wrapper still contains GammaLoop. The wrapper and host use the evaluator v3 contract; sampler JSON-RPC stays v10. The host applies sampling weights,
+stratification and statistical reduction. The wrapper returns numerical integrands including their parameterization
+Jacobian but excluding outer weights. Observable requests additionally provide
+outer weights for fully weighted FeynKit sparse contributions.
 
 For a scalar projection, request `value` with a scalar accumulator and set `args.training_projection` to `real`, `imag`, `abs` or `abs_sq`, with a
-matching scalar accumulator on the host.
+matching scalar accumulator on the host. `args.observable_components` adds real outputs computed from observable bins
+([configuration](../../../docs/config.md)); request them as vector components, or set `args.training_projection = { "component": name }` so
+that `value` is that component. Neither transfers observable data.
 
 ## Observable output
 
@@ -151,15 +153,14 @@ histograms exercises the observable checks most fully.
 
 ## Unified requests and diagnostics
 
-The wrapper advertises `gammaboard-evaluation-v1` and accepts per-call component,
+The wrapper advertises `gammaboard-evaluation-v3` and accepts per-call component,
 observable, raw-evaluation-detail and diagnostic selections. One configuration can
 serve training, inference, images and lines. Values already include the mapping
 Jacobian; raw integrand/Jacobian details are informational. Process diagnostics now
 include the same counters and timings as native evaluation. JSON and the negotiated
 compact encoding carry the same data; `--observable-format json` forces JSON for
-comparison. Older hosts still use the retained v10 `eval_batch` adapter.
+comparison. Hosts must support the selected-output contract.
 
-The observable types currently enter GammaBoard through `evaluation::observables`.
-Their future extraction into a separate crate changes that import boundary, not the
-selected-output contract. Observable reduction still requires the GammaLoop feature
-until that extraction; value-only process evaluation does not.
+`evaluation::observables` re-exports the standalone FeynKit crate. The host needs
+the `symbolica` feature for observable reduction; only the native wrapper needs
+`gammaloop`. Value-only process evaluation also works in the minimal host.

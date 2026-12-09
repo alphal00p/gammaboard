@@ -90,8 +90,8 @@ fn comparison_projectors(
     ]
 }
 
-/// Enrich old outputs as well as new ones, without using statistics from a later
-/// task. New rasters retain the source estimate captured when they were created.
+/// Resolve target overrides and references without using statistics from a later
+/// task. Rasters retain the source estimate captured when they were created.
 pub(crate) async fn enrich_output<
     S: crate::core::AggregationStore + crate::core::RunTaskStore + Send + Sync,
 >(
@@ -182,9 +182,6 @@ pub(crate) async fn enrich_output<
         } else {
             format!("|{}|", p.label)
         });
-    }
-    if let Some(reference) = &output.reference {
-        output.global_abs_integrand_norm = Some(reference.value);
     }
     *data =
         serde_json::to_value(output).map_err(|e| crate::core::StoreError::store(e.to_string()))?;

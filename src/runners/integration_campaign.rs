@@ -234,12 +234,9 @@ where
             .store
             .allocate_campaign_samples(self.task.id, &[])
             .await?;
-        let retired_produced = self.store.campaign_removed_produced(self.task.id).await?;
-        let unallocated = stop_condition.max_total_samples.map(|cap| {
-            cap.saturating_sub(grants.values().sum::<i64>())
-                .saturating_sub(retired_produced)
-                .max(0)
-        });
+        let unallocated = stop_condition
+            .max_total_samples
+            .map(|cap| cap.saturating_sub(grants.values().sum::<i64>()).max(0));
         let outstanding = states.iter().any(|child| {
             !matches!(
                 child.task_state,
@@ -259,8 +256,7 @@ where
         let result_snapshot_id = self
             .persist_derived_result(&states, combined_results.as_deref(), previous_output)
             .await?;
-        let total_samples = states.iter().map(|child| child.work_samples).sum::<i64>()
-            + self.store.campaign_removed_samples(self.task.id).await?;
+        let total_samples = states.iter().map(|child| child.work_samples).sum();
         let rescheduling = self.store.campaign_is_draining(self.task.id).await?;
         if rescheduling {
             // Recover a drain even if its original worker expired. Draining
@@ -588,6 +584,25 @@ where
         let mut payload = serde_json::to_value(result).map_err(|err| {
             StoreError::store(format!("failed to serialize campaign result: {err}"))
         })?;
+        let sampling = self
+            .cached_result
+            .as_ref()
+            .map(|r| r.sampling_statistics.clone())
+            .unwrap_or_else(|| {
+                let mut combined = crate::evaluation::accumulator::SamplingStatistics::default();
+                for child in states {
+                    if let Some(stats) = child.accumulator.as_ref().and_then(
+                        crate::evaluation::accumulator::SamplingStatistics::from_accumulator,
+                    ) {
+                        combined.add(&stats.scaled(child.coefficient));
+                    }
+                }
+                combined
+            });
+        if sampling.contributors > 0 {
+            payload["sampling_statistics"] =
+                serde_json::to_value(sampling).map_err(|e| StoreError::store(e.to_string()))?;
+        }
         let contributing = states
             .iter()
             .filter(|child| child.results().is_some())
@@ -599,6 +614,7 @@ where
             .map(|child| child.name.clone())
             .collect::<Vec<_>>();
         payload["coverage"] = serde_json::json!({"contributing":contributing,"missing":missing,"total_children":states.len(),"partial":!missing.is_empty()});
+        payload["child_sources"]=serde_json::json!(states.iter().filter(|s|s.result_source.snapshot_id.is_some()).map(|s|serde_json::json!({"name":s.name,"coefficient":s.coefficient,"source":s.result_source})).collect::<Vec<_>>());
         let id = self
             .store
             .persist_task_result_snapshot(self.run_id, self.task.id, &payload)
@@ -1277,7 +1293,7 @@ mod tests {
         assert!(campaign_should_stop(&results, 4_000, false, &stop));
     }
 
-    #[cfg(feature = "gammaloop")]
+    #[cfg(feature = "symbolica")]
     #[test]
     fn gammaloop_accumulator_exposes_the_result_bundle_path() {
         let value = crate::evaluation::AccumulatorState::empty_gammaloop()
@@ -1312,26 +1328,29 @@ mod partial_result_tests {
     }
 }
 
-#[cfg(all(test, feature = "gammaloop"))]
+#[cfg(all(test, feature = "symbolica"))]
 mod observable_publication_tests {
     use super::*;
-    use crate::evaluation::{AccumulatorState, accumulator::GammaLoopAccumulatorState};
-    use gammalooprs::observables::{
+    use crate::evaluation::observables::{
         HistogramAccumulatorState, ObservablePhase, ObservableValueTransform,
     };
+    use crate::evaluation::{AccumulatorState, accumulator::GammaLoopAccumulatorState};
     #[tokio::test]
     async fn campaign_observables_publish_even_without_a_scalar_measurement() {
-        let mut histogram = HistogramAccumulatorState::continuous(
-            "Energy".into(),
-            "HwU".into(),
-            ObservablePhase::Real,
-            ObservableValueTransform::Identity,
-            0.,
-            1.,
-            false,
-            false,
-            1,
-        );
+        let mut histogram =
+            HistogramAccumulatorState::continuous(feynkit_observables::ContinuousHistogramConfig {
+                title: "Energy".into(),
+                type_description: "HwU".into(),
+                phase: ObservablePhase::Real,
+                value_transform: ObservableValueTransform::Identity,
+                x_min: 0.,
+                x_max: 1.,
+                log_x_axis: false,
+                log_y_axis: false,
+                include_upper_edge: false,
+                n_bins: 1,
+            })
+            .unwrap();
         histogram.fill_continuous_sample(&[(0.5, 3.)]).unwrap();
         histogram.update_results();
         let mut accumulator = GammaLoopAccumulatorState::default();
@@ -1345,7 +1364,7 @@ mod observable_publication_tests {
             .insert("energy".into(), histogram.snapshot());
         let mut available = super::tests::child(1, 2., 0., 0., 1);
         available.measurement = None;
-        available.accumulator = Some(AccumulatorState::Gammaloop(accumulator));
+        available.accumulator = Some(AccumulatorState::Gammaloop(Box::new(accumulator)));
         available.task_state = RunTaskState::Failed;
         let mut pending = super::tests::child(2, 1., 0., 0., 0);
         pending.measurement = None;

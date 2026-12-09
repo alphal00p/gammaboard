@@ -17,7 +17,7 @@ import { updateRunTaskQueueTuning } from "../services/api";
 import { asArray } from "../utils/collections";
 import { compareNodesByName, nodeNameOf } from "../utils/nodes";
 
-const OVERVIEW_PANELS = new Set(["performance_overview", "busy_rates", "measurement_window"]);
+const OVERVIEW_PANELS = new Set(["performance_overview", "busy_rates", "measurement_window", "database_payload_traffic"]);
 const ACTIVITY_HELP = {
   title: "How activity is measured",
   text: "Time-weighted average across reporting workers in each role: 100 × sum(active seconds) / sum(observed worker seconds). Longer reporting spans carry more weight; allocated CPU cores are not part of the denominator.\n\n" +
@@ -35,13 +35,12 @@ const PerformanceWorkspaceContent = (props) => {
   const setView = onViewChange ?? setLocalView;
   const [selectedNode, setSelectedNode] = useState("");
   const [queueTuningStatus, setQueueTuningStatus] = useState(null);
-  const [expired, setExpired] = useState(false);
   const currentRun = asArray(runs).find((entry) => entry?.run_id === selectedRun) ?? null;
   const campaignTask = asArray(tasks).find((task) => String(task.id) === String(selectedTaskId) && task.task_kind === "integration_campaign")
     ?? asArray(tasks).find((task) => task.task_kind === "integration_campaign");
   const campaign = currentRun?.kind === "integration_campaign";
   const campaignData = useCampaign({ runId: campaign ? selectedRun : null, taskId: campaignTask?.id,
-    section: view === "overview" ? "overview" : "settings", selection: view === "overview" ? selection : null });
+    section: view === "overview" ? "overview" : "settings", selection: view === "overview" ? selection : null, refreshKey: view });
   const childRuns = campaignData.data?.children?.filter((child) => child.run_id != null) ?? [];
   const [chosenChild, setChosenChild] = useState(() => window.sessionStorage.getItem(`campaign-child:${selectedRun}`));
   const scheduled = campaignData.data?.controller_output?.selected_child_run_ids ?? [];
@@ -87,15 +86,8 @@ const PerformanceWorkspaceContent = (props) => {
     .filter((worker) => worker?.current_run_id === performanceRun && worker?.current_role === "evaluator")
     .sort(compareNodesByName), [workers, performanceRun, performanceTaskId]);
   const evaluatorNodeName = selectedNode || null;
-  const performance = useRunPerformancePanels({ runId: performanceRun, taskId: performanceTaskId, selection, view: ["overview", "diagnostics"].includes(view) ? view : null, pollMs: campaign ? 10000 : 5000, paused: view === "graphs" || view === "tuning" || (campaign && view === "overview") });
+  const performance = useRunPerformancePanels({ runId: performanceRun, taskId: performanceTaskId, selection, view: ["overview", "diagnostics"].includes(view) ? view : null, pollMs: 2000, paused: view === "graphs" || view === "tuning" || (campaign && view === "overview") });
   const { panelSpecs, panelStates, panelValues, setPanelValue, error, refreshing, isLoading } = performance;
-
-  useEffect(() => {
-    setExpired(false);
-    if (!panelStates.length) return undefined;
-    const timeout = setTimeout(() => setExpired(true), campaign ? 30000 : 10000);
-    return () => clearTimeout(timeout);
-  }, [panelStates, campaign]);
 
   const saveQueueTuning = useCallback(async (payload) => {
     if (!selectedRun || !sampleTask?.id) return false;
@@ -126,7 +118,7 @@ const PerformanceWorkspaceContent = (props) => {
     ...asArray(panelStates).filter((state) => state.panel_id === "evaluator_diagnostics").flatMap((state) => asArray(state.rows).map((row) => row[0])),
     ...(selectedNode ? [selectedNode] : []),
   ])].sort();
-  const unavailable = error || (expired && !refreshing) || !isConnected;
+  const unavailable = error || !isConnected;
   // Missing values are rendered as unavailable, without changing generic panels'
   // meaning of null in configuration and result views.
   const displayStates = visibleStates.map((state) => state.kind === "key_value"
@@ -198,7 +190,7 @@ const PerformanceWorkspaceContent = (props) => {
               : !isLoading && <EmptyStateCard title="Waiting for measurements" message="Current coverage and measurements will appear after the next refresh." />}
         </>}
         <WorkspacePanel id="performance" value="graphs" active={view === "graphs"}>
-          <PerformanceGraphs key={`${performanceRun}:${performanceTaskId}`} runId={performanceRun} taskId={performanceTaskId} pollMs={campaign ? 10000 : 5000} selection={selection} onSelectionChange={setSelection} />
+          <PerformanceGraphs key={`${performanceRun}:${performanceTaskId}`} runId={performanceRun} taskId={performanceTaskId} pollMs={2000} selection={selection} onSelectionChange={setSelection} />
         </WorkspacePanel>
         <WorkspacePanel id="performance" value="tuning" active={view === "tuning"}>
           {campaign ? <CampaignQueueTuning runId={selectedRun} taskId={campaignTask?.id} resource={campaignData} /> : sampleTask ? <>

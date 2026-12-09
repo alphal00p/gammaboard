@@ -21,7 +21,7 @@ pub(super) async fn load(
     task: &RunTask,
     group: Option<&str>,
 ) -> Result<Value, ApiError> {
-    load_resource(store, run, task.id, group).await
+    load_resource(store, run, task.id, group, None).await
 }
 
 pub(super) async fn load_resource(
@@ -29,6 +29,7 @@ pub(super) async fn load_resource(
     run: i32,
     task: i64,
     group: Option<&str>,
+    if_revision: Option<&str>,
 ) -> Result<Value, ApiError> {
     use crate::stores::campaign_resources::{self, diagnostics::Diagnostics};
     super::super::resources::Kind::Diagnostics.require_merge()?;
@@ -56,6 +57,20 @@ pub(super) async fn load_resource(
         .or_else(|| data.groups.iter().next());
     let selected_group = chosen.map(|(key, _)| group_id(key)).unwrap_or_default();
     let count = chosen.map_or(0, |(_, g)| g.count);
+    let resource = json!({"kind":"diagnostics","version":super::super::resources::VERSION,
+        "scope":{"kind":"task","run_id":settings.run_id,"task_id":task.to_string()},
+        "revision":super::super::resources::revision(&(&reduced.revision,&selected_group,settings.defined_children,&settings.state)),
+        "sources":total,"published_sources":count,"refreshed_children":reduced.refreshed});
+    let poll_after_ms = ["active", "pending"]
+        .contains(&settings.state.as_str())
+        .then_some(super::super::resources::polling::task_ms(
+            "diagnostics",
+            true,
+            false,
+        ));
+    if if_revision == resource["revision"].as_str() {
+        return Ok(json!({"not_modified":true,"resource":resource,"poll_after_ms":poll_after_ms}));
+    }
     let mut panels = vec![(
         "Diagnostic coverage",
         key_value_panel(
@@ -144,10 +159,8 @@ pub(super) async fn load_resource(
     );
     result["groups"] = json!(choices);
     result["selected_group"] = json!(selected_group);
-    result["resource"] = json!({"kind":"diagnostics","version":super::super::resources::VERSION,
-        "scope":{"kind":"task","run_id":settings.run_id,"task_id":task.to_string()},
-        "revision":super::super::resources::revision(&(&reduced.revision,&selected_group,settings.defined_children)),
-        "sources":total,"published_sources":count,"refreshed_children":reduced.refreshed});
+    result["resource"] = resource;
+    result["poll_after_ms"] = json!(poll_after_ms);
     result["run_id"] = json!(run);
     result["task_id"] = json!(task.to_string());
     result["state"] = json!(settings.state);

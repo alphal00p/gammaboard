@@ -105,3 +105,29 @@ test("cumulative views require cross-bin covariance and preserve unknown means",
   expect(bins[3].value).toBeNaN();
   expect(bins.every((bin) => bin.error === null && bin.pooled === null)).toBe(true);
 });
+
+test("published means accept native coordinates and discrete IDs without losing errors", () => {
+  const bins = buildHistogramData([
+    { x_min: 0, x_max: 5, value: 0, error: 0 },
+    { x_min: 5, x_max: 10, value: -2, error: null },
+  ]);
+  expect(bins).toMatchObject([
+    { start: 0, stop: 5, x: 2.5, value: 0, error: 0 },
+    { start: 5, stop: 10, x: 7.5, value: -2, error: null },
+  ]);
+  expect(buildHistogramData([{ start: null, stop: null, x_min: null, x_max: null,
+    bin_id: 7, label: "graph", value: 3, error: 0.2 }])).toMatchObject([
+    { start: 7, stop: 8, x: 7.5, value: 3, error: 0.2 },
+  ]);
+  expect(buildHistogramData([{ value: 3, error: 0.2 }])).toEqual([]);
+});
+
+test("centered observable errors survive cancellation and explicit unavailability", () => {
+  const bins = normalizeGammaLoopHistogramBins({ sample_count: 2, bins: [
+    { x_min: 0, x_max: 1, sum_weights: 200000001, sum_weights_squared: 20000000200000000, value: 100000000.5, error: 0.5 },
+    { x_min: 1, x_max: 2, sum_weights: 0, sum_weights_squared: 0, value: null, error: null },
+  ] });
+  expect(bins[0].error).toBe(0.5);
+  expect(bins[1].value).toBeNaN();
+  expect(bins[1].error).toBeNull();
+});

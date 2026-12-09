@@ -6,8 +6,6 @@ use crate::core::{
     AccumulatorConfig, DiscreteProjectionConfig, DiscreteProjectionNormalization, EngineError,
     NamedDiscreteProjection, SampleStopCondition,
 };
-#[cfg(test)]
-use crate::evaluation::Accumulator;
 use crate::evaluation::accumulator::DiscreteProjectionBinState;
 use crate::evaluation::accumulator::metrics::ProjectedEstimate;
 #[cfg(test)]
@@ -46,7 +44,7 @@ pub(super) fn projectors(
         projectors.push(max_weight_points_projector(&accumulator_config));
     }
     if matches!(accumulator_config, AccumulatorConfig::Gammaloop) {
-        #[cfg(feature = "gammaloop")]
+        #[cfg(feature = "symbolica")]
         projectors.push(gammaloop_histogram_bundle_projector());
         projectors.push(gammaloop_evaluation_timing_projector());
         projectors.push(gammaloop_evaluation_diagnostics_projector());
@@ -286,7 +284,7 @@ fn gammaloop_panel_projector(
     )
 }
 
-#[cfg(feature = "gammaloop")]
+#[cfg(feature = "symbolica")]
 fn gammaloop_histogram_bundle_projector() -> TaskPanelProjector {
     gammaloop_panel_projector(
         "gammaloop_histogram_bundle",
@@ -421,28 +419,16 @@ fn decode_aggregate_persisted_accumulator(
     config: &AccumulatorConfig,
     persisted: &JsonValue,
 ) -> Result<AccumulatorState, EngineError> {
-    if persisted.get("kind").and_then(JsonValue::as_str) == Some("stratified") {
-        let state = AccumulatorState::from_json(persisted)?;
-        if &state.config() != config {
-            return Err(EngineError::build(
-                "stratified history configuration mismatch",
-            ));
-        }
-        return Ok(state);
+    let state = AccumulatorState::from_json(persisted)?;
+    if &state.config() != config
+        || matches!(
+            config,
+            AccumulatorConfig::Empty | AccumulatorConfig::FullVector { .. }
+        )
+    {
+        return Err(EngineError::build("history configuration mismatch"));
     }
-    match config {
-        AccumulatorConfig::Empty => Err(EngineError::build(
-            "sample task expected aggregate accumulator, got empty".to_string(),
-        )),
-        AccumulatorConfig::Vector { .. } => {
-            AccumulatorState::from_vector_persistent_json(persisted)
-        }
-        AccumulatorConfig::Gammaloop => AccumulatorState::from_gammaloop_persistent_json(persisted),
-        AccumulatorConfig::FullVector { .. } => Err(EngineError::build(format!(
-            "sample task expected aggregate accumulator, got {}",
-            config_label(config)
-        ))),
-    }
+    Ok(state)
 }
 
 fn estimate_label(accumulator_config: &AccumulatorConfig) -> &'static str {
@@ -561,20 +547,12 @@ fn training_ess(accumulator: &AccumulatorState) -> Option<f64> {
 
 fn training_projection_label(accumulator: &AccumulatorState) -> String {
     let gammaloop = match accumulator {
-        AccumulatorState::Gammaloop(state) => Some(state),
+        AccumulatorState::Gammaloop(state) => Some(state.as_ref()),
         AccumulatorState::Stratified(state) => state.pooled.as_deref(),
         _ => None,
     };
     if let Some(state) = gammaloop {
-        use crate::evaluation::evaluator::gammaloop::TrainingProjection;
-        return match state.training_projection {
-            Some(TrainingProjection::Real) => "real",
-            Some(TrainingProjection::Imag) => "imag",
-            Some(TrainingProjection::Abs) => "abs",
-            Some(TrainingProjection::AbsSq) => "abs_sq",
-            None => "unrecorded (abs fallback)",
-        }
-        .into();
+        return state.training_projection.label().into();
     }
     match accumulator.config() {
         AccumulatorConfig::Vector {
@@ -592,19 +570,24 @@ fn rsd_history_panel(accumulator: AccumulatorState) -> Option<PanelState> {
     if accumulator.sample_count() < MIN_BATCH_SIZE as i64 {
         return None;
     }
+    let statistics =
+        crate::evaluation::accumulator::SamplingStatistics::from_accumulator(&accumulator)?;
     let series = result_components(&accumulator)
         .into_iter()
         .filter_map(|name| {
             let rsd = component_rsd(&accumulator, &name).filter(|value| value.is_finite())?;
             Some(PlotSeries {
                 id: name.clone(),
-                label: name,
+                label: name.clone(),
                 color: None,
                 smooth: Some(false),
                 points: vec![PlotPoint::timeseries(
                     accumulator.sample_count() as f64,
                     rsd,
-                    None,
+                    statistics
+                        .components
+                        .get(&name)
+                        .and_then(|s| s.rsd_stderr(statistics.samples)),
                 )],
             })
         })
@@ -625,7 +608,8 @@ fn ess_history_panel(accumulator: AccumulatorState) -> Option<PanelState> {
             vec![PlotPoint::timeseries(
                 accumulator.sample_count() as f64,
                 training_ess(&accumulator)?,
-                None,
+                crate::evaluation::accumulator::SamplingStatistics::from_accumulator(&accumulator)
+                    .and_then(|s| s.ess_stderr()),
             )],
             Some(false),
         )
@@ -1162,7 +1146,7 @@ fn estimate_eta_seconds(
     etas.into_iter().reduce(f64::min)
 }
 
-#[cfg(feature = "gammaloop")]
+#[cfg(feature = "symbolica")]
 fn gammaloop_histogram_bundle_panel(accumulator: AccumulatorState) -> Option<PanelState> {
     let mut payload = crate::services::results::observable_payload(&accumulator)?;
     if payload["histograms"]
@@ -1903,6 +1887,107 @@ mod tests {
     use crate::Point;
     use crate::{VectorAccumulatorState, evaluation::ScalarAccumulatorState};
 
+    #[tokio::test]
+    #[ignore = "requires an isolated fresh PostgreSQL schema"]
+    async fn vector_publication_history_decodes_shared_and_explicit_outputs() {
+        use crate::core::{AggregationPublication, AggregationStore};
+        let pool = sqlx::PgPool::connect(&std::env::var("GAMMABOARD_TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        let store = crate::PgStore::new(pool);
+        let run: i32 =
+            sqlx::query_scalar("INSERT INTO runs(name,point_spec) VALUES($1,'{}') RETURNING id")
+                .bind(format!("vector-history-{}", uuid::Uuid::new_v4()))
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        let task: i64 = sqlx::query_scalar("INSERT INTO run_tasks(run_id,name,sequence_nr,task,task_toml,state) VALUES($1,'train',0,'{\"kind\":\"sample\",\"publish_result\":false,\"stop_condition\":{\"max_samples\":100}}','', 'active') RETURNING id")
+            .bind(run).fetch_one(store.pool()).await.unwrap();
+        let mut vector = VectorAccumulatorState::from_config(
+            vec!["value".into()],
+            crate::TrainingProjection::component("value"),
+            None,
+            Default::default(),
+        );
+        for value in [1., 3.].into_iter().cycle().take(16) {
+            vector
+                .ingest_vector(&[value], &Point::new(vec![], vec![], 1.))
+                .unwrap();
+        }
+        let state = AccumulatorState::Vector(vector);
+        let config = state.config();
+        for output in [None, Some(state.to_persistent_json().unwrap())] {
+            store
+                .publish_aggregation(
+                    run,
+                    task,
+                    AggregationPublication {
+                        current: state.to_json().unwrap(),
+                        output,
+                        publish_current: true,
+                    },
+                    1,
+                    100.,
+                )
+                .await
+                .unwrap();
+        }
+        let current = store.current_plot_observable(run).await.unwrap().unwrap();
+        assert_eq!(current["kind"], "vector");
+        assert_eq!(
+            AccumulatorState::from_json(&current).unwrap().config(),
+            config
+        );
+        let history = store.plot_history(run, task, None, 256).await.unwrap();
+        assert_eq!(history.snapshots.len(), 2);
+        assert!(
+            history
+                .snapshots
+                .iter()
+                .any(|s| s.persisted_output["kind"] == "vector")
+        );
+        assert!(
+            history
+                .snapshots
+                .iter()
+                .all(|s| s.persisted_output["kind"] == "vector")
+        );
+        let publications: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM task_publications WHERE run_id=$1")
+                .bind(run)
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(
+            publications, 1,
+            "both public encodings share one canonical generation"
+        );
+        for snapshot in history.snapshots {
+            let restored =
+                decode_aggregate_persisted_accumulator(&config, &snapshot.persisted_output)
+                    .unwrap();
+            assert_eq!(restored.sample_count(), 16);
+            let PanelState::ScalarTimeseries { points, .. } =
+                real_estimate_history_panel(restored).unwrap()
+            else {
+                panic!("mean history")
+            };
+            assert_eq!(points[0].x, 16.);
+            assert_eq!(points[0].y, 2.);
+            assert!(points[0].y_min.is_some() && points[0].y_max.is_some());
+        }
+        assert!(
+            decode_aggregate_persisted_accumulator(&AccumulatorConfig::Gammaloop, &current)
+                .is_err()
+        );
+        sqlx::query("DELETE FROM runs WHERE id=$1")
+            .bind(run)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        store.pool().close().await;
+    }
+
     #[test]
     fn gammaloop_timing_keeps_the_full_evaluation_denominator() {
         let state = crate::evaluation::GammaLoopAccumulatorState {
@@ -1921,7 +2006,8 @@ mod tests {
         };
         let PanelState::TickBreakdown {
             total_ms, segments, ..
-        } = gammaloop_evaluation_timing_panel(AccumulatorState::Gammaloop(state)).unwrap()
+        } = gammaloop_evaluation_timing_panel(AccumulatorState::Gammaloop(Box::new(state)))
+            .unwrap()
         else {
             panic!("timing breakdown")
         };
@@ -1942,7 +2028,7 @@ mod tests {
 
     fn fixture_with_training_projection(
         mut accumulator: AccumulatorState,
-        projection: Option<TrainingProjection>,
+        projection: TrainingProjection,
     ) -> AccumulatorState {
         if let AccumulatorState::Gammaloop(state) = &mut accumulator {
             state.training_projection = projection;
@@ -1958,7 +2044,7 @@ mod tests {
                 .ingest_vector(&values, &Point::new(vec![], vec![], 1.0))
                 .unwrap();
         }
-        AccumulatorState::Gammaloop(state)
+        AccumulatorState::Gammaloop(Box::new(state))
     }
 
     #[test]
@@ -1980,9 +2066,12 @@ mod tests {
             .ingest_vector_with_details(&[15.0, -20.0], &point, Some(&evaluation), None)
             .unwrap();
         // Read a persisted accumulator, as the panel does for existing runs.
-        let accumulator =
-            AccumulatorState::from_gammaloop_persistent_json(&state.to_persistent_json().unwrap())
-                .unwrap();
+        let accumulator = AccumulatorState::from_json(
+            &AccumulatorState::Gammaloop(Box::new(state))
+                .to_json()
+                .unwrap(),
+        )
+        .unwrap();
         let PanelState::Table {
             columns,
             rows,
@@ -2046,7 +2135,7 @@ mod tests {
             (TrainingProjection::Imag, 20.25 / 20.5),
             (TrainingProjection::Abs, 81.0 / 97.0),
         ] {
-            let state = fixture_with_training_projection(complex_samples(), Some(projection));
+            let state = fixture_with_training_projection(complex_samples(), projection.clone());
             let entries = base_estimate_summary_entries(
                 &state,
                 run_target_from_json(Some(&json!(-4.0)), None),
@@ -2092,7 +2181,8 @@ mod tests {
             (TrainingProjection::Imag, 20.25 / 20.5),
             (TrainingProjection::Abs, 81.0 / 97.0),
         ] {
-            let accumulator = fixture_with_training_projection(complex_samples(), Some(projection));
+            let accumulator =
+                fixture_with_training_projection(complex_samples(), projection.clone());
             let snapshot = crate::stores::TaskOutputSnapshot {
                 sampler_uptime_ms: None,
                 id: "1".into(),
@@ -2120,7 +2210,7 @@ mod tests {
                 let point = &series.iter().find(|s| s.id == name).unwrap().points[0];
                 assert!((point.y - expected * (16.0_f64 / 15.0).sqrt()).abs() < 1e-14);
                 assert_eq!(point.x, 16.0);
-                assert!(point.error.is_none());
+                assert!(point.error.is_some_and(|e| e.is_finite() && e >= 0.0));
             }
             let PanelState::ScalarTimeseries { points, smooth, .. } =
                 ess_history_panel(accumulator).unwrap()
@@ -2131,7 +2221,7 @@ mod tests {
             assert_eq!(smooth, Some(false));
         }
         let unknown =
-            fixture_with_training_projection(complex_samples(), Some(TrainingProjection::AbsSq));
+            fixture_with_training_projection(complex_samples(), TrainingProjection::AbsSq);
         assert_eq!(training_projection_label(&unknown), "abs_sq");
         assert!(rsd_history_panel(unknown.clone()).is_some());
         assert!(ess_history_panel(unknown).is_none());
@@ -2181,7 +2271,7 @@ mod tests {
                         ..
                     } => json!(name),
                     AccumulatorConfig::Vector { .. } => json!("norm"),
-                    _ => json!("unrecorded (abs fallback)"),
+                    _ => json!("abs"),
                 }
             );
             let ess = entries
@@ -2260,7 +2350,9 @@ mod tests {
             assert_eq!(points[0].x, 16.0);
             assert!((points[0].y - 0.8).abs() < 1e-14);
             assert_eq!(smooth, Some(false));
-            assert!(points[0].y_min.is_none() && points[0].y_max.is_none());
+            assert_eq!(points[0].error, metric.uncertainty);
+            assert_eq!(points[0].y_min.is_some(), metric.uncertainty.is_some());
+            assert_eq!(points[0].y_max.is_some(), metric.uncertainty.is_some());
         }
         assert!(ess_history_panel(AccumulatorState::empty_scalar()).is_none());
     }
@@ -2407,7 +2499,7 @@ mod stratification_panels {
         };
         let mut state = StratifiedAccumulatorState::new(plan, config.clone()).unwrap();
         state.pooled.as_mut().unwrap().training_projection =
-            Some(crate::evaluation::evaluator::gammaloop::TrainingProjection::Imag);
+            crate::evaluation::evaluator::gammaloop::TrainingProjection::Imag;
         for _ in 0..64 {
             for (k, values, w, hit) in [(0, [0., 0.], 4., false), (1, [1., 2.], 4. / 3., true)] {
                 state.push(k, &values, w, hit).unwrap();
@@ -2470,7 +2562,7 @@ mod stratification_panels {
             serde_json::to_string(&base_estimate_summary_entries(&restored, None)).unwrap();
         assert!(entries.contains("stratified standard error"));
         assert!(!entries.contains("stratum_0_attempts"));
-        #[cfg(feature = "gammaloop")]
+        #[cfg(feature = "symbolica")]
         assert!(gammaloop_histogram_bundle_panel(restored).is_some());
     }
 

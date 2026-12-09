@@ -3054,7 +3054,7 @@ async fn checkpoint_and_stage_publish_atomically() {
     let observable = AccumulatorState::empty_scalar();
     // A current-format checkpoint at the empty initial boundary.
     let saved = json!({
-        "format_version":gammaboard::compatibility::MODEL_VERSION, "completed_samples":0, "task_id":task, "output_snapshot_id":null, "batches_completed":0,
+        "format_version":gammaboard::compatibility::MODEL_VERSION, "performance_generation":0, "completed_samples":0, "task_id":task, "output_snapshot_id":null, "batches_completed":0,
         "sampler_snapshot":sampler, "observable_state":observable,
         "runtime_state":{
             "produced_batches_total":0, "produced_samples_total":0,
@@ -3230,9 +3230,7 @@ async fn telemetry_does_not_lock_progress_and_still_cascades() {
         .await
         .unwrap();
     let tables = [
-        "evaluator_performance_history",
         "evaluator_performance_latest",
-        "sampler_aggregator_performance_history",
         "sampler_aggregator_performance_latest",
     ];
     tokio::time::timeout(Duration::from_secs(2), async {
@@ -3271,7 +3269,7 @@ async fn telemetry_does_not_lock_progress_and_still_cascades() {
         assert_eq!(remaining, 0, "run deletion must cascade through {table}");
     }
     assert!(
-        sqlx::query("INSERT INTO evaluator_performance_history (run_id,worker_id) VALUES ($1,$2)")
+        sqlx::query("INSERT INTO evaluator_performance_latest (run_id,worker_id) VALUES ($1,$2)")
             .bind(run)
             .bind(&node)
             .execute(store.pool())
@@ -3466,7 +3464,7 @@ async fn campaign_stall_checkpoint_jsonb_number_roundtrip_preserves_recovery() {
     };
     observable.ingest_vector(&[1.0], &point).unwrap();
     let checkpoint: SamplerAggregatorCheckpoint = serde_json::from_value(json!({
-        "format_version":gammaboard::compatibility::MODEL_VERSION, "completed_samples": 1, "task_id": task, "output_snapshot_id": null, "batches_completed": 1,
+        "format_version":gammaboard::compatibility::MODEL_VERSION, "performance_generation": 0, "completed_samples": 1, "task_id": task, "output_snapshot_id": null, "batches_completed": 1,
         "sampler_snapshot": SavedSampler { version: gammaboard::compatibility::MODEL_VERSION, config: gammaboard::core::SamplingConfig {
 stratification: None, sampler: gammaboard::core::SamplerConfig::NaiveMonteCarlo { params: Default::default() }, materializer: None, transforms: None }, state: json!({"seed": 1}) },
         "observable_state": AccumulatorState::Vector(observable),
@@ -3658,6 +3656,22 @@ async fn campaign_stall_lifecycle_counts_only_live_worker_assignments() {
 async fn completed_fetch_and_counts_isolate_tasks_before_ordering_and_limit() {
     let (_guard, store) = locked_test_store().await;
     let (run, current_task, node, ids) = reliability_fixture(&store, 10).await;
+    let token = unique_id("scope-payload");
+    store
+        .claim_batch(run, &node, &token)
+        .await
+        .unwrap()
+        .unwrap();
+    store
+        .submit_batch_results(ids[0], &node, &token, &empty_batch_result(), 1.0)
+        .await
+        .unwrap();
+    let payload: Vec<u8> =
+        sqlx::query_scalar("SELECT accumulator_payload FROM batch_results WHERE batch_id=$1")
+            .bind(ids[0])
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
     let old_task = insert_completed_pause_task(&store, run).await;
     sqlx::query("UPDATE batches SET task_id=$2,retry_count=1 WHERE id=ANY($1)")
         .bind(&ids[..6])
@@ -3670,8 +3684,8 @@ async fn completed_fetch_and_counts_isolate_tasks_before_ordering_and_limit() {
         .execute(store.pool())
         .await
         .unwrap();
-    sqlx::query("INSERT INTO batch_results (batch_id,batch_observable,completed_at) SELECT id,$2,now() FROM batches WHERE run_id=$1")
-        .bind(run).bind(empty_batch_result().accumulator.to_json().unwrap()).execute(store.pool()).await.unwrap();
+    sqlx::query("INSERT INTO batch_results (batch_id,accumulator_payload,completed_at) SELECT id,$2,now() FROM batches WHERE run_id=$1 ON CONFLICT(batch_id) DO NOTHING")
+        .bind(run).bind(payload).execute(store.pool()).await.unwrap();
     // An old task's unfinished row must not block the new task. Nor may its
     // retained completed results consume the new task's fetch limit.
     sqlx::query("UPDATE batches SET status='claimed' WHERE id=$1")
@@ -4140,11 +4154,13 @@ async fn plot_history_retains_its_time_coordinate_after_report_pruning() {
             .await
             .unwrap();
     }
-    sqlx::query("DELETE FROM sampler_aggregator_performance_history WHERE run_id=$1")
-        .bind(run)
-        .execute(store.pool())
-        .await
-        .unwrap();
+    sqlx::query(
+        "DELETE FROM task_performance_reports WHERE task_id=$1 AND role='sampler_aggregator'",
+    )
+    .bind(task)
+    .execute(store.pool())
+    .await
+    .unwrap();
     let snapshots = store
         .get_task_output_snapshots(run, task, None, 10)
         .await
@@ -4664,100 +4680,6 @@ async fn campaign_scheduling_edits_reassign_immediately_without_waiting_for_gran
 }
 
 #[tokio::test]
-#[ignore = "requires an isolated postgres database with project migrations applied"]
-async fn estimator_terminology_migration_preserves_statistics_and_user_names() {
-    use serde_json::{Value, json};
-    let (_guard, store) = locked_test_store().await;
-    let mut tx = store.pool().begin().await.unwrap();
-    let run: i32 = sqlx::query_scalar(
-        "INSERT INTO runs(name,point_spec) VALUES('terminology-migration','{}') RETURNING id",
-    )
-    .fetch_one(&mut *tx)
-    .await
-    .unwrap();
-    let old_measurement = json!({"name":"mean","component":"real","value":1.25,"uncertainty":0.125,"sample_count":80,
-        "estimator":"combined","basic":{"mean":1.5,"error":0.25}});
-    let output = json!({"status":"completed","results":[old_measurement]});
-    let reference = json!({"mean":1.5,"error":0.25});
-    let child = json!({"status":"completed","measurement":output,"absolute_results":[old_measurement],
-        "parameters":{"basic":7,"estimator":"combined"},"parameter_values":{"objective_basic":9},
-        "objective_basic":reference,"objective_estimator":"combined"});
-    let controller =
-        json!({"combined_measurement":output,"children":[child],"points":[child],"trials":[child]});
-    let task: i64 = sqlx::query_scalar("INSERT INTO run_tasks(run_id,name,sequence_nr,task,task_toml,measurement_output,controller_output) VALUES($1,'test',0,'{}','',$2,$3) RETURNING id")
-        .bind(run).bind(&output).bind(&controller).fetch_one(&mut *tx).await.unwrap();
-    let histograms =
-        json!({"basic":{"title":"basic","bins":[{"value":1.25,"error":0.125,"label":"basic"}]}});
-    let derived = json!({"sources":[],"metrics":[old_measurement],"observables":{"estimator":"combined","histograms":histograms}});
-    let raw = json!({"kind":"stratified","pooled":{"bundle":{"histograms":histograms}},"components":["basic"],"basic":{"user_field":true}});
-    let mut snapshot_ids = Vec::new();
-    for value in [&derived, &raw] {
-        let id: i64 = sqlx::query_scalar("INSERT INTO persisted_observable_snapshots(run_id,task_id,persisted_observable) VALUES($1,$2,$3) RETURNING id")
-            .bind(run).bind(task).bind(value).fetch_one(&mut *tx).await.unwrap();
-        snapshot_ids.push(id);
-    }
-    // Reapplying is harmless. Only known statistical result paths are rewritten.
-    for _ in 0..2 {
-        sqlx::raw_sql(include_str!(
-            "../migrations/202611130001_estimator_terminology.sql"
-        ))
-        .execute(&mut *tx)
-        .await
-        .unwrap();
-        let (measurement, updated): (Value, Value) = sqlx::query_as(
-            "SELECT measurement_output,controller_output FROM run_tasks WHERE id=$1",
-        )
-        .bind(task)
-        .fetch_one(&mut *tx)
-        .await
-        .unwrap();
-        let expected_measurement = json!({"name":"mean","component":"real","value":1.25,"uncertainty":0.125,"sample_count":80,
-            "estimator":"independent_sum","pooled":reference});
-        assert_eq!(measurement["results"][0], expected_measurement);
-        let typed: TaskMeasurementOutput = serde_json::from_value(measurement.clone()).unwrap();
-        let TaskMeasurementOutput::Completed { results } = typed else {
-            panic!("completed measurement")
-        };
-        assert_eq!(
-            results[0].estimator,
-            gammaboard::core::EstimateKind::IndependentSum
-        );
-        assert_eq!(results[0].pooled.as_ref().unwrap().error, Some(0.25));
-        assert_eq!(updated["combined_measurement"], measurement);
-        for key in ["children", "points", "trials"] {
-            let updated_child = &updated[key][0];
-            assert_eq!(updated_child["measurement"], measurement);
-            assert_eq!(updated_child["absolute_results"][0], expected_measurement);
-            assert_eq!(updated_child["objective_pooled"], reference);
-            assert_eq!(updated_child["objective_estimator"], "independent_sum");
-            assert!(updated_child.get("objective_basic").is_none());
-            assert_eq!(updated_child["parameters"], child["parameters"]);
-            assert_eq!(updated_child["parameter_values"], child["parameter_values"]);
-        }
-        let migrated: Value = sqlx::query_scalar(
-            "SELECT persisted_observable FROM persisted_observable_snapshots WHERE id=$1",
-        )
-        .bind(snapshot_ids[0])
-        .fetch_one(&mut *tx)
-        .await
-        .unwrap();
-        assert_eq!(migrated["metrics"][0], expected_measurement);
-        assert_eq!(migrated["observables"]["estimator"], "independent_sum");
-        assert_eq!(migrated["observables"]["histograms"], histograms);
-        let _: gammaboard::core::DerivedResultSnapshot = serde_json::from_value(migrated).unwrap();
-        let untouched: Value = sqlx::query_scalar(
-            "SELECT persisted_observable FROM persisted_observable_snapshots WHERE id=$1",
-        )
-        .bind(snapshot_ids[1])
-        .fetch_one(&mut *tx)
-        .await
-        .unwrap();
-        assert_eq!(untouched, raw);
-    }
-    tx.rollback().await.unwrap();
-}
-
-#[tokio::test]
 #[ignore = "requires an isolated migrated PostgreSQL database"]
 async fn cancel_launch_is_idempotent_and_fenced_against_controller_claims() {
     let (_guard, store) = locked_test_store().await;
@@ -4954,8 +4876,15 @@ async fn campaign_live_edits_preserve_results_validate_bulk_and_adopt_runs() {
         .get_child_runs_for_task(parent, task.id, "integration_campaign")
         .await
         .unwrap();
-    let a = children[0].run_id;
-    let b = children[1].run_id;
+    let child_id = |label| {
+        children
+            .iter()
+            .find(|r| r.spawn_label.as_deref() == Some(label))
+            .unwrap()
+            .run_id
+    };
+    let a = child_id("A");
+    let b = child_id("B");
     let source = store.list_run_tasks(a).await.unwrap().remove(0);
     let mut accumulator = gammaboard::evaluation::AccumulatorState::empty_scalar();
     if let gammaboard::evaluation::AccumulatorState::Vector(ref mut vector) = accumulator {
@@ -5014,8 +4943,9 @@ async fn campaign_live_edits_preserve_results_validate_bulk_and_adopt_runs() {
         .preview_campaign_edit(parent, task.id, &edit)
         .await
         .unwrap();
-    assert_eq!(preview["children"][0]["applicable"], false);
-    assert_eq!(preview["children"][1]["applicable"], true);
+    for row in preview["children"].as_array().unwrap() {
+        assert_eq!(row["applicable"], row["run_id"] == b);
+    }
     edit = serde_json::from_value(confirm(add.clone(), preview, "bulk-add")).unwrap();
     let response = store
         .apply_campaign_edit(parent, task.id, edit.clone())
@@ -5119,6 +5049,127 @@ async fn campaign_live_edits_preserve_results_validate_bulk_and_adopt_runs() {
         Some(parent)
     );
     assert_eq!(store.list_run_tasks(standalone).await.unwrap().len(), 1);
+    // Release a failed child that already published a result. CPU charged
+    // by workers since the last fold belongs in the final edit measurement.
+    sqlx::query("UPDATE run_tasks SET cpu_seconds=1800 WHERE id=$1")
+        .bind(source.id)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO task_worker_cpu_time VALUES($1,'released-worker',1800)")
+        .bind(source.id)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    let result_before = store
+        .get_task_output_snapshots(a, source.id, None, 1)
+        .await
+        .unwrap()
+        .remove(0);
+    let release = json!({"action":"release","run_id":a});
+    let mut edit = serde_json::from_value(release.clone()).unwrap();
+    let preview = store
+        .preview_campaign_edit(parent, task.id, &edit)
+        .await
+        .unwrap();
+    assert_eq!(preview["source"]["produced_samples"], 2);
+    edit = serde_json::from_value(confirm(release, preview, "release-a")).unwrap();
+    let receipt = store
+        .apply_campaign_edit(parent, task.id, edit.clone())
+        .await
+        .unwrap();
+    store.maintain_campaign_controls().await.unwrap();
+    assert_eq!(
+        store
+            .apply_campaign_edit(parent, task.id, edit)
+            .await
+            .unwrap(),
+        receipt
+    );
+    let released = store.get_run_progress(a).await.unwrap().unwrap();
+    assert!(
+        released.parent_run_id.is_none()
+            && released.parent_task_id.is_none()
+            && released.spawn_kind.is_none()
+            && released.spawn_label.is_none()
+    );
+    assert_eq!(
+        store.load_run_task(source.id).await.unwrap().unwrap().state,
+        RunTaskState::Failed
+    );
+    assert_eq!(
+        store
+            .get_task_output_snapshots(a, source.id, None, 1)
+            .await
+            .unwrap()
+            .remove(0)
+            .persisted_output,
+        result_before.persisted_output
+    );
+    assert_eq!(
+        store.campaign_sample_allowance(a, source.id).await.unwrap(),
+        None
+    );
+    let grants = store.allocate_campaign_samples(task.id, &[]).await.unwrap();
+    assert!(!grants.contains_key(&a));
+    let released_work = store
+        .campaign_children_editor(parent, task.id)
+        .await
+        .unwrap()["operations"][0]
+        .clone();
+    assert_eq!(released_work["state"], "completed");
+    assert_eq!(
+        released_work["removed_work"],
+        json!({"produced_samples":2,"completed_samples":2,"cpu_seconds":3600})
+    );
+    assert_eq!(released_work["standalone"], true);
+    let parent_task = store.load_run_task(task.id).await.unwrap().unwrap();
+    IntegrationCampaignRunner::new(store.clone(), parent, parent_task)
+        .tick()
+        .await
+        .unwrap();
+    let parent_task = store.load_run_task(task.id).await.unwrap().unwrap();
+    assert_eq!(
+        parent_task
+            .controller_output
+            .as_ref()
+            .unwrap()
+            .integration_campaign()
+            .unwrap()
+            .total_samples,
+        0
+    );
+    assert!(
+        !gammaboard::api::runs::export_run_definition(&store, parent)
+            .await
+            .unwrap()
+            .contains("name = \"A\"")
+    );
+    // Work accrued while standalone is counted once on readoption.
+    sqlx::query("UPDATE run_tasks SET nr_produced_samples=5,nr_completed_samples=4 WHERE id=$1")
+        .bind(source.id)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    let readopt = json!({"action":"adopt","run_id":a,"label":"A2","coefficient":-0.5});
+    let preview = store
+        .preview_campaign_edit(
+            parent,
+            task.id,
+            &serde_json::from_value(readopt.clone()).unwrap(),
+        )
+        .await
+        .unwrap();
+    let edit = serde_json::from_value(confirm(readopt, preview, "readopt-a")).unwrap();
+    store
+        .apply_campaign_edit(parent, task.id, edit)
+        .await
+        .unwrap();
+    store.maintain_campaign_controls().await.unwrap();
+    assert_eq!(
+        store.allocate_campaign_samples(task.id, &[]).await.unwrap()[&a],
+        5
+    );
     let delete = json!({"action":"delete","run_id":a});
     let mut edit = serde_json::from_value(delete.clone()).unwrap();
     let preview = store
@@ -5132,7 +5183,29 @@ async fn campaign_live_edits_preserve_results_validate_bulk_and_adopt_runs() {
         .unwrap();
     store.maintain_campaign_controls().await.unwrap();
     assert!(store.get_run_progress(a).await.unwrap().is_none());
-    assert_eq!(store.campaign_removed_samples(task.id).await.unwrap(), 2);
+    let history = store
+        .campaign_children_editor(parent, task.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        history["operations"][0]["removed_work"],
+        json!({"produced_samples":5,"completed_samples":4,"cpu_seconds":3600})
+    );
+    assert_eq!(
+        history["operations"][2]["removed_work"],
+        released_work["removed_work"]
+    );
+    assert_eq!(
+        store
+            .allocate_campaign_samples(task.id, &[(b, 10000)])
+            .await
+            .unwrap()[&b],
+        10000
+    );
+    assert_eq!(
+        store.list_run_tasks(parent).await.unwrap()[0].nr_completed_samples_including_children,
+        0
+    );
     IntegrationCampaignRunner::new(
         store.clone(),
         parent,
@@ -5150,7 +5223,93 @@ async fn campaign_live_edits_preserve_results_validate_bulk_and_adopt_runs() {
         2,
         "deleted child must not be recreated"
     );
+    // Two previews can be valid before either removal finishes. An active
+    // child holds its membership until the sampler acknowledges and exits.
+    sqlx::query("UPDATE nodes SET desired_run_id=$1,active_run_id=$1,desired_role='sampler_aggregator',active_role='sampler_aggregator' WHERE name='adopting-sampler'")
+        .bind(standalone).execute(store.pool()).await.unwrap();
+    for (action, child, key) in [
+        ("release", standalone, "release-active"),
+        ("delete", b, "delete-last"),
+    ] {
+        let request = json!({"action":action,"run_id":child});
+        let checked = store
+            .preview_campaign_edit(
+                parent,
+                task.id,
+                &serde_json::from_value(request.clone()).unwrap(),
+            )
+            .await
+            .unwrap();
+        store
+            .apply_campaign_edit(
+                parent,
+                task.id,
+                serde_json::from_value(confirm(request, checked, key)).unwrap(),
+            )
+            .await
+            .unwrap();
+    }
+    let drain = store.run_drain_revision(standalone).await.unwrap().unwrap();
+    assert!(
+        !sqlx::query_scalar::<_, bool>(
+            "SELECT acknowledged FROM run_drain_requests WHERE run_id=$1"
+        )
+        .bind(standalone)
+        .fetch_one(store.pool())
+        .await
+        .unwrap()
+    );
+    store
+        .acknowledge_run_drain(standalone, drain)
+        .await
+        .unwrap();
+    // Both edits are ready in request order once the assigned worker exits.
+    sqlx::query(
+        "UPDATE nodes SET active_run_id=NULL,active_role=NULL WHERE name='adopting-sampler'",
+    )
+    .execute(store.pool())
+    .await
+    .unwrap();
+    store.maintain_campaign_controls().await.unwrap();
+    assert!(
+        store
+            .get_run_progress(standalone)
+            .await
+            .unwrap()
+            .unwrap()
+            .parent_run_id
+            .is_none()
+    );
+    assert_eq!(
+        store
+            .get_child_run_ids_for_task(parent, task.id, "integration_campaign")
+            .await
+            .unwrap(),
+        vec![("B".into(), b)]
+    );
+    let history = store
+        .campaign_children_editor(parent, task.id)
+        .await
+        .unwrap();
+    assert_eq!(history["operations"][0]["state"], "failed");
+    assert!(
+        history["operations"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("last child")
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, Option<i32>>(
+            "SELECT pool_run_id FROM nodes WHERE name='adopting-sampler'"
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap(),
+        Some(parent)
+    );
     store.remove_run(parent).await.unwrap();
+    assert!(store.get_run_progress(standalone).await.unwrap().is_some());
+    store.remove_run(standalone).await.unwrap();
 }
 
 /// Model JSON.parse/JSON.stringify for integer-valued numbers in these fixtures.

@@ -1,0 +1,5 @@
+Working directory: /shared/codex-2/nfink/gammaboard
+Card: (bundled gg -> HHH example)
+State folder: /tmp/gammaboard-preparation-check.xJgErz/state
+Command: run generate
+Card and command syntax checked; no commands executed.

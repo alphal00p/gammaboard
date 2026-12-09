@@ -94,10 +94,10 @@ async fn dispatch_async(cli: Cli) -> Result<()> {
 
         _ => {}
     }
-    let legacy_runtime =
+    let explicit_runtime =
         cli.runtime_config != std::path::Path::new("runtime.toml") || cli.database_url.is_some();
     let selected = cli.instance.or_else(|| {
-        (!legacy_runtime && PathBuf::from("gammaboard.toml").is_file())
+        (!explicit_runtime && PathBuf::from("gammaboard.toml").is_file())
             .then(|| PathBuf::from("gammaboard.toml"))
     });
     let mut instance = selected

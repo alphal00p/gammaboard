@@ -1,40 +1,11 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::core::{AccumulatorConfig, EngineError};
+use crate::core::EngineError;
 use crate::evaluation::{Batch, Evaluator};
 use crate::process_runtime::{build_process_worker_command, default_process_args};
 use crate::process_worker::{PROCESS_PROTOCOL, ProcessWorker};
 use crate::utils::domain::Domain;
-
-/// The callback's output contract, independent of the task's storage policy.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum ProcessOutput {
-    Values {
-        #[serde(default = "default_components")]
-        components: Vec<String>,
-    },
-    Gammaloop {
-        #[serde(default)]
-        training_projection: super::gammaloop::TrainingProjection,
-    },
-}
-impl Default for ProcessOutput {
-    fn default() -> Self {
-        Self::Values {
-            components: default_components(),
-        }
-    }
-}
-impl ProcessOutput {
-    fn components(&self) -> &[String] {
-        match self {
-            Self::Values { components } => components,
-            Self::Gammaloop { .. } => &[],
-        }
-    }
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -44,27 +15,10 @@ pub struct ProcessEvaluatorParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub domain: Option<Domain>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub output: Option<ProcessOutput>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub descriptor: Option<crate::EvaluatorDescriptor>,
 }
 
 impl ProcessEvaluatorParams {
-    pub(crate) fn legacy_descriptor(&self) -> crate::EvaluatorDescriptor {
-        let domain = self.domain.clone().unwrap_or_else(|| Domain::continuous(0));
-        match self.output.clone().unwrap_or_default() {
-            ProcessOutput::Values { components } => {
-                crate::EvaluatorDescriptor::values(domain, components)
-            }
-            ProcessOutput::Gammaloop {
-                training_projection,
-            } => {
-                let mut d = crate::EvaluatorDescriptor::complex(domain, training_projection);
-                d.observables = true;
-                d
-            }
-        }
-    }
     pub(crate) fn resolve_descriptor(&self) -> Result<crate::EvaluatorDescriptor, EngineError> {
         if let Some(descriptor) = &self.descriptor {
             descriptor.validate()?;
@@ -79,11 +33,6 @@ impl ProcessEvaluatorParams {
             }
             return Ok(descriptor.clone());
         }
-        if self.domain.is_some() && self.output.is_some() {
-            let d = self.legacy_descriptor();
-            d.validate()?;
-            return Ok(d);
-        }
         Ok(ProcessEvaluator::from_params(self.clone())?.descriptor())
     }
 }
@@ -95,11 +44,6 @@ pub struct ProcessEvaluator {
 impl ProcessEvaluator {
     pub fn from_params(params: ProcessEvaluatorParams) -> Result<Self, EngineError> {
         params.process.validate()?;
-        if let Some(ProcessOutput::Values { components }) = &params.output {
-            AccumulatorConfig::vector(components.clone(), crate::TrainingProjection::Norm)
-                .validate()
-                .map_err(EngineError::build)?;
-        }
         Ok(Self {
             worker: ProcessRuntimeWorker::spawn(&params)?,
         })
@@ -135,126 +79,30 @@ impl Evaluator for ProcessEvaluator {
         emit: &mut dyn FnMut(crate::SampleOutput) -> Result<(), EngineError>,
     ) -> Result<(), EngineError> {
         request.validate(&self.descriptor())?;
-        if self.worker.modern {
-            let inputs = pack_eval_inputs(batch, &self.worker.domain);
-            let mut params = serde_json::json!({"nr_samples":batch.len(),"outputs":request,"encoding":self.worker.encoding});
-            add_required_offsets(&mut params, &inputs);
-            let (response, binary) = self
-                .worker
-                .process
-                .request_typed_with_binary::<crate::evaluation::wire::EvaluationResponse>(
-                    "evaluate",
-                    params,
-                    &inputs.binary,
-                )
-                .map_err(EngineError::eval)?;
-            return self
-                .worker
-                .decoder
-                .decode(response, &binary, batch.len(), request, emit);
+        let mut inputs = pack_eval_inputs(batch, &self.worker.domain);
+        let mut params = serde_json::json!({"nr_samples":batch.len(),"outputs":request,"encoding":self.worker.encoding});
+        add_required_offsets(&mut params, &inputs);
+        if request.observables {
+            params["observable_weights"] = serde_json::json!(true);
+            inputs.binary.extend(
+                batch
+                    .points()
+                    .iter()
+                    .flat_map(|point| point.total_weight().to_le_bytes()),
+            );
         }
-        let full = match &self.worker.output {
-            ProcessOutput::Values { components } => components.clone(),
-            ProcessOutput::Gammaloop { .. } => vec!["real".into(), "imag".into()],
-        };
-        let indices = request
-            .components
-            .iter()
-            .map(|c| full.iter().position(|v| v == c).unwrap())
-            .collect::<Vec<_>>();
-        self.legacy_samples(batch, &full, &mut |mut sample| {
-            sample.values = indices.iter().map(|i| sample.values[*i]).collect();
-            #[cfg(feature = "gammaloop")]
-            if !request.observables {
-                sample.observables = None;
-            }
-            request.validate_sample(&sample)?;
-            emit(sample)
-        })
-    }
-}
-
-impl ProcessEvaluator {
-    fn legacy_values(
-        &mut self,
-        batch: &Batch,
-        components: &[String],
-    ) -> Result<Vec<f64>, EngineError> {
-        if !matches!(&self.worker.output, ProcessOutput::Values { .. })
-            || self.worker.output.components() != components
-        {
-            return Err(EngineError::invalid_input(
-                "requested components must match the process evaluator output",
-            ));
-        }
+        let (response, binary) = self
+            .worker
+            .process
+            .request_typed_with_binary::<crate::evaluation::wire::EvaluationResponse>(
+                "evaluate",
+                params,
+                &inputs.binary,
+            )
+            .map_err(EngineError::eval)?;
         self.worker
-            .eval_batch(&pack_eval_inputs(batch, &self.worker.domain), batch.len())
-    }
-
-    fn legacy_samples(
-        &mut self,
-        batch: &Batch,
-        components: &[String],
-        emit: &mut dyn FnMut(crate::evaluation::SampleOutput) -> Result<(), EngineError>,
-    ) -> Result<(), EngineError> {
-        if matches!(self.worker.output, ProcessOutput::Gammaloop { .. }) {
-            if components != ["real", "imag"] {
-                return Err(EngineError::invalid_input(
-                    "observable output requires real/imag components",
-                ));
-            }
-            #[cfg(feature = "gammaloop")]
-            {
-                let inputs = pack_eval_inputs(batch, &self.worker.domain);
-                let mut params =
-                    serde_json::json!({"nr_samples":batch.len(), "components":components});
-                add_required_offsets(&mut params, &inputs);
-                if self.worker.binary_observables {
-                    params["observable_encoding"] =
-                        serde_json::json!(crate::evaluation::observable_wire::ENCODING);
-                }
-                let (response, binary) = self
-                    .worker
-                    .process
-                    .request_typed_with_binary::<crate::evaluation::observable_wire::ObservableResponse>("eval_batch", params, &inputs.binary)
-                    .map_err(EngineError::eval)?;
-                if self.worker.binary_observables {
-                    return self.worker.observable_decoder.decode(
-                        response,
-                        &binary,
-                        batch.len(),
-                        emit,
-                    );
-                }
-                if response.observable_encoding.is_some() || response.observable_schema.is_some() {
-                    return Err(EngineError::eval("unnegotiated observable encoding"));
-                }
-                let values = unpack_f64_le(&binary, "observable values")?;
-                let bundles = response
-                    .observables
-                    .ok_or_else(|| EngineError::eval("missing per-sample observables"))?;
-                if bundles.len() != batch.len() || values.len() != 2 * batch.len() {
-                    return Err(EngineError::eval(
-                        "observable result count must match input samples",
-                    ));
-                }
-                for (bundle, row) in bundles.into_iter().zip(values.as_chunks::<2>().0.iter()) {
-                    let mut output = crate::evaluation::SampleOutput::values(row.to_vec());
-                    output.observables = Some(bundle);
-                    emit(output)?;
-                }
-                return Ok(());
-            }
-            #[cfg(not(feature = "gammaloop"))]
-            return Err(EngineError::eval(
-                "observable output requires the gammaloop feature",
-            ));
-        }
-        let values = self.legacy_values(batch, components)?;
-        for row in values.chunks_exact(components.len()) {
-            emit(crate::evaluation::SampleOutput::values(row.to_vec()))?;
-        }
-        Ok(())
+            .decoder
+            .decode(response, &binary, batch.len(), request, emit)
     }
 }
 
@@ -311,22 +159,6 @@ fn pack_eval_inputs(batch: &Batch, domain: &Domain) -> PackedEvalInputs {
     }
 }
 
-/// Decode a little-endian `f64` binary block into a `Vec<f64>`.
-fn unpack_f64_le(bytes: &[u8], what: &str) -> Result<Vec<f64>, EngineError> {
-    if !bytes.len().is_multiple_of(8) {
-        return Err(EngineError::eval(format!(
-            "process worker {what} binary block length {} is not a multiple of 8",
-            bytes.len()
-        )));
-    }
-    Ok(bytes
-        .as_chunks::<8>()
-        .0
-        .iter()
-        .map(|chunk| f64::from_le_bytes(*chunk))
-        .collect())
-}
-
 fn add_required_offsets(params: &mut Value, inputs: &PackedEvalInputs) {
     if let Some(offsets) = &inputs.xs_discrete_offsets {
         params["xs_discrete_offsets"] = serde_json::json!(offsets);
@@ -339,16 +171,10 @@ fn add_required_offsets(params: &mut Value, inputs: &PackedEvalInputs) {
 struct ProcessRuntimeWorker {
     process: ProcessWorker,
     domain: Domain,
-    output: ProcessOutput,
     metadata: Value,
     descriptor: crate::EvaluatorDescriptor,
-    modern: bool,
     encoding: String,
     decoder: crate::evaluation::wire::Decoder,
-    #[cfg(feature = "gammaloop")]
-    binary_observables: bool,
-    #[cfg(feature = "gammaloop")]
-    observable_decoder: crate::evaluation::observable_wire::Decoder,
 }
 
 impl ProcessRuntimeWorker {
@@ -358,134 +184,63 @@ impl ProcessRuntimeWorker {
             params.process.cwd.as_deref(),
             "evaluator",
         )?;
-        let process = ProcessWorker::spawn(
+        let mut process = ProcessWorker::spawn(
             &mut command,
             "process evaluator",
             params.process.shutdown_grace_seconds,
         )?;
-        let mut worker = Self {
-            process,
-            domain: params
-                .domain
-                .clone()
-                .unwrap_or_else(|| Domain::continuous(0)),
-            output: params.output.clone().unwrap_or_default(),
-            metadata: default_process_args(),
-            descriptor: params.legacy_descriptor(),
-            modern: false,
-            encoding: "json".into(),
-            decoder: Default::default(),
-            #[cfg(feature = "gammaloop")]
-            binary_observables: false,
-            #[cfg(feature = "gammaloop")]
-            observable_decoder: Default::default(),
-        };
-        worker.send_init(params)?;
-        Ok(worker)
-    }
-
-    fn send_init(&mut self, params: &ProcessEvaluatorParams) -> Result<(), EngineError> {
-        let init_params = serde_json::json!({
-            "protocol": PROCESS_PROTOCOL, "role": "evaluator", "output": self.output,
-            "domain": params.domain, "args": params.process.args,
-        });
-        let response = self
-            .process
-            .request("initialize", init_params)
-            .map_err(EngineError::build)?;
-        #[cfg(feature = "gammaloop")]
-        {
-            self.binary_observables = matches!(self.output, ProcessOutput::Gammaloop { .. })
-                && response
-                    .get("observable_encodings")
-                    .and_then(Value::as_array)
-                    .is_some_and(|encodings| {
-                        encodings.iter().any(|e| {
-                            e.as_str() == Some(crate::evaluation::observable_wire::ENCODING)
-                        })
-                    });
+        let response = process.request("initialize", serde_json::json!({
+            "protocol":PROCESS_PROTOCOL,"role":"evaluator","domain":params.domain,"args":params.process.args
+        })).map_err(EngineError::build)?;
+        let protocol = response.get("evaluation_protocol").and_then(Value::as_str);
+        if protocol != Some(crate::evaluation::contract::EVALUATION_PROTOCOL) {
+            return Err(EngineError::build(format!(
+                "unsupported or missing evaluation contract {protocol:?}; expected {}",
+                crate::evaluation::contract::EVALUATION_PROTOCOL
+            )));
         }
-        if let Some(protocol) = response.get("evaluation_protocol").and_then(Value::as_str) {
-            if protocol != crate::evaluation::contract::EVALUATION_PROTOCOL {
-                return Err(EngineError::build("unsupported evaluation contract"));
-            }
-            self.modern = true;
-            self.descriptor = serde_json::from_value(
-                response
-                    .get("descriptor")
-                    .cloned()
-                    .ok_or_else(|| EngineError::build("missing evaluator descriptor"))?,
-            )
-            .map_err(|e| EngineError::build(e.to_string()))?;
-            self.descriptor.validate()?;
-            if let Some(domain) = &params.domain
-                && domain != &self.descriptor.domain
-            {
-                return Err(EngineError::build(
-                    "configured domain differs from discovered domain",
-                ));
-            }
-            if let Some(ProcessOutput::Gammaloop {
-                training_projection,
-            }) = &params.output
-            {
-                self.descriptor.scalar_projection = Some(*training_projection);
-            }
-            self.encoding = if response
-                .get("evaluation_encodings")
-                .and_then(Value::as_array)
-                .is_some_and(|v| {
-                    v.iter()
-                        .any(|v| v.as_str() == Some(crate::evaluation::wire::ENCODING))
-                }) {
-                crate::evaluation::wire::ENCODING.into()
-            } else {
-                "json".into()
-            };
-            self.domain = self.descriptor.domain.clone();
-            self.decoder = crate::evaluation::wire::Decoder::with_schema(
-                self.descriptor.observable_schema.clone(),
-            );
-        } else if params.domain.is_none() {
+        let descriptor: crate::EvaluatorDescriptor = serde_json::from_value(
+            response
+                .get("descriptor")
+                .cloned()
+                .ok_or_else(|| EngineError::build("missing evaluator descriptor"))?,
+        )
+        .map_err(|e| EngineError::build(e.to_string()))?;
+        descriptor.validate()?;
+        if params
+            .domain
+            .as_ref()
+            .is_some_and(|d| d != &descriptor.domain)
+        {
             return Err(EngineError::build(
-                "legacy evaluator requires an explicit domain",
+                "configured domain differs from discovered domain",
             ));
         }
-        if let Some(expected) = &params.descriptor
-            && expected != &self.descriptor
-        {
+        if params.descriptor.as_ref().is_some_and(|d| d != &descriptor) {
             return Err(EngineError::build(
                 "worker descriptor differs from configured descriptor",
             ));
         }
-        self.metadata = Self::expect_ack(response).map_err(EngineError::build)?;
-        Ok(())
-    }
-
-    fn eval_batch(
-        &mut self,
-        inputs: &PackedEvalInputs,
-        nr_samples: usize,
-    ) -> Result<Vec<f64>, EngineError> {
-        let mut params = serde_json::json!({
-            "nr_samples": nr_samples,
-            "components": self.output.components(),
-        });
-        add_required_offsets(&mut params, inputs);
-        let (_result, response_binary) = self
-            .process
-            .request_with_binary("eval_batch", params, &inputs.binary)
-            .map_err(EngineError::eval)?;
-        let values = unpack_f64_le(&response_binary, "values")?;
-        let expected_len = nr_samples.saturating_mul(self.output.components().len());
-        if values.len() != expected_len {
-            return Err(EngineError::eval(format!(
-                "process evaluator output size mismatch: expected {}, got {}",
-                expected_len,
-                values.len()
-            )));
-        }
-        Ok(values)
+        let encodings = response
+            .get("evaluation_encodings")
+            .and_then(Value::as_array)
+            .ok_or_else(|| EngineError::build("missing evaluation encodings"))?;
+        let encoding = [crate::evaluation::wire::ENCODING, "json"]
+            .into_iter()
+            .find(|e| encodings.iter().any(|v| v.as_str() == Some(e)))
+            .ok_or_else(|| EngineError::build("no supported evaluation encoding"))?
+            .to_string();
+        let decoder =
+            crate::evaluation::wire::Decoder::with_schema(descriptor.observable_schema.clone());
+        let metadata = Self::expect_ack(response).map_err(EngineError::build)?;
+        Ok(Self {
+            process,
+            domain: descriptor.domain.clone(),
+            metadata,
+            descriptor,
+            encoding,
+            decoder,
+        })
     }
 
     fn expect_ack(response: Value) -> Result<Value, String> {
@@ -499,10 +254,6 @@ impl ProcessRuntimeWorker {
     }
 }
 
-fn default_components() -> Vec<String> {
-    vec!["value".to_string()]
-}
-
 #[cfg(test)]
 mod tests {
     use super::{ProcessEvaluatorParams, ProcessRuntimeWorker};
@@ -511,7 +262,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn eval_input_pack_and_value_unpack_roundtrip() {
+    fn eval_input_pack_preserves_fixed_width_coordinates() {
         let batch = Batch::new(vec![
             Point::new(vec![0.5, 1.5], vec![0, 1], 1.0),
             Point::new(vec![2.5, 3.5], vec![2, 3], 1.0),
@@ -525,11 +276,6 @@ mod tests {
         assert_eq!(&packed[0..8], &0_i64.to_le_bytes());
         assert_eq!(&packed[24..32], &3_i64.to_le_bytes());
         assert_eq!(&packed[32..40], &0.5_f64.to_le_bytes());
-
-        let values = vec![1.0_f64, -2.0, 3.25];
-        let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-        assert_eq!(super::unpack_f64_le(&bytes, "values").unwrap(), values);
-        assert!(super::unpack_f64_le(&[0_u8; 7], "values").is_err());
     }
 
     #[test]
@@ -590,10 +336,19 @@ args = { scale = 1.0 }
             Some(vec![2, 3])
         );
         assert!(
-            params.output.is_none(),
-            "omitted output selects descriptor discovery"
+            params.descriptor.is_none(),
+            "omitted descriptor selects discovery"
         );
         assert!(params.process.args.is_object());
+    }
+
+    #[test]
+    fn process_evaluator_rejects_fixed_output_configuration() {
+        let error = serde_json::from_value::<ProcessEvaluatorParams>(json!({
+            "command":["worker"], "output":{"kind":"values","components":["value"]}
+        }))
+        .unwrap_err();
+        assert!(error.to_string().contains("output"));
     }
 
     #[test]

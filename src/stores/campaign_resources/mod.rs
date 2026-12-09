@@ -7,13 +7,14 @@ use sqlx::{PgConnection, PgPool};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) mod diagnostics;
+pub(crate) mod observables;
 pub(crate) mod performance;
-mod recent;
+pub(crate) mod recent;
 pub(crate) mod results;
 pub(crate) mod source;
 
 pub(crate) use super::performance::{decode, encode};
-const VERSION: i32 = 4;
+const VERSION: i32 = 9;
 const ROOT: i16 = 8; // Sixteen-way tree over nonnegative 32-bit run IDs.
 
 #[derive(Clone, sqlx::FromRow)]
@@ -221,8 +222,35 @@ async fn save(
     if rows.is_empty() {
         return Ok(());
     }
-    sqlx::query("INSERT INTO campaign_resource_nodes(task_id,kind,level,bucket,payload) SELECT $1,$2,$3,bucket,payload FROM jsonb_to_recordset($4) r(bucket bigint,payload jsonb) ON CONFLICT(task_id,kind,level,bucket) DO UPDATE SET payload=EXCLUDED.payload")
-        .bind(task).bind(kind).bind(level).bind(json!(rows)).execute(conn).await?;
+    let mut start = 0;
+    while start < rows.len() {
+        let mut end = start;
+        let mut bytes = 0;
+        while end < rows.len() && end - start < 64 {
+            let size = serde_json::to_vec(&rows[end])
+                .map_err(|e| sqlx::Error::Protocol(e.to_string()))?
+                .len();
+            if end > start && bytes + size > 8 * 1024 * 1024 {
+                break;
+            }
+            bytes += size;
+            end += 1;
+        }
+        let mut query = sqlx::QueryBuilder::<sqlx::Postgres>::new(
+            "INSERT INTO campaign_resource_nodes(task_id,kind,level,bucket,payload) ",
+        );
+        query.push_values(&rows[start..end], |mut row, value| {
+            row.push_bind(task)
+                .push_bind(kind)
+                .push_bind(level)
+                .push_bind(value["bucket"].as_i64().expect("internal bucket"))
+                .push_bind(&value["payload"]);
+        });
+        query
+            .push(" ON CONFLICT(task_id,kind,level,bucket) DO UPDATE SET payload=EXCLUDED.payload");
+        query.build().execute(&mut *conn).await?;
+        start = end;
+    }
     Ok(())
 }
 

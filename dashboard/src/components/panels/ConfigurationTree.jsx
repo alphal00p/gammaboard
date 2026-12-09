@@ -1,6 +1,6 @@
-import { Box, Typography } from "@mui/material";
+import { Box } from "@mui/material";
 import DisclosureField from "../common/DisclosureField";
-import { formatF64Full } from "../../utils/formatters";
+import FieldDetails, { hasNumericPrecision } from "../common/FieldDetails";
 
 const isBranch = (value) => value != null && typeof value === "object";
 const leafText = (value) => value == null ? "none" : typeof value === "string" ? value || '""' : String(value);
@@ -14,8 +14,7 @@ function ConfigNode({ label, value, depth, path }) {
   const details = branch && entries.length ? <>
     {entries.map(([key, child]) => <ConfigNode key={key} path={[...path, key]}
       label={Array.isArray(value) ? `[${key}]` : key} value={child} depth={depth + 1} />)}
-  </> : typeof value === "number" && !Number.isInteger(value)
-    ? <Typography component="pre">{formatF64Full(value)}</Typography> : null;
+  </> : hasNumericPrecision(value) ? <FieldDetails value={value} /> : null;
   return <Box data-config-path={JSON.stringify(path)}>
     <DisclosureField label={label} value={branch ? branchText(value) : leafText(value)} indent={depth}
       defaultOpen={branch && depth === 0} sx={{ borderBottom: 1, borderColor: "divider" }}>

@@ -151,7 +151,7 @@ pub trait Evaluator: Send {
         }
         Ok(values)
     }
-    /// Compatibility convenience for consumers wanting all available channels.
+    /// Convenience collector for consumers wanting all available channels.
     fn eval_samples(
         &mut self,
         batch: &Batch,

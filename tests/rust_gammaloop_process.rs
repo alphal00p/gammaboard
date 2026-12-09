@@ -6,7 +6,7 @@ use gammaboard::{
 use serde_json::{Value, json};
 use std::{env, fs, process::Command};
 
-fn setup(output: Value) -> anyhow::Result<(EvaluatorConfig, Value, Domain)> {
+fn setup() -> anyhow::Result<(EvaluatorConfig, Value, Domain)> {
     let binary = env::var("GAMMABOARD_TEST_GAMMALOOP_PROCESS")?;
     let args_file = env::var("GAMMABOARD_TEST_GAMMALOOP_ARGS")?;
     let args: Value = serde_json::from_slice(&fs::read(&args_file)?)?;
@@ -23,7 +23,7 @@ fn setup(output: Value) -> anyhow::Result<(EvaluatorConfig, Value, Domain)> {
     let domain: Domain = serde_json::from_value(description["domain"].clone())?;
     let config = serde_json::from_value(json!({
         "kind":"process_evaluator", "command":[binary], "domain":domain,
-        "output":output, "args":args,
+        "args":args,
     }))?;
     Ok((config, args, domain))
 }
@@ -72,7 +72,7 @@ fn validate_card(source: &str, evaluator: &EvaluatorConfig) -> anyhow::Result<()
 #[ignore = "requires GAMMABOARD_TEST_GAMMALOOP_PROCESS and GAMMABOARD_TEST_GAMMALOOP_ARGS"]
 fn values_roundtrip() -> anyhow::Result<()> {
     let components = vec!["real".into(), "imag".into()];
-    let (config, _, domain) = setup(json!({"kind":"values", "components":components}))?;
+    let (config, _, domain) = setup()?;
     validate_card(
         include_str!("../process_api/examples/rust_gammaloop/run.toml"),
         &config,
@@ -138,7 +138,7 @@ fn values_roundtrip() -> anyhow::Result<()> {
 #[test]
 #[ignore = "requires GAMMABOARD_TEST_GAMMALOOP_PROCESS and GAMMABOARD_TEST_GAMMALOOP_ARGS"]
 fn native_and_process_agree() -> anyhow::Result<()> {
-    let (config, args, domain) = setup(json!({"kind":"values", "components":["real","imag"]}))?;
+    let (config, args, domain) = setup()?;
     let native_config = EvaluatorConfig::Gammaloop {
         params: serde_json::from_value(args)?,
     };
@@ -157,8 +157,7 @@ fn native_and_process_agree() -> anyhow::Result<()> {
     );
     drop(process);
 
-    let mut config = serde_json::to_value(config)?;
-    config["output"] = json!({"kind":"values","components":["value"]});
+    let config = serde_json::to_value(config)?;
     let mut scalar = serde_json::from_value::<EvaluatorConfig>(config.clone())?.build()?;
     assert_eq!(
         native.eval_values(&batch, &["value".into()])?,
@@ -166,7 +165,6 @@ fn native_and_process_agree() -> anyhow::Result<()> {
     );
     drop(scalar);
 
-    config["output"] = json!({"kind":"gammaloop", "training_projection":"abs"});
     for format in ["binary", "json"] {
         let mut selected = config.clone();
         selected["command"]
@@ -182,7 +180,9 @@ fn native_and_process_agree() -> anyhow::Result<()> {
         native.eval_samples(&batch, &components, &mut |sample| {
             expected.push((
                 sample.values,
-                serde_json::to_value(sample.observables).unwrap(),
+                sample
+                    .observable_sample
+                    .map(|contribution| contribution.sample),
             ));
             Ok(())
         })?;
@@ -190,13 +190,15 @@ fn native_and_process_agree() -> anyhow::Result<()> {
         process.eval_samples(&batch, &components, &mut |sample| {
             actual.push((
                 sample.values,
-                serde_json::to_value(sample.observables).unwrap(),
+                sample
+                    .observable_sample
+                    .map(|contribution| contribution.sample),
             ));
             Ok(())
         })?;
         assert_eq!(expected, actual);
 
-        // The host reduces unweighted bundles and applies outer weights exactly once.
+        // Sparse contributions already include the outer weight; the host only reduces them.
         let options = EvalBatchOptions::default();
         let expected = native.eval_batch(&batch, &AccumulatorConfig::Gammaloop, options)?;
         let actual = process.eval_batch(&batch, &AccumulatorConfig::Gammaloop, options)?;
@@ -208,8 +210,8 @@ fn native_and_process_agree() -> anyhow::Result<()> {
             panic!("observable accumulators");
         };
         assert_eq!(
-            serde_json::to_value(expected.bundle)?,
-            serde_json::to_value(actual.bundle)?
+            serde_json::to_value(expected.snapshot_bundle()?)?,
+            serde_json::to_value(actual.snapshot_bundle()?)?
         );
     }
     Ok(())
@@ -219,10 +221,9 @@ fn native_and_process_agree() -> anyhow::Result<()> {
 #[test]
 #[ignore = "requires GAMMABOARD_TEST_GAMMALOOP_PROCESS and GAMMABOARD_TEST_GAMMALOOP_ARGS"]
 fn discovered_contract_supports_mixed_requests_and_full_details() -> anyhow::Result<()> {
-    let (config, args, domain) = setup(json!({"kind":"values","components":["real","imag"]}))?;
+    let (config, args, domain) = setup()?;
     let mut value = serde_json::to_value(config)?;
     value.as_object_mut().unwrap().remove("domain");
-    value.as_object_mut().unwrap().remove("output");
     let mut config: EvaluatorConfig = serde_json::from_value(value)?;
     let descriptor = config.discover()?;
     assert_eq!(descriptor.domain, domain);
@@ -256,7 +257,12 @@ fn discovered_contract_supports_mixed_requests_and_full_details() -> anyhow::Res
                 |evaluator: &mut dyn gammaboard::Evaluator| -> anyhow::Result<Vec<Value>> {
                     let mut rows = Vec::new();
                     gammaboard::evaluate_requested(evaluator, &batch, &request, &mut |sample| {
+                        let definition =
+                            sample.observable_sample.as_ref().map(|s| s.definition.id());
                         let mut row = serde_json::to_value(sample).unwrap();
+                        if let Some(id) = definition {
+                            row["observable_sample"]["definition"] = json!(id);
+                        }
                         if diagnostics {
                             let d = row["diagnostics"].as_object_mut().unwrap();
                             assert_eq!(d["count_total"], 1);
@@ -275,6 +281,146 @@ fn discovered_contract_supports_mixed_requests_and_full_details() -> anyhow::Res
                 };
             assert_eq!(collect(native.as_mut())?, collect(process.as_mut())?);
         }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "symbolica")]
+#[test]
+#[ignore = "requires GAMMABOARD_TEST_GAMMALOOP_PROCESS and GAMMABOARD_TEST_GAMMALOOP_ARGS"]
+fn standalone_observable_host_preserves_sparse_statistics() -> anyhow::Result<()> {
+    // This also runs with only `symbolica`: the host must not need GammaLoop.
+    let (config, _, domain) = setup()?;
+    let batch = batch(&domain);
+    let mut reference = None;
+    for format in ["binary", "json"] {
+        let mut selected = serde_json::to_value(&config)?;
+        selected["command"]
+            .as_array_mut()
+            .unwrap()
+            .extend([json!("--observable-format"), json!(format)]);
+        let mut evaluator = serde_json::from_value::<EvaluatorConfig>(selected)?.build()?;
+        let result = evaluator.eval_batch(
+            &batch,
+            &AccumulatorConfig::Gammaloop,
+            EvalBatchOptions::default(),
+        )?;
+        let gammaboard::AccumulatorState::Gammaloop(state) = result.accumulator else {
+            panic!("observable accumulator")
+        };
+        assert!(
+            state.observable_batch.is_some(),
+            "workers return sparse deltas"
+        );
+        assert!(
+            state.bundle.histograms.is_empty(),
+            "workers do not materialize receivers"
+        );
+        let snapshot = state.snapshot_bundle()?;
+        assert!(
+            !snapshot.histograms.is_empty(),
+            "use a fixture with observables"
+        );
+        assert!(
+            snapshot
+                .histograms
+                .values()
+                .all(|histogram| histogram.sample_count == batch.len())
+        );
+        let mut payload = serde_json::to_value(&snapshot)?;
+        payload["definition"] = json!(snapshot.definition.as_ref().unwrap().id());
+        if let Some(reference) = &reference {
+            assert_eq!(&payload, reference);
+        } else {
+            reference = Some(payload);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "gammaloop")]
+#[tokio::test]
+#[ignore = "requires an isolated PostgreSQL database and the matching GammaLoop process/state"]
+async fn native_and_process_publications_restore_the_same_observables() -> anyhow::Result<()> {
+    use gammaboard::core::{AggregationPublication, AggregationStore, WorkQueueStore};
+    let (process, args, domain) = setup()?;
+    let native = EvaluatorConfig::Gammaloop {
+        params: serde_json::from_value(args)?,
+    };
+    let pool = sqlx::PgPool::connect(&env::var("GAMMABOARD_TEST_DATABASE_URL")?).await?;
+    let store = gammaboard::PgStore::new(pool.clone());
+    let samples = batch(&domain);
+    let mut expected = None;
+    for cfg in [native, process] {
+        let worker = format!("protocol3-{}", uuid::Uuid::new_v4());
+        let run: i32 =
+            sqlx::query_scalar("INSERT INTO runs(name,point_spec) VALUES($1,$2) RETURNING id")
+                .bind(&worker)
+                .bind(json!(domain))
+                .fetch_one(&pool)
+                .await?;
+        let task:i64=sqlx::query_scalar("INSERT INTO run_tasks(run_id,name,sequence_nr,task,task_toml,state) VALUES($1,'sample',0,'{\"kind\":\"sample\",\"stop_condition\":{\"max_samples\":100}}','','active') RETURNING id").bind(run).fetch_one(&pool).await?;
+        sqlx::query("INSERT INTO nodes(name,uuid,lease_expires_at,active_run_id,active_role) VALUES($1,$1,now()+interval '1 hour',$2,'evaluator')").bind(&worker).bind(run).execute(&pool).await?;
+        let batch_id = task * 1000;
+        let packet = gammaboard::LatentBatch::from_batch(&samples)
+            .for_evaluation(AccumulatorConfig::Gammaloop);
+        store
+            .insert_batches(run, task, false, &[batch_id], &[packet])
+            .await?;
+        let claim = store.claim_batch(run, &worker, &worker).await?.unwrap();
+        anyhow::ensure!(claim.batch_id == batch_id);
+        let mut evaluator = cfg.build()?;
+        let result = evaluator.eval_batch(
+            &claim.latent_batch.payload.into_batch()?,
+            &AccumulatorConfig::Gammaloop,
+            EvalBatchOptions {
+                require_training_values: false,
+                stratification: None,
+            },
+        )?;
+        store
+            .submit_batch_results(batch_id, &worker, &worker, &result, 1.)
+            .await?;
+        let fetched = store
+            .fetch_completed_batches(run, task, 1, true, None)
+            .await?
+            .pop()
+            .unwrap();
+        let mut receiver = gammaboard::AccumulatorState::empty_gammaloop();
+        receiver.merge(fetched.result.accumulator)?;
+        store
+            .publish_aggregation(
+                run,
+                task,
+                AggregationPublication {
+                    current: receiver.to_json()?,
+                    output: None,
+                    publish_current: true,
+                },
+                1,
+                1.,
+            )
+            .await?;
+        let restarted = gammaboard::PgStore::new(pool.clone());
+        let restored = gammaboard::AccumulatorState::from_json(
+            &restarted.load_current_accumulator(run).await?.unwrap(),
+        )?;
+        let hist = restored.gammaloop().unwrap().snapshot_bundle()?;
+        hist.validate()?;
+        assert_eq!(hist, receiver.gammaloop().unwrap().snapshot_bundle()?);
+        if let Some(other) = &expected {
+            assert_eq!(&hist, other);
+        } else {
+            expected = Some(hist);
+        }
+        sqlx::query("DELETE FROM nodes WHERE name=$1")
+            .bind(worker)
+            .execute(&pool)
+            .await?;
+        sqlx::query("DELETE FROM runs WHERE id=$1")
+            .bind(run)
+            .execute(&pool)
+            .await?;
     }
     Ok(())
 }

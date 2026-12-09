@@ -1,3 +1,3 @@
-"""Compatibility import; new evaluators use EvaluationBatch."""
+"""Public ObservableBatch alias for EvaluationBatch."""
 
 from .evaluation import EvaluationBatch as ObservableBatch

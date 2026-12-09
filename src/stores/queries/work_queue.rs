@@ -3,6 +3,7 @@ use crate::core::{
     BatchFailOutcome, BatchQueueCounts, EvaluatorPerformanceSnapshot, InsertBatchesMetrics,
     InsertBatchesOutcome, SamplerAggregatorPerformanceSnapshot, StoreError, WorkerRole,
 };
+use crate::database_traffic as traffic;
 use chrono::{DateTime, Utc};
 use sqlx::{PgPool, Postgres, QueryBuilder};
 use std::time::Instant;
@@ -26,14 +27,12 @@ pub(crate) struct EncodedBatchResult {
 
 fn accumulator_payload(
     batch_id: i64,
-    json: Option<String>,
     bytes: Option<Vec<u8>>,
     schema_id: Option<String>,
 ) -> Result<crate::evaluation::accumulator_payload::AccumulatorPayload, sqlx::Error> {
     use crate::evaluation::accumulator_payload::AccumulatorPayload;
-    match (json, bytes) {
-        (Some(json), None) if schema_id.is_none() => Ok(AccumulatorPayload::LegacyJson(json)),
-        (None, Some(bytes)) => Ok(AccumulatorPayload::compact(bytes, schema_id)),
+    match bytes {
+        Some(bytes) => Ok(AccumulatorPayload::compact(bytes, schema_id)),
         _ => Err(sqlx::Error::Protocol(format!(
             "completed batch {batch_id} has invalid accumulator storage"
         ))),
@@ -49,7 +48,7 @@ pub(crate) async fn fetch_completed_window(
     before: i64,
     cached: &[i64],
 ) -> Result<crate::core::CompletedWindow, StoreError> {
-    let rows = sqlx::query_as::<_, (i64, i64, bool, i32, String, Option<Vec<u8>>, Option<String>, Option<Vec<u8>>, Option<String>, Option<DateTime<Utc>>, Option<f64>, Option<String>)>(r#"
+    let rows = sqlx::query_as::<_, (i64, i64, bool, i32, String, Option<Vec<u8>>, Option<Vec<u8>>, Option<String>, Option<DateTime<Utc>>, Option<f64>, Option<String>)>(r#"
         WITH queue_window AS (
             SELECT id,task_id,requires_training_values,batch_size,status,claimed_by_node_uuid
             FROM batches
@@ -57,12 +56,19 @@ pub(crate) async fn fetch_completed_window(
             ORDER BY id LIMIT $5
         )
         SELECT b.id,b.task_id,b.requires_training_values,b.batch_size,b.status,
-               r."values",r.batch_observable::text,r.accumulator_payload,r.accumulator_schema_id,r.completed_at,r.total_eval_time_ms,b.claimed_by_node_uuid
+               r."values",r.accumulator_payload,r.accumulator_schema_id,r.completed_at,r.total_eval_time_ms,b.claimed_by_node_uuid
         FROM queue_window b
         LEFT JOIN batch_results r ON r.batch_id=b.id AND b.status='completed' AND NOT (b.id=ANY($6))
         ORDER BY b.id
     "#).bind(run_id).bind(task_id).bind(after.unwrap_or(0)).bind(before)
-        .bind(limit as i64).bind(cached).fetch_all(pool).await?;
+        .bind(limit as i64).bind(cached).fetch_all(traffic::read(pool)).await?;
+    traffic::bytes(
+        false,
+        traffic::RESULTS,
+        rows.iter()
+            .map(|r| r.5.as_ref().map_or(0, Vec::len) + r.6.as_ref().map_or(0, Vec::len))
+            .sum(),
+    );
     let mut window = crate::core::CompletedWindow::default();
     for (
         batch_id,
@@ -71,7 +77,6 @@ pub(crate) async fn fetch_completed_window(
         batch_size,
         status,
         values,
-        json,
         bytes,
         schema_id,
         completed_at,
@@ -83,7 +88,7 @@ pub(crate) async fn fetch_completed_window(
         if status != "completed" || cached.contains(&batch_id) {
             continue;
         }
-        let accumulator = accumulator_payload(batch_id, json, bytes, schema_id)?;
+        let accumulator = accumulator_payload(batch_id, bytes, schema_id)?;
         let feedback = crate::evaluation::BatchResult::decode_feedback(values.as_deref())
             .map_err(|e| StoreError::store(e.to_string()))?;
         window.completed.push(crate::core::FetchedBatch {
@@ -197,10 +202,11 @@ pub(crate) async fn insert_batches(
         },
     );
     let insert_batches_started = Instant::now();
-    builder.build().execute(&mut *tx).await?;
+    builder.build().execute(traffic::write(&mut *tx)).await?;
     let insert_batches_exec_ms = insert_batches_started.elapsed().as_secs_f64() * 1000.0;
 
     let insert_inputs_started = Instant::now();
+    traffic::operation(true);
     let mut copy_in = tx
         .copy_in_raw(
             r#"
@@ -211,6 +217,7 @@ pub(crate) async fn insert_batches(
             "#,
         )
         .await?;
+    traffic::bytes(true, traffic::INPUTS, payload_bytes);
     copy_in.send(copy_payload).await?;
     let copied_rows = copy_in.finish().await?;
     if copied_rows != batches.len() as u64 {
@@ -274,7 +281,7 @@ pub(crate) async fn get_batch_queue_counts(
     }
     let (pending, claimed, completed, failed) = query
         .build_query_as::<(i64, i64, i64, i64)>()
-        .fetch_one(pool)
+        .fetch_one(traffic::read(pool))
         .await?;
     Ok(BatchQueueCounts {
         pending,
@@ -290,6 +297,7 @@ pub(crate) async fn claim_batch<'e>(
     node_uuid: &str,
     claim_token: &str,
 ) -> Result<Option<(i64, i64, bool, EvaluationBatch)>, sqlx::Error> {
+    let mut operation = traffic::ClaimOperation::new();
     let row = sqlx::query_as::<_, (i64, i64, bool, Vec<u8>)>(
         r#"
         WITH existing_claim AS (
@@ -339,9 +347,17 @@ pub(crate) async fn claim_batch<'e>(
     .bind(run_id)
     .bind(claim_token)
     .fetch_optional(executor)
-    .await?;
+    .await;
+    operation.resolved(
+        row.as_ref()
+            .ok()
+            .and_then(|row| row.as_ref())
+            .map(|row| row.1),
+    );
+    let row = row?;
 
     if let Some((batch_id, task_id, requires_training_values, latent_bytes)) = row {
+        traffic::bytes_for(task_id, false, traffic::INPUTS, latent_bytes.len());
         let batch = EvaluationBatch::from_bytes(&latent_bytes)
             .map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
         Ok(Some((batch_id, task_id, requires_training_values, batch)))
@@ -370,7 +386,7 @@ pub(crate) async fn release_claimed_batches_for_worker(
     )
     .bind(run_id)
     .bind(node_uuid)
-    .execute(pool)
+    .execute(traffic::write(pool))
     .await?;
     Ok(result.rows_affected())
 }
@@ -393,7 +409,7 @@ pub(crate) async fn submit_batch_results(
     .bind(batch_id)
     .bind(node_uuid)
     .bind(claim_token)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(traffic::read(&mut *tx))
     .await?;
     let Some((status, task_id)) = status else {
         return Err(StoreError::batch_ownership_lost(batch_id, node_uuid));
@@ -405,7 +421,7 @@ pub(crate) async fn submit_batch_results(
             let exists: bool =
                 sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM batch_results WHERE batch_id=$1)")
                     .bind(batch_id)
-                    .fetch_one(&mut *tx)
+                    .fetch_one(traffic::read(&mut *tx))
                     .await?;
             if !exists {
                 return Err(StoreError::store(format!(
@@ -428,10 +444,17 @@ pub(crate) async fn submit_batch_results(
             .unwrap()
             .contains(&(task_id, schema.id.clone()));
         if !known {
+            traffic::bytes_for(task_id, true, traffic::DEFINITIONS, schema.bytes.len());
             sqlx::query("INSERT INTO batch_accumulator_schemas(task_id,schema_id,payload) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING")
-                .bind(task_id).bind(&schema.id).bind(&schema.bytes).execute(&mut *tx).await?;
+                .bind(task_id).bind(&schema.id).bind(&schema.bytes).execute(traffic::write_definitions(&mut *tx)).await?;
         }
     }
+    traffic::bytes_for(
+        task_id,
+        true,
+        traffic::RESULTS,
+        encoded.values.as_ref().map_or(0, Vec::len) + encoded.accumulator.bytes.len(),
+    );
     // The ownership row is already locked above. Save the payload and change
     // status in one statement, saving a round trip per accepted packet while
     // retaining the transaction's atomic publication and idempotent retry path.
@@ -442,7 +465,7 @@ pub(crate) async fn submit_batch_results(
            )
            INSERT INTO batch_results (batch_id, "values", accumulator_payload, accumulator_schema_id, total_eval_time_ms, completed_at)
            SELECT id, $2, $3, $4, $5, completed_at FROM completed"#
-    ).bind(batch_id).bind(encoded.values).bind(encoded.accumulator.bytes).bind(&schema_id).bind(eval_time_ms).execute(&mut *tx).await?;
+    ).bind(batch_id).bind(encoded.values).bind(encoded.accumulator.bytes).bind(&schema_id).bind(eval_time_ms).execute(traffic::write(&mut *tx)).await?;
     tx.commit().await?;
     crate::utils::pipeline_trace::event("submitted", 0, batch_id, 0);
     if let Some(id) = schema_id {
@@ -475,7 +498,7 @@ pub(crate) async fn release_untracked_claims(
     .bind(run_id)
     .bind(node_uuid)
     .bind(tracked_tokens)
-    .execute(pool)
+    .execute(traffic::write(pool))
     .await?;
     Ok(result.rows_affected())
 }
@@ -509,7 +532,7 @@ pub(crate) async fn reclaim_abandoned_batches(
         "#,
     )
     .bind(run_id)
-    .execute(pool)
+    .execute(traffic::write(pool))
     .await?;
     Ok(result.rows_affected())
 }
@@ -552,7 +575,7 @@ pub(crate) async fn fail_batch(
     .bind(batch_id)
     .bind(node_uuid)
     .bind(claim_token)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(traffic::read(&mut *tx))
     .await?;
     let Some((task_id, mut retry_count, mut status)) = row else {
         return Err(StoreError::batch_ownership_lost(batch_id, node_uuid));
@@ -575,7 +598,7 @@ pub(crate) async fn fail_batch(
         .bind(&status)
         .bind(retry_count)
         .bind(last_error)
-        .execute(&mut *tx)
+        .execute(traffic::write(&mut *tx))
         .await?;
     } else if status != "pending" && status != "failed" {
         return Err(StoreError::batch_ownership_lost(batch_id, node_uuid));
@@ -612,7 +635,6 @@ pub(crate) async fn fetch_completed_batches(
                 bool,
                 i32,
                 Option<Vec<u8>>,
-                Option<String>,
                 Option<Vec<u8>>,
                 Option<String>,
                 Option<DateTime<Utc>>,
@@ -659,7 +681,6 @@ pub(crate) async fn fetch_completed_batches(
                 b.requires_training_values,
                 b.batch_size,
                 r."values",
-                r.batch_observable::text,
                 r.accumulator_payload,
                 r.accumulator_schema_id,
                 r.completed_at,
@@ -674,7 +695,7 @@ pub(crate) async fn fetch_completed_batches(
         .bind(after_batch_id)
         .bind(limit as i64)
         .bind(task_id)
-        .fetch_all(pool)
+        .fetch_all(traffic::read(pool))
         .await?
     } else {
         sqlx::query_as::<
@@ -685,7 +706,6 @@ pub(crate) async fn fetch_completed_batches(
                 bool,
                 i32,
                 Option<Vec<u8>>,
-                Option<String>,
                 Option<Vec<u8>>,
                 Option<String>,
                 Option<DateTime<Utc>>,
@@ -700,7 +720,6 @@ pub(crate) async fn fetch_completed_batches(
                 b.requires_training_values,
                 b.batch_size,
                 r."values",
-                r.batch_observable::text,
                 r.accumulator_payload,
                 r.accumulator_schema_id,
                 r.completed_at,
@@ -720,10 +739,17 @@ pub(crate) async fn fetch_completed_batches(
         .bind(after_batch_id)
         .bind(limit as i64)
         .bind(task_id)
-        .fetch_all(pool)
+        .fetch_all(traffic::read(pool))
         .await?
     };
 
+    traffic::bytes(
+        false,
+        traffic::RESULTS,
+        rows.iter()
+            .map(|r| r.4.as_ref().map_or(0, Vec::len) + r.5.as_ref().map_or(0, Vec::len))
+            .sum(),
+    );
     let mut completed = Vec::new();
     for (
         batch_id,
@@ -731,7 +757,6 @@ pub(crate) async fn fetch_completed_batches(
         requires_training_values,
         batch_size,
         values,
-        batch_observable,
         bytes,
         schema_id,
         completed_at,
@@ -739,7 +764,7 @@ pub(crate) async fn fetch_completed_batches(
         worker_uuid,
     ) in rows
     {
-        let accumulator = accumulator_payload(batch_id, batch_observable, bytes, schema_id)?;
+        let accumulator = accumulator_payload(batch_id, bytes, schema_id)?;
         completed.push(CompletedBatchRaw {
             batch_id,
             task_id,
@@ -804,7 +829,7 @@ pub(crate) async fn cleanup_consumed_completed_batches(
     .bind(run_id)
     .bind(up_to_batch_id)
     .bind(limit as i64)
-    .execute(pool)
+    .execute(traffic::write(pool))
     .await?;
 
     Ok(result.rows_affected())

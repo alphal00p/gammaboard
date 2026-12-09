@@ -96,6 +96,9 @@ const manage = async (payload, message, signal) => {
 const taskAction = (runId, action, message, signal) =>
   manage({ operation: "task", run: String(runId), action }, message, signal);
 
+export const rebinObservableHistogram = (histogram, factor, signal) =>
+  apiPost("/histogram-bundle/rebin", { histogram, factor }, "Failed to merge observable bins", signal);
+
 export const importHwuBundle = (contents, signal) =>
   apiRequest("/histogram-bundle/import", "Failed to import HwU bundle", signal, {
     method: "POST", headers: { "content-type": "text/plain;charset=UTF-8" }, body: contents,
@@ -235,32 +238,22 @@ export const fetchTaskDefinition = async (runId, taskId, duplicate = false, sign
 export const editRunTask = (runId, taskId, toml, expectedToml, signal) =>
   taskAction(runId, { action: "edit", id: String(taskId), toml, expected_toml: expectedToml }, "Failed to edit task", signal);
 
-export const fetchRunPanels = async (runId, signal) =>
-  apiGet(`/runs/${runId}/panels`, "Failed to fetch run panels", signal);
+export const fetchRunPanels = async (runId, signal, section = null) =>
+  apiGet(`/runs/${runId}/panels${section ? `?section=${encodeURIComponent(section)}` : ""}`, "Failed to fetch run panels", signal);
 
 export const fetchRunTasks = async (runId, signal) => {
   return apiGet(`/runs/${runId}/tasks`, "Failed to fetch run tasks", signal);
 };
 
 export const fetchRunTaskPanels = async (
-  runId,
-  taskId,
-  { limit = 256, cursor = null, panelState = {}, panelActions = [], section, phase } = {},
-  signal,
-) =>
-  apiPost(
-    `/runs/${runId}/tasks/${taskId}/output`,
-    {
-      limit,
-      cursor,
-      section,
-      phase,
-      panel_state: panelState,
-      panel_actions: panelActions,
-    },
-    "Failed to fetch task panels",
-    signal,
-  );
+  runId, taskId,
+  { limit = 256, cursor = null, panelState = {}, panelActions = [], section, phase, revision } = {}, signal,
+) => {
+  const path = `/runs/${runId}/tasks/${taskId}/output`;
+  const payload = { limit, cursor, section, phase, panel_state: panelState, panel_actions: panelActions, revision };
+  const read = (requestSignal) => apiPost(path, payload, "Failed to fetch task panels", requestSignal);
+  return panelActions.length ? read(signal) : requestResource(`POST:${path}:${JSON.stringify(payload)}`, read, signal);
+};
 
 export const fetchTemplateList = async (kind, signal) => {
   const data = await apiGet(`/templates/${kind}`, `Failed to fetch ${kind} templates`, signal);
@@ -320,19 +313,19 @@ export const fetchRunPerformanceGraphs = (runId, selection = null, signal, optio
     signal,
   );
 
-export const fetchRunPerformance = (runId, selection = null, evaluatorNodeName = null, signal, view = null, taskId = null) =>
+export const fetchRunPerformance = (runId, selection = null, evaluatorNodeName = null, signal, view = null, taskId = null, revision = null) =>
   apiGet(
     `/runs/${runId}${taskId != null ? `/tasks/${taskId}` : ""}/performance${buildQueryString([
       ...performanceRangeQuery(selection),
-      ["node_name", evaluatorNodeName], ["view", view],
+      ["node_name", evaluatorNodeName], ["view", view], ["if_revision", revision],
     ])}`,
     "Failed to fetch run performance",
     signal,
   );
 
-export const fetchCampaign = (runId, taskId, { section = "settings", group, selection } = {}, signal) =>
+export const fetchCampaign = (runId, taskId, { section = "settings", group, selection, revision, beforeEdit } = {}, signal) =>
   apiGet(`/runs/${runId}/tasks/${taskId}/campaign${buildQueryString([
-    ["section", section], ["group", group], ...performanceRangeQuery(selection),
+    ["section", section], ["group", group], ["before_edit", beforeEdit], ["if_revision", revision], ...performanceRangeQuery(selection),
   ])}`, "Failed to fetch campaign", signal);
 export const updateCampaignScheduling = (runId, taskId, payload) => taskAction(runId, { action: "campaign_scheduling", id: String(taskId), settings: payload }, "Failed to update campaign scheduling");
 export const updateCampaignTuning = (runId, taskId, payload) => taskAction(runId, { action: "campaign_tuning", id: String(taskId), settings: payload }, "Failed to update campaign queue tuning");

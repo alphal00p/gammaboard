@@ -56,9 +56,7 @@ export const diagnosticExportData = (state, settings, scope, plot, zoom) => {
     prefixes: state.data.strata?.prefixes ?? null,
     pdf_steps: c.stepPoints,
     projection: state.data.projection,
-    reference: state.data.reference || {
-      value: state.data.global_abs_integrand_norm,
-    },
+    reference: state.data.reference,
     geometry: state.geometry,
     settings,
     zoom,
@@ -252,7 +250,7 @@ export const exportPdfDiagnostics = async ({
         );
       } else {
         const ref = state.data.reference;
-        const description = `${settings.normalization === "slice" ? "Slice: mean-one fields" : `Source integral: ${ref?.value ?? state.data.global_abs_integrand_norm}; SE: ${ref?.error ?? "unavailable"}`} · ${state.data.target_label || "Absolute training projection"}`;
+        const description = `${settings.normalization === "slice" ? "Slice: mean-one fields" : `Source integral: ${ref?.value ?? "unavailable"}; SE: ${ref?.error ?? "unavailable"}`} · ${state.data.target_label || "Absolute training projection"}`;
         const svg = await svgFor(
           diagnosticPlotOption(state, settings, scope, plot, zoom),
           title,

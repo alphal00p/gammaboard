@@ -4,7 +4,7 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
 
-    # Match the FORM package used by GammaLoop 00d7f4c9's development shell.
+    # Match the FORM package used by GammaLoop bedb753f59's development shell.
     gammaloop-nixpkgs.url = "github:NixOS/nixpkgs/02f5696b0e6097e589076d886b317b83ff0437d7";
 
     crane = {

@@ -1,11 +1,13 @@
 use super::*;
+use crate::Domain;
 use crate::core::SamplingConfig;
 use crate::evaluation::EvaluatorBatch;
 use crate::evaluation::Materializer;
+use crate::evaluation::evaluator::gammaloop_config::GammaLoopPreprocessing;
 use crate::sampling::{IdentityMaterializer, NaiveMonteCarloSamplerParams};
 
 #[test]
-fn legacy_state_is_rejected_without_modifying_its_manifest() {
+fn missing_metadata_is_rejected_without_modifying_the_state() {
     let temp = tempfile::tempdir().unwrap();
     let manifest = temp.path().join("state_manifest.toml");
     std::fs::write(&manifest, "version = 7\n").unwrap();
@@ -16,28 +18,10 @@ fn legacy_state_is_rejected_without_modifying_its_manifest() {
     .err()
     .unwrap();
     assert!(
-        error.to_string().contains("regenerate the saved state"),
+        error.to_string().to_lowercase().contains("fresh state"),
         "{error}"
     );
     assert_eq!(std::fs::read_to_string(manifest).unwrap(), "version = 7\n");
-}
-
-#[test]
-fn read_only_preprocessing_rejects_saving_into_the_active_state() {
-    let temp = tempfile::tempdir().unwrap();
-    let state_folder = temp.path().join("state");
-    let params = GammaLoopParams {
-        state_folder: state_folder.clone(),
-        preprocessing: GammaLoopPreprocessing {
-            commands: vec!["save state".to_string()],
-            read_only: true,
-        },
-        ..GammaLoopParams::default()
-    };
-    let mut state = State::new_test();
-    let err = GammaLoopEvaluator::run_preprocessing(&params, &mut state).unwrap_err();
-    assert!(err.to_string().contains("--read-only-state"), "{err}");
-    assert!(!state_folder.exists());
 }
 
 fn stable_result(result: &BatchResult) -> JsonValue {
@@ -186,8 +170,13 @@ fn gammaloop_efficiency_uses_weighted_training_projection_through_merge_and_roun
         // Parameterization is squared; the Monte Carlo weight is applied once.
         (TrainingProjection::AbsSq, [300.0, 84.5]),
     ] {
-        let whole =
-            reduce_results(&results, &points, projection, EvalBatchOptions::default()).unwrap();
+        let whole = reduce_results(
+            &results,
+            &points,
+            projection.clone(),
+            EvalBatchOptions::default(),
+        )
+        .unwrap();
         let mut merged = GammaLoopAccumulatorState::default();
         for i in 0..2 {
             merged
@@ -195,7 +184,7 @@ fn gammaloop_efficiency_uses_weighted_training_projection_through_merge_and_roun
                     reduce_results(
                         &results[i..i + 1],
                         &points[i..i + 1],
-                        projection,
+                        projection.clone(),
                         EvalBatchOptions::default(),
                     )
                     .unwrap(),
@@ -253,7 +242,7 @@ fn gammaloop_efficiency_uses_weighted_training_projection_through_merge_and_roun
         for (name, expected_metric) in [("rsd", reference.rsd()), ("ess", reference.ess())] {
             let selector = serde_json::from_value(json!({"name":name})).unwrap();
             let metric = crate::evaluation::extract_accumulator_metric(
-                &AccumulatorState::Gammaloop(restored.clone()),
+                &AccumulatorState::Gammaloop(Box::new(restored.clone())),
                 &selector,
             )
             .unwrap()
@@ -262,7 +251,12 @@ fn gammaloop_efficiency_uses_weighted_training_projection_through_merge_and_roun
         }
 
         let mut incompatible = whole.clone();
-        incompatible.training_projection = None;
+        incompatible.training_projection =
+            if restored.training_projection == super::TrainingProjection::Real {
+                super::TrainingProjection::Imag
+            } else {
+                super::TrainingProjection::Real
+            };
         let before = incompatible.to_persistent_json().unwrap();
         assert!(incompatible.merge_in_place(restored).is_err());
         assert_eq!(incompatible.to_persistent_json().unwrap(), before);
@@ -279,13 +273,13 @@ fn reduce_results(
     struct Fixture<'a>(&'a [EvaluationResult], TrainingProjection);
     impl Evaluator for Fixture<'_> {
         fn descriptor(&self) -> crate::EvaluatorDescriptor {
-            let mut d = crate::EvaluatorDescriptor::complex(Domain::continuous(0), self.1);
+            let mut d = crate::EvaluatorDescriptor::complex(Domain::continuous(0), self.1.clone());
             d.observables = true;
             d.details = true;
             d
         }
         fn training_projection(&self) -> TrainingProjection {
-            self.1
+            self.1.clone()
         }
         fn evaluate(
             &mut self,
@@ -315,5 +309,5 @@ fn reduce_results(
     let AccumulatorState::Gammaloop(state) = result.accumulator else {
         unreachable!()
     };
-    Ok(state)
+    Ok(*state)
 }

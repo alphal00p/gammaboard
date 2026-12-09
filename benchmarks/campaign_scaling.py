@@ -276,14 +276,14 @@ def publish(database, fixture, index):
                         )
 
 
-def request(url, body=None):
+def request(url, body=None, *, timeout=180):
     start = time.perf_counter()
     req = urllib.request.Request(
         url,
         data=json.dumps(body).encode() if body else None,
         headers={"Content-Type": "application/json"},
     )
-    with urllib.request.urlopen(req, timeout=180) as response:
+    with urllib.request.urlopen(req, timeout=timeout) as response:
         raw = response.read()
     elapsed = time.perf_counter() - start
     return elapsed, len(raw), json.loads(raw)

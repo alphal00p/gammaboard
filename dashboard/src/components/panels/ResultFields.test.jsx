@@ -3,6 +3,15 @@ import { expect, test } from "vitest";
 import { KeyValuePanel } from "./BasicPanels";
 
 const estimate = (value) => ({ kind: "estimate", value, error: 0.0025, estimator: "stratified", sample_count: 128 });
+
+test("structured fields keep their explanation alongside the expanded configuration", () => {
+  render(<KeyValuePanel title="Settings" state={{ panel_id: "settings", entries: [
+    { key: "options", label: "Options", value: { count: 3 }, help: "These options apply to the selected task." },
+  ] }} />);
+  fireEvent.click(screen.getByRole("button", { name: "Options" }));
+  expect(screen.getByText("These options apply to the selected task.")).toBeVisible();
+  expect(screen.getByText("count")).toBeVisible();
+});
 const state = { panel_id: "estimate_summary", entries: [
   { key: "component_real_mean", label: "Real mean", value: estimate(5.4123) },
   { key: "component_imag_mean", label: "Imag mean", value: estimate(1.2345) },

@@ -129,7 +129,7 @@ class EvaluatorWorker(RpcWorker):
         try:
             if self.initialized.get("evaluation_protocol") != EVALUATION_PROTOCOL:
                 raise Unexercised(
-                    "worker has no selected-output contract; legacy workers cannot exercise this checker"
+                    "worker must implement the selected-output evaluator contract"
                 )
             self.descriptor = EvaluatorDescriptor(**self.initialized["descriptor"])
             self.encodings = self.initialized.get("evaluation_encodings", ["json"])
@@ -337,7 +337,7 @@ def main(argv=None):
     parser.add_argument("--cwd")
     parser.add_argument("--init-args", default="{}", help="JSON or @file")
     parser.add_argument(
-        "--domain", help="optional legacy/configured domain assertion, JSON or @file"
+        "--domain", help="optional configured domain assertion, JSON or @file"
     )
     parser.add_argument(
         "--points",

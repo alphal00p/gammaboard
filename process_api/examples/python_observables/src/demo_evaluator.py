@@ -8,6 +8,8 @@ from gammaboard_process import (
     RectangularDomain,
 )
 
+from gammaboard_process.evaluation import continuous_bin, continuous_edge, one_draw_moment
+
 N_BINS = 20
 X_MIN, X_MAX = 0.0, 1.0
 
@@ -18,11 +20,11 @@ def _f(x: np.ndarray) -> np.ndarray:
 
 
 def _histogram_snapshot(xs: np.ndarray, weights: np.ndarray, mask: np.ndarray) -> dict:
-    bin_width = (X_MAX - X_MIN) / N_BINS
+    # FeynKit publishes and classifies with these edges; the host rejects other grids.
     bins = [
         {
-            "x_min": X_MIN + i * bin_width,
-            "x_max": X_MIN + (i + 1) * bin_width,
+            "x_min": continuous_edge(X_MIN, X_MAX, N_BINS, i),
+            "x_max": continuous_edge(X_MIN, X_MAX, N_BINS, i + 1),
             "bin_id": None,
             "label": None,
             "entry_count": 0,
@@ -47,12 +49,14 @@ def _histogram_snapshot(xs: np.ndarray, weights: np.ndarray, mask: np.ndarray) -
     for x, w, matched in zip(xs.tolist(), weights.tolist(), mask.tolist()):
         if not matched:
             continue
-        idx = int((x - X_MIN) / bin_width)
-        if idx < 0:
+        idx = continuous_bin(x, X_MIN, X_MAX, N_BINS)
+        if idx is None:
+            continue
+        if idx == "underflow":
             underflow["entry_count"] += 1
             underflow["sum_weights"] += w
             underflow["sum_weights_squared"] += w * w
-        elif idx >= N_BINS:
+        elif idx == "overflow":
             overflow["entry_count"] += 1
             overflow["sum_weights"] += w
             overflow["sum_weights_squared"] += w * w
@@ -61,7 +65,19 @@ def _histogram_snapshot(xs: np.ndarray, weights: np.ndarray, mask: np.ndarray) -
             bins[idx]["sum_weights"] += w
             bins[idx]["sum_weights_squared"] += w * w
             in_range += 1
+    # This producer emits the complete current FeynKit snapshot schema. One
+    # draw's inclusive second moment is computed here, not repaired by the host.
+    in_range_weight = sum(b["sum_weights"] for b in bins)
+    total_weight = in_range_weight + underflow["sum_weights"] + overflow["sum_weights"]
+    for bin_ in [*bins, underflow, overflow]:
+        weight = bin_["sum_weights"]
+        bin_["sum_weights_squared"] = weight * weight
+        bin_["centered"] = one_draw_moment(weight)
     return {
+        "correlations": {"original_bin_count": N_BINS, "mode": {"type": "none"},
+            "estimator": {"type": "unmodified"}, "rebinned": False, "rows": [[] for _ in range(N_BINS + 2)], "aggregates": [],
+            "in_range_total": {"centered": one_draw_moment(in_range_weight), "sum": in_range_weight**2, "pending": 0.0},
+            "including_flows_total": {"centered": one_draw_moment(total_weight), "sum": total_weight**2, "pending": 0.0}},
         "kind": "continuous",
         "title": "x",
         "type_description": "HwU",
@@ -70,6 +86,7 @@ def _histogram_snapshot(xs: np.ndarray, weights: np.ndarray, mask: np.ndarray) -
         "supports_misbinning_mitigation": False,
         "x_min": X_MIN,
         "x_max": X_MAX,
+        "include_upper_edge": False,
         "sample_count": len(xs),
         "log_x_axis": False,
         "log_y_axis": False,
@@ -81,7 +98,7 @@ def _histogram_snapshot(xs: np.ndarray, weights: np.ndarray, mask: np.ndarray) -
         "statistics": {
             "in_range_entry_count": in_range,
             "nan_value_count": 0,
-            "mitigated_pair_count": 0,
+            "mitigated_cluster_count": 0,
         },
     }
 
@@ -106,6 +123,7 @@ class PolynomialEvaluator(Evaluator):
             values={"real": values, "imag": np.zeros(len(x))},
             observables=[
                 {
+                    "definition": None,
                     "histograms": {
                         "x": _histogram_snapshot(
                             np.asarray([position]),

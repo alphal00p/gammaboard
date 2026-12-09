@@ -19,6 +19,7 @@ use crate::api::node_launch::resolve_node_launch_groups;
 mod auth;
 mod campaign;
 mod config_panels;
+mod histogram_analysis;
 mod histogram_export;
 mod histogram_import;
 pub mod manage;
@@ -305,7 +306,6 @@ pub async fn spawn(
     store
         .bind_deployment(std::env::var("GAMMABOARD_DEPLOYMENT_ID").ok().as_deref())
         .await?;
-    crate::stores::performance::migrate(store.pool()).await?;
     let bind = config.bind_addr();
     let state = AppState {
         instance,
@@ -377,6 +377,8 @@ pub(crate) struct AppState {
 
 #[derive(Deserialize)]
 struct TaskPanelRequest {
+    #[serde(default)]
+    revision: Option<String>,
     #[serde(default = "default_limit")]
     limit: i64,
     #[serde(default)]
@@ -753,10 +755,23 @@ async fn get_task_definition(
     json_response(DefinitionResponse { toml })
 }
 
+#[derive(Default, Deserialize)]
+struct RunPanelQuery {
+    section: Option<String>,
+}
+
 async fn get_run_panels(
     State(state): State<AppState>,
     AxumPath(run_id): AxumPath<i32>,
+    Query(query): Query<RunPanelQuery>,
 ) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    if query
+        .section
+        .as_deref()
+        .is_some_and(|s| !["summary", "settings", "tuning"].contains(&s))
+    {
+        return Err(ApiError::BadRequest("Unknown run panel section".into()));
+    }
     let run = state
         .store
         .get_run_progress(run_id)
@@ -775,6 +790,16 @@ async fn get_run_panels(
     if run.kind() == "integration" {
         let checkpoint = state.store.checkpoint_status(run_id).await?;
         crate::server::run_panels::append_checkpoint_panel(&mut response, &checkpoint);
+    }
+
+    response.poll_after_ms = if query.section.as_deref() == Some("settings") {
+        None
+    } else {
+        Some(resources::polling::STATUS_MS)
+    };
+    // Live run/queue panels do not require resolving static engine configuration.
+    if matches!(query.section.as_deref(), Some("summary" | "tuning")) {
+        return json_response(response);
     }
 
     let active_task = tasks.iter().find(|task| task.state.as_str() == "active");
@@ -942,12 +967,56 @@ async fn get_run_task_output(
     State(state): State<AppState>,
     AxumPath((run_id, task_id)): AxumPath<(i32, i64)>,
     AxumJson(request): AxumJson<TaskPanelRequest>,
-) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+) -> std::result::Result<axum::response::Response, ApiError> {
     let limit = clamp_limit(request.limit);
     if request.section.as_deref().is_some_and(|section| {
         !["result", "observables", "strata", "diagnostics", "summary"].contains(&section)
     }) {
         return Err(ApiError::BadRequest("Unknown task output section".into()));
+    }
+    let cached = if request.phase == TaskOutputPhase::Current
+        && request.section.is_some()
+        && request.request.panel_actions.is_empty()
+    {
+        let key = serde_json::json!({"section":request.section,"limit":limit,"state":request.request.panel_state});
+        let cache = resources::task::CachedTask::new(
+            state.store.pool(),
+            run_id,
+            task_id,
+            request.section.as_deref().unwrap_or("all"),
+            &key,
+        )
+        .await?;
+        if request.revision.as_deref() == Some(&cache.revision) {
+            return cache.unchanged();
+        }
+        if let Some(response) = cache.read(state.store.pool()).await? {
+            return Ok(response);
+        }
+        Some(cache)
+    } else {
+        None
+    };
+    if request.phase == TaskOutputPhase::Current
+        && request.section.as_deref() == Some("observables")
+        && request.request.panel_actions.is_empty()
+        && let Some(response) = resources::observables::task_panels(
+            state.store.pool(),
+            run_id,
+            task_id,
+            &request.request.panel_state,
+            cached
+                .as_ref()
+                .map(|c| c.source_revision.as_str())
+                .unwrap_or_default(),
+        )
+        .await?
+    {
+        return if let Some(cache) = cached {
+            cache.finish(state.store.pool(), response).await
+        } else {
+            resources::task::encode_response(&response)
+        };
     }
     let mut cursor =
         parse_task_panel_cursor(request.request.cursor.as_deref()).map_err(ApiError::BadRequest)?;
@@ -958,7 +1027,7 @@ async fn get_run_task_output(
         .ok_or_else(|| ApiError::NotFound(format!("run {run_id} not found")))?;
     let task = load_run_task(&state.store, run_id, task_id).await?;
     let sample = matches!(task.task, crate::core::RunTaskSpec::Sample { .. });
-    let compact = sample
+    let compact = (sample || matches!(task.task, RunTaskSpec::IntegrationCampaign { .. }))
         && (request.phase == TaskOutputPhase::History
             || matches!(
                 request.section.as_deref(),
@@ -993,13 +1062,18 @@ async fn get_run_task_output(
         )
         .await?;
     }
-    // Raw raster output snapshots store progress only; the stage owns the values.
+    // Progress-only raster outputs need a stage for values. Complete published
+    // rasters already carry their latest values; an older stage must not hide them.
     let raw_raster = matches!(
         task.task,
         RunTaskSpec::Image { .. } | RunTaskSpec::PlotLine { .. }
     );
     let latest_stage_snapshot = if latest_persisted_snapshot.is_none()
-        || (raw_raster && request.phase != TaskOutputPhase::History)
+        || (raw_raster
+            && request.phase != TaskOutputPhase::History
+            && !latest_persisted_snapshot
+                .as_ref()
+                .is_some_and(|s| s.persisted_output["kind"] == "full_vector"))
     {
         state
             .store
@@ -1055,22 +1129,11 @@ async fn get_run_task_output(
             && let Some(snapshot) = &latest_persisted_snapshot
         {
             let value = &snapshot.persisted_output;
-            config = if let Some(saved) = value.get("config") {
-                Some(
-                    serde_json::from_value(saved.clone())
-                        .map_err(|e| ApiError::Internal(e.to_string()))?,
-                )
-            } else if value.get("estimate").is_some() {
-                Some(crate::core::AccumulatorConfig::Gammaloop)
-            } else if value.get("components").is_some() {
-                Some(
-                    AccumulatorState::from_vector_persistent_json(value)
-                        .map_err(|e| ApiError::Internal(e.to_string()))?
-                        .config(),
-                )
-            } else {
-                None
-            };
+            config = Some(
+                AccumulatorState::from_json(value)
+                    .map_err(|e| ApiError::Internal(e.to_string()))?
+                    .config(),
+            );
         }
         if config.is_some() {
             config
@@ -1090,17 +1153,17 @@ async fn get_run_task_output(
         crate::core::RunTaskSpec::IntegrationCampaign { .. }
     ) {
         let workers = crate::core::ControlPlaneStore::list_nodes(&state.store, None).await?;
-        let publishing_core_hours = if request.phase != TaskOutputPhase::History
+        let (publishing_core_hours, child_targets) = if request.phase != TaskOutputPhase::History
             && matches!(request.section.as_deref(), None | Some("result"))
         {
-            state
-                .store
-                .campaign_publishing_core_hours(run_id, task.id)
-                .await?
+            tokio::try_join!(
+                state.store.campaign_publishing_core_hours(run_id, task.id),
+                state.store.campaign_child_targets(run_id, task.id),
+            )?
         } else {
             Default::default()
         };
-        TaskPanelSource::for_campaign(&workers, publishing_core_hours)
+        TaskPanelSource::for_campaign(&workers, publishing_core_hours, child_targets)
     } else {
         TaskPanelSource::new(&task.task, effective_accumulator_config)
             .map_err(|err| ApiError::Internal(err.to_string()))?
@@ -1114,7 +1177,13 @@ async fn get_run_task_output(
         Some(
             state
                 .store
-                .plot_history(run_id, task.id, cursor.snapshot_id, limit)
+                .plot_history_with_revision(
+                    run_id,
+                    task.id,
+                    cursor.snapshot_id,
+                    limit,
+                    Some(cursor.history_revision),
+                )
                 .await
                 .map_err(|e| ApiError::Internal(e.to_string()))?,
         )
@@ -1124,6 +1193,9 @@ async fn get_run_task_output(
     let history_reset = history.as_ref().is_some_and(|h| h.reset);
     if history_reset || request.phase == TaskOutputPhase::Current {
         cursor = Default::default();
+    }
+    if let Some(history) = &history {
+        cursor.history_revision = history.revision;
     }
     let full_history_snapshots = history
         .as_ref()
@@ -1232,16 +1304,28 @@ async fn get_run_task_output(
     }
 
     if let Some(history) = history {
-        payload.cursor = Some(format!("{}:0", history.head));
+        payload.cursor = Some(format!("{}:0:{}", history.head, history.revision));
     }
     payload.reset_required = history_reset;
     let mut response =
         serde_json::to_value(payload).map_err(|e| ApiError::Internal(e.to_string()))?;
-    if matches!(task.task, RunTaskSpec::IntegrationCampaign { .. }) {
-        response["poll_after_ms"] = serde_json::json!(10000);
-    }
+    response["poll_after_ms"] = serde_json::json!(
+        matches!(
+            task.state,
+            crate::core::RunTaskState::Pending | crate::core::RunTaskState::Active
+        )
+        .then_some(resources::polling::task_ms(
+            request.section.as_deref().unwrap_or("result"),
+            matches!(task.task, RunTaskSpec::IntegrationCampaign { .. }),
+            request.phase == TaskOutputPhase::History
+        ))
+    );
     response["available_sections"] = serde_json::json!(available_sections);
-    json_response(response)
+    if let Some(cache) = cached {
+        cache.finish(state.store.pool(), response).await
+    } else {
+        resources::task::encode_response(&response)
+    }
 }
 
 async fn load_run_task(
@@ -1250,10 +1334,9 @@ async fn load_run_task(
     task_id: i64,
 ) -> Result<crate::core::RunTask, ApiError> {
     store
-        .list_run_tasks(run_id)
+        .load_run_task(task_id)
         .await?
-        .into_iter()
-        .find(|task| task.id == task_id)
+        .filter(|task| task.run_id == run_id)
         .ok_or_else(|| ApiError::NotFound(format!("task {task_id} not found for run {run_id}")))
 }
 
@@ -1381,14 +1464,21 @@ async fn get_run_performance(
         .await?
         .ok_or_else(|| ApiError::NotFound("run has no tasks".into()))?;
     params.task_id = Some(task);
+    let history = performance_panels::history::load(&state.store, id, &params, true).await?;
+    let poll_after_ms = history.resource.as_ref().and_then(|r| r.poll_after_ms);
+    if history.not_modified {
+        return json_response(
+            serde_json::json!({"not_modified":true,"resource":history.resource,"poll_after_ms":poll_after_ms}),
+        );
+    }
     let snapshot = crate::api::performance::task_snapshot(&state.store, id, task)
         .await
         .map_err(|err| ApiError::Internal(err.to_string()))?;
-    let history = performance_panels::history::load(&state.store, id, &params, true).await?;
     let mut result =
         serde_json::to_value(history.performance_response(&snapshot, params.node_name.as_deref()))
             .map_err(|e| ApiError::Internal(e.to_string()))?;
     result["resource"] = resources::encode(&history.resource)?;
+    result["poll_after_ms"] = serde_json::json!(poll_after_ms);
     if let Some(resolution) = history.resolution_ms
         && let Some(updates) = result["updates"].as_array_mut()
     {
@@ -1412,7 +1502,13 @@ async fn get_run_performance(
         }
         let visible = |id: &str| {
             id == "measurement_window"
-                || (["performance_overview", "busy_rates"].contains(&id) == (view == "overview"))
+                || ([
+                    "performance_overview",
+                    "busy_rates",
+                    "database_payload_traffic",
+                ]
+                .contains(&id)
+                    == (view == "overview"))
         };
         if let Some(panels) = result["panels"].as_array_mut() {
             panels.retain(|p| visible(p["panel_id"].as_str().unwrap_or("")));

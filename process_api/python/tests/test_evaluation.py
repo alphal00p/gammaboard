@@ -62,7 +62,7 @@ def test_discovery_selection_and_optional_channels(monkeypatch):
         "initialize", {"protocol": PROTOCOL, "role": "evaluator", "args": {}}
     )
     assert reply["descriptor"]["domain"] == RectangularDomain((), 1).to_dict()
-    assert reply["evaluation_protocol"] == "gammaboard-evaluation-v1"
+    assert reply["evaluation_protocol"] == "gammaboard-evaluation-v3"
     payload = np.asarray([6.0], dtype="<f8").tobytes()
     request = {
         "nr_samples": 1,
@@ -93,3 +93,35 @@ def test_discovery_selection_and_optional_channels(monkeypatch):
             {"nr_samples": 1, "outputs": {"components": ["real"], "observables": True}},
             payload,
         )
+
+
+def test_sparse_observable_requests_forward_outer_weights_once(monkeypatch):
+    from gammaboard_process import ObservableContribution
+
+    class Sparse(Evaluator):
+        def __init__(self, *, domain):
+            self.domain = domain or RectangularDomain((), 1)
+
+        def descriptor(self):
+            return EvaluatorDescriptor(self.domain, ["real", "imag"], observables=True)
+
+        def evaluate(self, discrete, continuous, request):
+            np.testing.assert_array_equal(request.weights, [-2.0, 0.0, 3.0])
+            # The SDK forwards opaque upstream bytes; scientific validation is on the host.
+            samples = [ObservableContribution({"version": 1}, b"sample" + bytes([i])) for i in range(3)]
+            request.weights[0] = 99.0  # callback-owned storage, independent of the request bytes
+            return EvaluationBatch(np.column_stack((continuous[:, 0], np.zeros(3))), observable_samples=samples)
+
+    monkeypatch.setattr(runners, "ProtocolIo", lambda: None)
+    worker = runners._EvaluatorWorker(Sparse)
+    worker.handle("initialize", {"protocol": PROTOCOL, "role": "evaluator", "args": {}})
+    payload = np.array([0.1, 0.2, 0.3, -2.0, 0.0, 3.0], dtype="<f8").tobytes()
+    params = {"nr_samples": 3, "observable_weights": True,
+              "outputs": {"components": ["real", "imag"], "observables": True}, "encoding": BINARY_ENCODING}
+    for _ in range(2):
+        reply = worker.handle("evaluate", params, payload)
+        assert struct.unpack_from("<ddBI", reply["__binary__"]) == (0.1, 0.0, 1, 7)
+        assert reply["__binary__"][21:28] == b"sample\0"
+    bad = np.array([0.1, 0.2, 0.3, -2.0, np.nan, 3.0], dtype="<f8").tobytes()
+    with pytest.raises(ValueError, match="non-finite observable weight"):
+        worker.handle("evaluate", params, bad)

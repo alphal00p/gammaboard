@@ -74,6 +74,7 @@ export const observableHistogramView = (state, requested) => {
       ...state,
       bins,
       estimator: selection.estimator,
+      raw_histogram: !stratum && (selection.estimator === "pooled" ? state.pooled_histogram ?? state.raw_histogram : state.raw_histogram?.kind === "independent" ? state.raw_histogram : null),
       series_label: primaryLabel,
       y_label: display === "errors" ? "Standard error" : display === "error_reduction" ? "Error reduction" : "Contribution",
       sample_count: stratum?.sample_count ?? state.sample_count,

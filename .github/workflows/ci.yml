@@ -56,7 +56,12 @@ jobs:
       - name: Test PostgreSQL dashboard read models
         # These PostgreSQL regressions live in the library, not the integration suites.
         run: |
+          cargo test --locked --lib stores::queries::read::tests -- --ignored
+          cargo test --locked --lib stores::traffic_tests -- --ignored
+          cargo test --locked --lib server::task_panels::sample::tests::vector_publication_history_decodes_shared_and_explicit_outputs -- --ignored --exact
           cargo test --locked --lib server::resources::tests::bounded_task_history_preserves_totals_windows_and_checkpoint_recovery -- --ignored --exact
+          cargo test --locked --lib server::resources::observables_tests -- --ignored --test-threads=1
+          cargo test --locked --lib server::resources::retention_tests -- --ignored --test-threads=1
           cargo test --locked --lib stores::plot_history::tests::compact_history_covers_both_ends_and_resets_after_recovery -- --ignored --exact
           cargo test --locked --lib server::campaign::tests::campaign_views_read_existing_live_and_saved_children_without_new_snapshots -- --ignored --exact
           cargo test --locked --lib stores::campaign_resources::tests::publications_during_cold_reduction_survive_acknowledgement -- --ignored --exact
@@ -101,9 +106,12 @@ jobs:
           flags=(--locked --no-default-features)
           if [[ "$BUILD_FEATURES" == symbolica ]]; then
             flags+=(--features symbolica)
+            dependencies=$(cargo tree "${flags[@]}" --edges normal --prefix none)
+            rg '^feynkit-observables v' <<< "$dependencies"
+            ! rg '^(gammalooprs|gammaloop-api) v' <<< "$dependencies"
           else
             dependencies=$(cargo tree "${flags[@]}" --prefix none)
-            ! rg '^symbolica v' <<< "$dependencies"
+            ! rg '^(symbolica|feynkit-observables) v' <<< "$dependencies"
           fi
           python3 scripts/check_cli_docs.py
           cargo clippy "${flags[@]}" --all-targets -- -D warnings
@@ -191,10 +199,10 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache: pip
       - run: python -m pip install --upgrade pytest
-      - run: python -m pytest -q ops/slurm/tests
+      - run: python -m pytest -q ops/slurm/tests ops/hybrid/tests
       - name: Validate UBELIX Python and shell entry points
         run: |
-          python -m py_compile ops/slurm/slurm.py
-          for script in ops/slurm/jobs/*.sh ops/slurm/jobs/*.sbatch; do
+          python -m py_compile ops/slurm/slurm.py ops/hybrid/ssh.py
+          for script in ops/slurm/jobs/*.sh ops/slurm/jobs/*.sbatch ops/hybrid/*.sh ops/hybrid/*.sbatch; do
             bash -n "$script"
           done

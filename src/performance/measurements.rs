@@ -95,6 +95,8 @@ impl Combine for Moments {
 
 #[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Measurements {
+    #[serde(default, with = "crate::performance::pairs")]
+    pub traffic: BTreeMap<(bool, String), super::traffic::View>,
     pub busy: [Mean; 4],
     pub rate: Mean,
     accepted_samples: f64,
@@ -230,6 +232,9 @@ impl Combine for Worker {
 }
 impl Combine for Measurements {
     fn combine(&mut self, other: &Self) {
+        for (key, value) in &other.traffic {
+            self.traffic.entry(key.clone()).or_default().combine(value);
+        }
         for (a, b) in self.busy.iter_mut().zip(&other.busy) {
             a.combine(b);
         }

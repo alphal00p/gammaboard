@@ -1,4 +1,4 @@
-# Native gg -> HHH one-loop GL15 amplitude at the upstream physical benchmark point.
+# Native gg -> HHH one-loop fixed pentagon (upstream GL15) amplitude at the upstream physical benchmark point.
 # Prepare with: cargo run --example prepare_gammaloop -- resources/states/showcase/gg_hhh
 # Stratum labels: (0,0)=+, (0,1)=-, (1,0)=+i, (1,1)=-i.
 replacements = { state_folder = "states/showcase/gg_hhh", train_samples = 32768, sample_samples = 65536, seed = 41, inference_seed = 42, image_bins = 33, line_points = 257 }

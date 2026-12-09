@@ -9,16 +9,15 @@ use super::discrete_bins::{DiscreteProjectionBinState, upsert_scalar_discrete_bi
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct ScalarAccumulatorState {
     pub discrete_projections: Option<DiscreteProjectionConfig>,
-    #[serde(default)]
     pub moments: AccumulatorMomentConfig,
     pub count: i64,
     pub sum_weighted_value: f64,
     pub sum_abs: f64,
     pub sum_sq: f64,
-    #[serde(default)]
     pub sum_cu: f64,
-    #[serde(default)]
     pub sum_four: f64,
+    /// Absolute third raw moment, recorded when moments=4 (zero otherwise).
+    pub sum_abs_cu: f64,
     #[serde(default)]
     pub max_weighted_positive: f64,
     #[serde(default)]
@@ -114,6 +113,11 @@ impl ScalarAccumulatorState {
         } else {
             (0.0, 0.0)
         };
+        if self.moments == AccumulatorMomentConfig::MaxOrder4
+            && self.sum_abs_cu + cube.abs() > f64::MAX
+        {
+            return Err(EngineError::eval("absolute third moment overflow"));
+        }
         checked_sums(
             self.sums(),
             [weighted, weighted.abs(), square, cube, fourth],
@@ -128,6 +132,11 @@ impl ScalarAccumulatorState {
         stratum: Option<crate::evaluation::batch::StratumPair<'_>>,
         sums: [f64; 5],
     ) {
+        if self.moments == AccumulatorMomentConfig::MaxOrder4 {
+            let weighted = value * point.total_weight().abs();
+            let cube = (weighted * weighted * weighted).abs();
+            self.sum_abs_cu += cube;
+        }
         [
             self.sum_weighted_value,
             self.sum_abs,
@@ -146,6 +155,9 @@ impl ScalarAccumulatorState {
 
     pub(crate) fn validate(&self) -> Result<(), EngineError> {
         checked_sums([0.0; 5], self.sums())?;
+        if !self.sum_abs_cu.is_finite() || self.sum_abs_cu < 0.0 {
+            return Err(EngineError::eval("invalid absolute third moment"));
+        }
         if self.count < 0 {
             return Err(EngineError::eval("negative accumulator sample count"));
         }
@@ -176,6 +188,11 @@ impl ScalarAccumulatorState {
     }
 
     pub fn variance_stderr(&self) -> Option<f64> {
+        if self.moments != AccumulatorMomentConfig::MaxOrder4
+            || (self.sum_four == 0.0 && self.sum_sq > 0.0)
+        {
+            return None;
+        }
         variance_stderr_from_sums(
             self.sum_weighted_value,
             self.sum_sq,
@@ -212,12 +229,30 @@ impl ScalarAccumulatorState {
     }
 
     pub fn rsd_stderr(&self) -> Option<f64> {
-        relative_standard_deviation_stderr(
-            self.variance(),
-            self.variance_stderr(),
-            self.mean().abs(),
-            self.stderr()?,
-        )
+        super::ComponentStatistics::from_scalar(self).rsd_stderr(self.count)
+    }
+
+    /// Delta-method SE of (E|X|)^2/E[X²], including covariance. All-zero
+    /// samples have no efficiency information and therefore no error band.
+    pub fn ess_stderr(&self) -> Option<f64> {
+        if self.moments != AccumulatorMomentConfig::MaxOrder4
+            || self.count < 2
+            || self.sum_sq <= 0.0
+            || self.sum_four <= 0.0
+        {
+            return None;
+        }
+        let n = self.count as f64;
+        let a = self.sum_abs / n;
+        let b = self.sum_sq / n;
+        let c = self.sum_abs_cu / n;
+        let d = self.sum_four / n;
+        let da = 2.0 * a / b;
+        let db = -a * a / (b * b);
+        let variance =
+            (da * da * (b - a * a) + db * db * (d - b * b) + 2.0 * da * db * (c - a * b))
+                / (n - 1.0);
+        variance.is_finite().then(|| variance.max(0.0).sqrt())
     }
 
     pub fn max_weight_impact(&self) -> f64 {
@@ -274,6 +309,9 @@ impl ScalarAccumulatorState {
         self.validate()?;
         other.validate()?;
         checked_sums(self.sums(), other.sums())?;
+        if !(self.sum_abs_cu + other.sum_abs_cu).is_finite() {
+            return Err(EngineError::eval("absolute third moment overflow"));
+        }
         self.count
             .checked_add(other.count)
             .ok_or_else(|| EngineError::eval("sample count overflow"))?;
@@ -287,6 +325,7 @@ impl ScalarAccumulatorState {
 
     // Called only after the complete merge has been validated.
     pub(super) fn merge_plain(&mut self, other: Self) {
+        self.sum_abs_cu += other.sum_abs_cu;
         self.count += other.count;
         self.sum_weighted_value += other.sum_weighted_value;
         self.sum_abs += other.sum_abs;
@@ -396,7 +435,7 @@ fn variance_stderr_from_sums(
     sum_four: f64,
     count: i64,
 ) -> Option<f64> {
-    if count <= 1 || sum_four == 0.0 {
+    if count <= 1 {
         return None;
     }
     let count_f = count as f64;
@@ -407,7 +446,7 @@ fn variance_stderr_from_sums(
     let variance = (second - mean * mean).max(0.0);
     let centered_fourth =
         fourth - 4.0 * mean * third + 6.0 * mean * mean * second - 3.0 * mean.powi(4);
-    let variance_of_variance = (centered_fourth - variance * variance).max(0.0) / count_f;
+    let variance_of_variance = (centered_fourth - variance * variance).max(0.0) / (count_f - 1.0);
     let stderr = variance_of_variance.sqrt() * count_f / (count_f - 1.0);
     stderr.is_finite().then_some(stderr)
 }
@@ -424,30 +463,6 @@ fn signal_to_noise_ratio(mean_abs: f64, abs_err: f64) -> f64 {
 
 fn relative_standard_deviation(variance: f64, absolute_mean: f64) -> f64 {
     variance.max(0.0).sqrt() / absolute_mean
-}
-
-/// First-order uncertainty on `RSD = sqrt(variance) / |mean|` via error
-/// propagation. With `RSD = sqrt(V)/M`, the relative uncertainty is
-/// `sqrt((dV / 2V)^2 + (dM / M)^2)`; the `1/2` comes from `d sqrt(V)/dV`. The
-/// V-M covariance is neglected in this approximation.
-fn relative_standard_deviation_stderr(
-    variance: f64,
-    variance_stderr: Option<f64>,
-    absolute_mean: f64,
-    mean_stderr: f64,
-) -> Option<f64> {
-    let variance_stderr = variance_stderr?;
-    if variance.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater)
-        || absolute_mean.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater)
-    {
-        return None;
-    }
-    let rsd = variance.sqrt() / absolute_mean;
-    let relative_variance = variance_stderr / (2.0 * variance);
-    let relative_mean = mean_stderr / absolute_mean;
-    let stderr =
-        rsd * (relative_variance * relative_variance + relative_mean * relative_mean).sqrt();
-    stderr.is_finite().then_some(stderr)
 }
 
 fn merge_positive_extrema(

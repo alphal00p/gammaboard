@@ -8,7 +8,7 @@ pub struct PartitionDiagnostics {
     pub attempts: Vec<u64>,
     pub matches: Vec<u64>,
     pub feedback_samples: u64,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub training_moments: Option<Vec<TrainingMoments>>,
 }
 

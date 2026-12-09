@@ -1,7 +1,5 @@
 //! Bounded task telemetry, durable numeric reductions and checkpoint copies.
-use crate::performance::{
-    Bucket, FORMAT, WINDOW_MS, WorkerState, data, level_for, timestamp, width,
-};
+use crate::performance::{Bucket, FORMAT, WINDOW_MS, WorkerState, level_for, timestamp, width};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
@@ -84,10 +82,19 @@ async fn record_once(
     at: Option<DateTime<Utc>>,
 ) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
-    let task = metrics["task_id"]
-        .as_str()
-        .and_then(|v| v.parse::<i64>().ok());
+    let task = match &metrics["task_id"] {
+        Value::Null => None,
+        Value::String(value) => Some(
+            value
+                .parse::<i64>()
+                .map_err(|_| sqlx::Error::Protocol("invalid performance task_id".into()))?,
+        ),
+        _ => return Err(sqlx::Error::Protocol("invalid performance task_id".into())),
+    };
     if let Some(task) = task {
+        if !crate::performance::valid_context(metrics) {
+            return Err(sqlx::Error::Protocol("task performance requires epoch, identity, positive sequence and explicit baselines".into()));
+        }
         lock(&mut tx, task, false).await?;
         let generation: Option<i64> = sqlx::query_scalar(
             "SELECT performance_generation FROM run_tasks WHERE id=$1 AND run_id=$2 FOR KEY SHARE",
@@ -96,10 +103,10 @@ async fn record_once(
         .bind(run)
         .fetch_optional(&mut *tx)
         .await?;
-        if generation != Some(metrics["task_generation"].as_i64().unwrap_or(0)) {
+        if generation != metrics["task_generation"].as_i64() {
             return Ok(());
         }
-        if metrics["report_sequence"].as_u64().unwrap_or(0) > 0 {
+        {
             let valid:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM nodes WHERE name=$1 AND uuid=$2 AND lease_expires_at>now() AND active_run_id=$3 AND active_role=$4)")
                 .bind(worker).bind(metrics["node_uuid"].as_str().unwrap_or("")).bind(run).bind(role).fetch_one(&mut *tx).await?;
             if !valid {
@@ -166,7 +173,7 @@ async fn record_once(
         save_bins(&mut tx, task, role, worker, &bins).await?;
         sqlx::query("UPDATE task_performance_workers SET state=$4,first_at=$5,last_at=$6,revision=revision+1 WHERE task_id=$1 AND role=$2 AND worker_id=$3")
             .bind(task).bind(role).bind(worker).bind(encode(&state)?)
-            .bind(DateTime::from_timestamp_millis(state.first)).bind(now).execute(&mut *tx).await?;
+            .bind(DateTime::from_timestamp_millis(state.traffic.first.map_or(state.first,|first|first.min(state.first)))).bind(now).execute(&mut *tx).await?;
         let report_id:i64=sqlx::query_scalar("INSERT INTO task_performance_reports(task_id,role,worker_id,created_at,report) VALUES($1,$2,$3,$4,$5) RETURNING id")
             .bind(task).bind(role).bind(worker).bind(now).bind(&report).fetch_one(&mut *tx).await?;
         sqlx::query("DELETE FROM task_performance_reports WHERE task_id=$1 AND role=$2 AND worker_id=$3 AND created_at<$4 AND id<>COALESCE((SELECT id FROM task_performance_reports WHERE task_id=$1 AND role=$2 AND worker_id=$3 AND created_at<$4 ORDER BY created_at DESC,id DESC LIMIT 1),0)")
@@ -219,8 +226,8 @@ pub(crate) async fn save_bins(
 }
 
 pub(crate) async fn checkpoint(conn: &mut PgConnection, task: i64) -> Result<Value, sqlx::Error> {
-    sqlx::query_scalar("SELECT jsonb_build_object('format',1,'task_id',$1::bigint,'workers',COALESCE((SELECT jsonb_agg(to_jsonb(w)) FROM task_performance_workers w WHERE task_id=$1),'[]'),'reports',COALESCE((SELECT jsonb_agg(to_jsonb(r)) FROM task_performance_reports r WHERE task_id=$1),'[]'),'bins',COALESCE((SELECT jsonb_agg(to_jsonb(b)) FROM task_performance_bins b WHERE task_id=$1),'[]'))")
-        .bind(task).fetch_one(conn).await
+    sqlx::query_scalar::<_,crate::database_traffic::JsonPayload<Value,{crate::database_traffic::PUBLICATIONS}>>("SELECT jsonb_build_object('format',1,'task_id',$1::bigint,'workers',COALESCE((SELECT jsonb_agg(jsonb_set(to_jsonb(w),'{state}',w.state-'traffic')) FROM task_performance_workers w WHERE task_id=$1),'[]'),'reports',COALESCE((SELECT jsonb_agg(to_jsonb(r)) FROM task_performance_reports r WHERE task_id=$1),'[]'),'bins',COALESCE((SELECT jsonb_agg(to_jsonb(b)) FROM task_performance_bins b WHERE task_id=$1),'[]'))")
+        .bind(task).fetch_one(crate::database_traffic::read(conn)).await.map(|v|v.0)
 }
 
 pub(crate) async fn restore(
@@ -235,13 +242,24 @@ pub(crate) async fn restore(
             "invalid task performance checkpoint".into(),
         ));
     }
+    let usage: Vec<(
+        i32,
+        String,
+        String,
+        crate::database_traffic::JsonPayload<Value, { crate::database_traffic::PUBLICATIONS }>,
+    )> = sqlx::query_as(
+        "SELECT run_id,role,worker_id,state FROM task_performance_workers WHERE task_id=$1",
+    )
+    .bind(task)
+    .fetch_all(crate::database_traffic::read(&mut *conn))
+    .await?;
     sqlx::query("UPDATE run_tasks SET performance_generation=performance_generation+1 WHERE id=$1")
         .bind(task)
-        .execute(&mut *conn)
+        .execute(crate::database_traffic::write(&mut *conn))
         .await?;
     sqlx::query("DELETE FROM task_performance_workers WHERE task_id=$1")
         .bind(task)
-        .execute(&mut *conn)
+        .execute(crate::database_traffic::write(&mut *conn))
         .await?;
     if let Some(value) = snapshot {
         for (key, table) in [
@@ -252,10 +270,27 @@ pub(crate) async fn restore(
             sqlx::query(&format!(
                 "INSERT INTO {table} SELECT * FROM jsonb_populate_recordset(NULL::{table},$1)"
             ))
-            .bind(&value[key])
-            .execute(&mut *conn)
+            .bind(crate::database_traffic::publication(&value[key]))
+            .execute(crate::database_traffic::write(&mut *conn))
             .await?;
         }
+    }
+    for (run, role, worker, live) in usage {
+        let live: WorkerState = decode(live.0)?;
+        if live.traffic.last.is_none() {
+            continue;
+        }
+        let saved:Option<crate::database_traffic::JsonPayload<Value,{crate::database_traffic::PUBLICATIONS}>>=sqlx::query_scalar("SELECT state FROM task_performance_workers WHERE task_id=$1 AND role=$2 AND worker_id=$3").bind(task).bind(&role).bind(&worker).fetch_optional(crate::database_traffic::read(&mut *conn)).await?;
+        let mut state = if let Some(saved) = saved {
+            decode::<WorkerState>(saved.0)?
+        } else {
+            WorkerState::new(&live.previous)
+        };
+        state.traffic = live.traffic;
+        let first = state.first.min(state.traffic.first.unwrap());
+        let last = state.last.max(state.traffic.last.unwrap());
+        sqlx::query("INSERT INTO task_performance_workers(task_id,run_id,role,worker_id,first_at,last_at,state) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(task_id,role,worker_id) DO UPDATE SET state=excluded.state,first_at=excluded.first_at,last_at=excluded.last_at,revision=task_performance_workers.revision+1")
+            .bind(task).bind(run).bind(role).bind(worker).bind(DateTime::from_timestamp_millis(first)).bind(DateTime::from_timestamp_millis(last)).bind(crate::database_traffic::publication(encode(&state)?)).execute(crate::database_traffic::write(&mut *conn)).await?;
     }
     // Latest node data from the abandoned generation must not appear as current.
     for role in ["evaluator", "sampler_aggregator"] {
@@ -263,11 +298,8 @@ pub(crate) async fn restore(
             "DELETE FROM {role}_performance_latest WHERE metrics->>'task_id'=$1"
         ))
         .bind(task.to_string())
-        .execute(&mut *conn)
+        .execute(crate::database_traffic::write(&mut *conn))
         .await?;
     }
     Ok(())
 }
-
-mod legacy;
-pub(crate) use legacy::migrate;

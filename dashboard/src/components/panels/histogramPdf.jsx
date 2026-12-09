@@ -55,7 +55,10 @@ export const renderHistogramBundlePdf = async ({ payload, panelId, value, upload
         const finish = (callback) => (result) => { signal?.removeEventListener("abort", abort); callback(result); };
         signal?.addEventListener("abort", abort, { once: true });
         root.render(<PlotErrorBoundary key={name} onError={finish(reject)}>
-          <ObservableHistogramPanel state={{ ...histogram, bins, name, panel_id: `${panelId}_selected`, source_panel_id: panelId,
+          <ObservableHistogramPanel state={{ ...histogram, bins, name,
+              raw_histogram: histogram.statistics_payload ?? (histogram.correlations ? histogram : null),
+              pooled_histogram: histogram.correlations ? histogram : null,
+              panel_id: `${panelId}_selected`, source_panel_id: panelId,
               strata: payload.strata?.map((stratum, k) => ({ ...stratum, ...histogram.strata?.[k] })).filter((stratum) => Array.isArray(stratum.bins)),
             }}
             value={value} onValueChange={() => {}} uploadedBundles={bundles}
@@ -73,7 +76,7 @@ export const renderHistogramBundlePdf = async ({ payload, panelId, value, upload
       const notes = [payload.estimator_note,
         histogram.coverage?.partial ? `Partial result: ${histogram.coverage.contributing_count}/${histogram.coverage.total_children} children. Errors cover included contributions only.` : null,
         plots.approximateErrors ? "Merged-bin errors assume uncorrelated bins." : null,
-        plots.cumulativeErrorsUnavailable ? "Cumulative uncertainties are unavailable without covariance between bins." : null,
+        plots.cumulativeErrorsUnavailable ? "Cumulative uncertainties are not displayed." : null,
         plots.unmatchedComparison ? "Comparison ratios require matching intervals or exact sums of finer bins." : null,
         payload.omitted_incompatible_histograms?.length ? `${payload.omitted_incompatible_histograms.length} incompatible observables omitted from the campaign result.` : null,
       ].filter(Boolean).flatMap((note) => pdf.splitTextToSize(note, width - margin * 2));

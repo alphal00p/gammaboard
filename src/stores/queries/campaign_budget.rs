@@ -44,10 +44,8 @@ pub(crate) async fn allocate_campaign_samples(
         .values()
         .try_fold(0_i64, |total, n| total.checked_add(*n))
         .ok_or_else(|| sqlx::Error::Protocol("campaign sample accounting overflow".into()))?;
-    let retired: i64 = sqlx::query_scalar("SELECT COALESCE(sum(produced_samples),0)::bigint FROM campaign_removed_work WHERE campaign_task_id=$1")
-        .bind(task_id).fetch_one(&mut *tx).await?;
     // Draining may overshoot a revised cap. Charge it, without inventing credit.
-    let mut remaining = limit.saturating_sub(total).saturating_sub(retired).max(0);
+    let mut remaining = limit.saturating_sub(total).max(0);
     if active {
         for &(child, requested_total) in requests {
             let grant = grants.get_mut(&child).ok_or_else(|| {

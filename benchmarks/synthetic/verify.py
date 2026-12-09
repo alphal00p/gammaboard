@@ -43,6 +43,7 @@ def layouts(bundle):
         "title",
         "x_min",
         "x_max",
+        "include_upper_edge",
         "log_x_axis",
         "log_y_axis",
         "phase",

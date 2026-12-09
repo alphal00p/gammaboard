@@ -1,0 +1,254 @@
+[
+  {
+    "arm": "main",
+    "trial": "trial-02-nlo-os-full-native-auto-w5000-s0-e8-cp20000",
+    "trigger": "initial",
+    "samples": 0,
+    "seconds": 0.023503
+  },
+  {
+    "arm": "main",
+    "trial": "trial-02-nlo-os-full-native-auto-w5000-s0-e8-cp20000",
+    "trigger": "periodic",
+    "samples": 20000,
+    "seconds": 0.170005
+  },
+  {
+    "arm": "main",
+    "trial": "trial-02-nlo-os-full-native-auto-w5000-s0-e8-cp20000",
+    "trigger": "periodic",
+    "samples": 40000,
+    "seconds": 0.182759
+  },
+  {
+    "arm": "main",
+    "trial": "trial-02-nlo-os-full-native-auto-w5000-s0-e8-cp20000",
+    "trigger": "periodic",
+    "samples": 60000,
+    "seconds": 0.246245
+  },
+  {
+    "arm": "main",
+    "trial": "trial-02-nlo-os-full-native-auto-w5000-s0-e8-cp20000",
+    "trigger": "periodic",
+    "samples": 80000,
+    "seconds": 0.30422
+  },
+  {
+    "arm": "main",
+    "trial": "trial-02-nlo-os-full-native-auto-w5000-s0-e8-cp20000",
+    "trigger": "stage",
+    "samples": 100000,
+    "seconds": 0.231781
+  },
+  {
+    "arm": "main",
+    "trial": "trial-00-nlo-os-full-native-auto-w5000-s0-e8-cp20000",
+    "trigger": "initial",
+    "samples": 0,
+    "seconds": 0.01005
+  },
+  {
+    "arm": "main",
+    "trial": "trial-00-nlo-os-full-native-auto-w5000-s0-e8-cp20000",
+    "trigger": "periodic",
+    "samples": 20000,
+    "seconds": 0.223759
+  },
+  {
+    "arm": "main",
+    "trial": "trial-00-nlo-os-full-native-auto-w5000-s0-e8-cp20000",
+    "trigger": "periodic",
+    "samples": 40000,
+    "seconds": 0.157372
+  },
+  {
+    "arm": "main",
+    "trial": "trial-00-nlo-os-full-native-auto-w5000-s0-e8-cp20000",
+    "trigger": "periodic",
+    "samples": 60000,
+    "seconds": 0.162929
+  },
+  {
+    "arm": "main",
+    "trial": "trial-00-nlo-os-full-native-auto-w5000-s0-e8-cp20000",
+    "trigger": "periodic",
+    "samples": 80000,
+    "seconds": 0.192772
+  },
+  {
+    "arm": "main",
+    "trial": "trial-00-nlo-os-full-native-auto-w5000-s0-e8-cp20000",
+    "trigger": "stage",
+    "samples": 100000,
+    "seconds": 0.161883
+  },
+  {
+    "arm": "main",
+    "trial": "trial-01-nlo-os-full-native-auto-w5000-s0-e8-cp20000",
+    "trigger": "initial",
+    "samples": 0,
+    "seconds": 0.010954
+  },
+  {
+    "arm": "main",
+    "trial": "trial-01-nlo-os-full-native-auto-w5000-s0-e8-cp20000",
+    "trigger": "periodic",
+    "samples": 20000,
+    "seconds": 0.151581
+  },
+  {
+    "arm": "main",
+    "trial": "trial-01-nlo-os-full-native-auto-w5000-s0-e8-cp20000",
+    "trigger": "periodic",
+    "samples": 40000,
+    "seconds": 0.154563
+  },
+  {
+    "arm": "main",
+    "trial": "trial-01-nlo-os-full-native-auto-w5000-s0-e8-cp20000",
+    "trigger": "periodic",
+    "samples": 60000,
+    "seconds": 0.160031
+  },
+  {
+    "arm": "main",
+    "trial": "trial-01-nlo-os-full-native-auto-w5000-s0-e8-cp20000",
+    "trigger": "periodic",
+    "samples": 80000,
+    "seconds": 0.187962
+  },
+  {
+    "arm": "main",
+    "trial": "trial-01-nlo-os-full-native-auto-w5000-s0-e8-cp20000",
+    "trigger": "stage",
+    "samples": 100000,
+    "seconds": 0.135569
+  },
+  {
+    "arm": "candidate",
+    "trial": "trial-02-nlo-os-full-native-auto-w5000-s0-e8-cp20000",
+    "trigger": "initial",
+    "samples": 0,
+    "seconds": 0.013975
+  },
+  {
+    "arm": "candidate",
+    "trial": "trial-02-nlo-os-full-native-auto-w5000-s0-e8-cp20000",
+    "trigger": "periodic",
+    "samples": 20000,
+    "seconds": 0.17703
+  },
+  {
+    "arm": "candidate",
+    "trial": "trial-02-nlo-os-full-native-auto-w5000-s0-e8-cp20000",
+    "trigger": "periodic",
+    "samples": 40000,
+    "seconds": 0.102115
+  },
+  {
+    "arm": "candidate",
+    "trial": "trial-02-nlo-os-full-native-auto-w5000-s0-e8-cp20000",
+    "trigger": "periodic",
+    "samples": 60000,
+    "seconds": 0.115793
+  },
+  {
+    "arm": "candidate",
+    "trial": "trial-02-nlo-os-full-native-auto-w5000-s0-e8-cp20000",
+    "trigger": "periodic",
+    "samples": 80000,
+    "seconds": 0.103381
+  },
+  {
+    "arm": "candidate",
+    "trial": "trial-02-nlo-os-full-native-auto-w5000-s0-e8-cp20000",
+    "trigger": "stage",
+    "samples": 100000,
+    "seconds": 0.12624
+  },
+  {
+    "arm": "candidate",
+    "trial": "trial-01-nlo-os-full-native-auto-w5000-s0-e8-cp20000",
+    "trigger": "initial",
+    "samples": 0,
+    "seconds": 0.005985
+  },
+  {
+    "arm": "candidate",
+    "trial": "trial-01-nlo-os-full-native-auto-w5000-s0-e8-cp20000",
+    "trigger": "periodic",
+    "samples": 20000,
+    "seconds": 0.150807
+  },
+  {
+    "arm": "candidate",
+    "trial": "trial-01-nlo-os-full-native-auto-w5000-s0-e8-cp20000",
+    "trigger": "periodic",
+    "samples": 40000,
+    "seconds": 0.138196
+  },
+  {
+    "arm": "candidate",
+    "trial": "trial-01-nlo-os-full-native-auto-w5000-s0-e8-cp20000",
+    "trigger": "periodic",
+    "samples": 60000,
+    "seconds": 0.177037
+  },
+  {
+    "arm": "candidate",
+    "trial": "trial-01-nlo-os-full-native-auto-w5000-s0-e8-cp20000",
+    "trigger": "periodic",
+    "samples": 80000,
+    "seconds": 0.177235
+  },
+  {
+    "arm": "candidate",
+    "trial": "trial-01-nlo-os-full-native-auto-w5000-s0-e8-cp20000",
+    "trigger": "stage",
+    "samples": 100000,
+    "seconds": 0.15117
+  },
+  {
+    "arm": "candidate",
+    "trial": "trial-00-nlo-os-full-native-auto-w5000-s0-e8-cp20000",
+    "trigger": "initial",
+    "samples": 0,
+    "seconds": 0.005208
+  },
+  {
+    "arm": "candidate",
+    "trial": "trial-00-nlo-os-full-native-auto-w5000-s0-e8-cp20000",
+    "trigger": "periodic",
+    "samples": 20000,
+    "seconds": 0.163621
+  },
+  {
+    "arm": "candidate",
+    "trial": "trial-00-nlo-os-full-native-auto-w5000-s0-e8-cp20000",
+    "trigger": "periodic",
+    "samples": 40000,
+    "seconds": 0.181635
+  },
+  {
+    "arm": "candidate",
+    "trial": "trial-00-nlo-os-full-native-auto-w5000-s0-e8-cp20000",
+    "trigger": "periodic",
+    "samples": 60000,
+    "seconds": 0.175154
+  },
+  {
+    "arm": "candidate",
+    "trial": "trial-00-nlo-os-full-native-auto-w5000-s0-e8-cp20000",
+    "trigger": "periodic",
+    "samples": 80000,
+    "seconds": 0.199009
+  },
+  {
+    "arm": "candidate",
+    "trial": "trial-00-nlo-os-full-native-auto-w5000-s0-e8-cp20000",
+    "trigger": "stage",
+    "samples": 100000,
+    "seconds": 0.139223
+  }
+]

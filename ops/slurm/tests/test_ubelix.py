@@ -1093,7 +1093,8 @@ def uninitialized_checkout(tmp_path, monkeypatch):
     return ops.parents[1]
 
 
-def test_init_defaults_are_sibling_relative_and_infer_the_login(uninitialized_checkout, tmp_path):
+@pytest.mark.parametrize("site", ["ubelix", "generic"])
+def test_init_defaults_are_sibling_relative_and_infer_the_login(uninitialized_checkout, tmp_path, site):
     import tomllib
     checkout = uninitialized_checkout
     expected = checkout.with_name("gammaboard-feature-workspace")
@@ -1103,13 +1104,13 @@ def test_init_defaults_are_sibling_relative_and_infer_the_login(uninitialized_ch
     with pytest.raises(SystemExit, match="slurm.py init"):
         u.main(["status"])
     assert not expected.exists()
-    u.main(["init"])
+    u.main(["init", "--site", site])
     helper = tomllib.loads((expected / "slurm.toml").read_text())
     instance = tomllib.loads((expected / "gammaboard.toml").read_text())
     assert helper["workspace_root"] == "."
     assert helper["image"] == "images/gammaboard.sif"
     assert helper["binds"] == ["."]
-    assert helper["access"]["ssh_target"] == "cs22u040@submit03.unibe.ch"
+    assert helper["access"]["ssh_target"] == "cs22u040@login.example"
     assert instance["paths"]["state_dir"] == "control"
     assert instance["database"]["data_dir"] == "resources/db/postgres"
     assert instance["externally_managed"] is True
@@ -1124,6 +1125,13 @@ def test_init_defaults_are_sibling_relative_and_infer_the_login(uninitialized_ch
         u.main(["init"])
     assert before == {p.name: p.read_bytes() for p in expected.iterdir()}
 
+    # SSH is optional: deployment configuration still resolves without it.
+    del helper["access"]["ssh_target"]
+    (expected / "slurm.toml").write_text(toml_dump(helper))
+    assert settings.ssh_target() is None
+    assert "Set access.ssh_target" in u.tunnel_command("compute-a", 8080, 0)
+    assert Deployments(expected, 0).configuration(False, 8080)["instance"] == config["instance"]
+
 
 def test_init_overrides_workspace_config_and_username(uninitialized_checkout, tmp_path, monkeypatch):
     import tomllib
@@ -1133,7 +1141,7 @@ def test_init_overrides_workspace_config_and_username(uninitialized_checkout, tm
     u.main(["--config", str(config), "init", "--workspace", str(work), "--username", "other-login"])
     helper = tomllib.loads(config.read_text())
     assert helper["workspace_root"] == "../custom workspace"
-    assert helper["access"]["ssh_target"] == "other-login@submit03.unibe.ch"
+    assert helper["access"]["ssh_target"] == "other-login@login.example"
     assert settings.workspace_root() == work
     assert settings.instance_definition()["paths"]["state_dir"] == str(work / "control")
     assert not (tmp_path / "ignored.toml").exists()

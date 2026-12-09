@@ -60,3 +60,26 @@ fn unequal_worker_durations_use_weights_not_percent_average() {
     }
     assert!((totals.busy[2].value().unwrap() - 82.).abs() < 1e-9);
 }
+
+#[test]
+fn reports_require_identity_baselines_and_positive_sequences() {
+    let valid = row(1, "epoch", 0);
+    let state = WorkerState::new(&valid);
+    assert!(state.accepts(&valid));
+    for field in [
+        "epoch",
+        "node_uuid",
+        "task_id",
+        "task_generation",
+        "report_sequence",
+        "epoch_started_at",
+        "progress_baseline",
+    ] {
+        let mut missing = valid.clone();
+        missing["metrics"].as_object_mut().unwrap().remove(field);
+        assert!(!state.accepts(&missing), "accepted absent {field}");
+    }
+    let mut invalid = valid;
+    invalid["metrics"]["report_sequence"] = json!(0);
+    assert!(!state.accepts(&invalid));
+}

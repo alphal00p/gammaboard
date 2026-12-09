@@ -192,12 +192,7 @@ function PdfComparisonPanel({ title, state, value = {}, onValueChange }) {
     Number(value.scope) < prefixes.length
       ? String(value.scope)
       : "overall";
-  const reference =
-    state.data.reference ||
-    (finite(state.data.global_abs_integrand_norm) &&
-    state.data.global_abs_integrand_norm > 0
-      ? { value: state.data.global_abs_integrand_norm, source: "legacy_source" }
-      : null);
+  const reference = state.data.reference;
   const projection = state.data.projection;
   const hasSign = projection
     ? !projection.nonnegative

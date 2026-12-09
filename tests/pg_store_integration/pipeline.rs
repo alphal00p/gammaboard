@@ -421,7 +421,7 @@ async fn queue_reads_agree_after_rollback_failure_cleanup_and_empty_runs() {
     store.remove_run(empty_run).await.unwrap();
 }
 
-#[cfg(feature = "gammaloop")]
+#[cfg(feature = "symbolica")]
 #[tokio::test]
 #[ignore = "requires an isolated migrated postgres database"]
 async fn histogram_layout_is_shared_per_task_and_removed_with_its_results() {
@@ -429,19 +429,35 @@ async fn histogram_layout_is_shared_per_task_and_removed_with_its_results() {
     use serde_json::json;
     let (_guard, store) = locked_test_store().await;
     let (run, task, node, ids) = reliability_fixture(&store, 2).await;
-    let bin = json!({"x_min":0.,"x_max":1.,"bin_id":null,"label":null,"entry_count":1,"sum_weights":1.,"sum_weights_squared":1.,"mitigated_fill_count":0});
-    let empty = json!({"x_min":0.,"x_max":1.,"bin_id":null,"label":null,"entry_count":0,"sum_weights":0.,"sum_weights_squared":0.,"mitigated_fill_count":0});
-    let histogram = json!({"kind":"continuous","title":"duplicate","type_description":"AL","phase":"real","value_transform":"identity","supports_misbinning_mitigation":true,"x_min":0.,"x_max":1.,"sample_count":1,"log_x_axis":false,"log_y_axis":false,"discrete_min_bin_id":null,"discrete_ordering":null,"bins":[bin],"underflow_bin":empty,"overflow_bin":empty,"statistics":{"in_range_entry_count":1,"nan_value_count":0,"mitigated_pair_count":0}});
+    use gammaboard::evaluation::observables::{
+        BatchContribution, Event, ObservableBundleDefinition,
+    };
+    let settings = serde_json::from_value(json!({"quantities":{"x":{"type":"particle","pdgs":[1],"quantity":"Px"}},
+        "observables":{"h_002":{"quantity":"x","title":"duplicate","x_min":0.0,"x_max":1.0,"n_bins":2},"h_010":{"quantity":"x","title":"duplicate","x_min":0.0,"x_max":1.0,"n_bins":2}}})).unwrap();
+    let definition = ObservableBundleDefinition::new(&settings).unwrap();
+    let mut worker = definition.worker();
+    let event = Event::<f64>::new(
+        vec![],
+        vec![[4., 0.5, 0., 0.].into()],
+        vec![],
+        vec![1],
+        1.0_f64.into(),
+        Default::default(),
+    )
+    .unwrap();
+    worker.accumulate_sample(&[vec![event]], &1.0).unwrap();
     let mut state = GammaLoopAccumulatorState {
-        bundle: serde_json::from_value(json!({"histograms":{"h_002":histogram,"h_010":histogram}}))
-            .unwrap(),
+        observable_batch: Some(BatchContribution {
+            definition,
+            delta: worker.take_delta(),
+        }),
         ..Default::default()
     };
     state
         .estimate
         .ingest_vector(&[1., 0.], &Point::new(vec![0.5], vec![], 1.))
         .unwrap();
-    let result = gammaboard::BatchResult::new(None, AccumulatorState::Gammaloop(state));
+    let result = gammaboard::BatchResult::new(None, AccumulatorState::Gammaloop(Box::new(state)));
     for id in &ids {
         let token = unique_id("schema-claim");
         assert_eq!(
@@ -498,7 +514,7 @@ async fn histogram_layout_is_shared_per_task_and_removed_with_its_results() {
 
 #[tokio::test]
 #[ignore = "requires an isolated migrated postgres database"]
-async fn compact_and_legacy_results_prefetch_past_holes_and_signal_completion() {
+async fn compact_results_prefetch_past_holes_and_signal_completion() {
     let (_guard, store) = locked_test_store().await;
     let (run, task, node, ids) = reliability_fixture(&store, 3).await;
     let listening = store.clone().listen_for_results(run).await.unwrap();
@@ -524,26 +540,18 @@ async fn compact_and_legacy_results_prefetch_past_holes_and_signal_completion() 
         .await
         .unwrap()
         .unwrap();
-    let (json, compact): (bool,bool) = sqlx::query_as("SELECT batch_observable IS NOT NULL,accumulator_payload IS NOT NULL FROM batch_results WHERE batch_id=$1")
-        .bind(ids[1]).fetch_one(store.pool()).await.unwrap();
-    assert_eq!((json, compact), (false, true));
-
-    // A retained result written by the previous version remains readable.
-    let mut tx = store.pool().begin().await.unwrap();
-    sqlx::query("UPDATE batches SET status='completed',completed_at=now() WHERE id=$1")
-        .bind(ids[2])
-        .execute(&mut *tx)
-        .await
-        .unwrap();
-    sqlx::query(
-        "INSERT INTO batch_results(batch_id,batch_observable,completed_at) VALUES ($1,$2,now())",
+    let compact: bool = sqlx::query_scalar(
+        "SELECT accumulator_payload IS NOT NULL FROM batch_results WHERE batch_id=$1",
     )
-    .bind(ids[2])
-    .bind(empty_batch_result().accumulator.to_json().unwrap())
-    .execute(&mut *tx)
+    .bind(ids[1])
+    .fetch_one(store.pool())
     .await
     .unwrap();
-    tx.commit().await.unwrap();
+    assert!(compact);
+    store
+        .submit_batch_results(ids[2], &node, &tokens[2], &empty_batch_result(), 1.0)
+        .await
+        .unwrap();
     assert!(
         store
             .fetch_completed_batches(run, task, 10, true, None)

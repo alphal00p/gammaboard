@@ -16,13 +16,26 @@ pub async fn replay(database_url: &str) -> Result<Value> {
     type ReplayRow = (i64, i32, String, Value, Option<i64>, DateTime<Utc>);
     let mut count = 0;
     let started = std::time::Instant::now();
+    let mut sequences = std::collections::BTreeMap::new();
     for role in ["evaluator", "sampler_aggregator"] {
         let rows:Vec<ReplayRow>=sqlx::query_as(&format!("SELECT p.id,p.run_id,p.worker_id,p.metrics,p.rss_bytes,p.created_at FROM {role}_performance_history p JOIN run_tasks t ON t.id::text=p.metrics->>'task_id' AND t.run_id=p.run_id ORDER BY p.created_at,p.id")).fetch_all(&pool).await?;
         for (id, run, worker, mut metrics, rss, at) in rows {
-            // Fixture workers are simulated; sequence zero is the legacy input
-            // contract. Native publishers use generation/identity/sequence checks.
+            let task = metrics["task_id"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("fixture task ID missing"))?
+                .to_owned();
+            let (sequence, epoch_start) = sequences
+                .entry((role, worker.clone(), task.clone()))
+                .or_insert((0u64, at));
+            *sequence += 1;
             metrics["task_generation"] = json!(0);
-            metrics["report_sequence"] = json!(0);
+            metrics["report_sequence"] = json!(*sequence);
+            metrics["epoch"] = json!(format!("fixture:{role}:{worker}:{task}"));
+            metrics["node_uuid"] = json!(worker);
+            metrics["epoch_started_at"] = json!(*epoch_start);
+            metrics["progress_baseline"] = json!(0);
+            sqlx::query("INSERT INTO nodes(name,uuid,lease_expires_at,active_run_id,active_role) VALUES($1,$1,now()+interval '1 day',$2,$3) ON CONFLICT(name) DO UPDATE SET uuid=EXCLUDED.uuid,lease_expires_at=EXCLUDED.lease_expires_at,active_run_id=EXCLUDED.active_run_id,active_role=EXCLUDED.active_role")
+                .bind(&worker).bind(run).bind(role).execute(&pool).await?;
             let snapshot = crate::core::WorkerPerformanceSnapshot {
                 run_id: run,
                 node_name: worker,

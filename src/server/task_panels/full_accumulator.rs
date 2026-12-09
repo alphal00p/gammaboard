@@ -142,7 +142,7 @@ fn image_view_projector(
             PanelHistoryMode::None,
             PanelWidth::Full,
         ),
-        move |ctx| match ctx.source.accumulator() {
+        move |ctx| match current_full_accumulator(ctx)?.as_deref() {
             Some(accumulator) => Ok(Some(image_view_panel(
                 accumulator,
                 &geometry,
@@ -174,7 +174,7 @@ fn line_components_projector(geometry: LineRasterGeometry) -> TaskPanelProjector
             PanelHistoryMode::None,
             PanelWidth::Full,
         ),
-        move |ctx| match ctx.source.accumulator() {
+        move |ctx| match current_full_accumulator(ctx)?.as_deref() {
             Some(accumulator) => line_components_panel(accumulator, &geometry),
             None => Ok(None),
         },
@@ -191,7 +191,7 @@ fn line_real_projector(geometry: LineRasterGeometry, label: &'static str) -> Tas
             PanelHistoryMode::None,
             PanelWidth::Full,
         ),
-        move |ctx| match ctx.source.accumulator() {
+        move |ctx| match current_full_accumulator(ctx)?.as_deref() {
             Some(accumulator) => Ok(line_real_panel(accumulator, &geometry)?),
             None => Ok(None),
         },
@@ -199,8 +199,26 @@ fn line_real_projector(geometry: LineRasterGeometry, label: &'static str) -> Tas
     )
 }
 
+fn current_full_accumulator<'a>(
+    ctx: &'a TaskPanelContext<'_>,
+) -> Result<Option<std::borrow::Cow<'a, AccumulatorState>>, EngineError> {
+    if let Some(value) = ctx.source.accumulator() {
+        return Ok(Some(std::borrow::Cow::Borrowed(value)));
+    }
+    ctx.source
+        .persisted()
+        .filter(|v| v["kind"] == "full_vector")
+        .map(|v| AccumulatorState::from_json(v).map(std::borrow::Cow::Owned))
+        .transpose()
+}
+
 fn current_processed(ctx: &TaskPanelContext<'_>, total: usize) -> Result<usize, EngineError> {
     match ctx.source.persisted() {
+        Some(persisted) if persisted["kind"] == "full_vector" => {
+            Ok(AccumulatorState::from_json(persisted)?
+                .sample_count()
+                .max(0) as usize)
+        }
         Some(persisted) => Ok(decode_full_progress(persisted)?.processed),
         None => Ok((ctx.task.nr_completed_samples.max(0) as usize).min(total)),
     }

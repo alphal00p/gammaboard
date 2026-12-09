@@ -3,7 +3,7 @@ use super::{Batch, Evaluator, ObservableTrainingProjection, SampleOutput};
 use crate::{AccumulatorConfig, Domain, EngineError};
 use serde::{Deserialize, Serialize};
 
-pub const EVALUATION_PROTOCOL: &str = "gammaboard-evaluation-v1";
+pub const EVALUATION_PROTOCOL: &str = "gammaboard-evaluation-v3";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -16,7 +16,9 @@ pub struct EvaluatorDescriptor {
     pub details: bool,
     #[serde(default)]
     pub diagnostics: bool,
-    /// Compatibility projection for scalar tasks requesting the synthetic `value`.
+    /// Training projection: forms the synthetic `value` of scalar tasks and trains
+    /// the gammaloop accumulator. Either a function of real/imag or a named
+    /// real component.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scalar_projection: Option<ObservableTrainingProjection>,
     /// Optional discovery-time schema; the binary stream also establishes it lazily.
@@ -66,6 +68,16 @@ impl EvaluatorDescriptor {
                 "complex scalar projection requires real/imag components",
             ));
         }
+        if let Some(name) = self
+            .scalar_projection
+            .as_ref()
+            .and_then(ObservableTrainingProjection::component)
+            && !self.components.iter().any(|c| c == name)
+        {
+            return Err(EngineError::build(format!(
+                "the training projection names component '{name}', which the evaluator does not provide"
+            )));
+        }
         Ok(())
     }
     pub fn request(&self, components: Vec<String>, observables: bool) -> EvaluationRequest {
@@ -79,7 +91,16 @@ impl EvaluatorDescriptor {
     pub fn plan(&self, accumulator: &AccumulatorConfig) -> Result<EvaluationRequest, EngineError> {
         let observables = matches!(accumulator, AccumulatorConfig::Gammaloop);
         let components = if observables {
-            vec!["real".into(), "imag".into()]
+            // A named training component travels beside the complex estimate.
+            let training = self
+                .scalar_projection
+                .as_ref()
+                .and_then(ObservableTrainingProjection::component);
+            ["real", "imag"]
+                .into_iter()
+                .chain(training)
+                .map(String::from)
+                .collect()
         } else {
             accumulator
                 .components()
@@ -156,14 +177,18 @@ impl EvaluationRequest {
                 "missing requested evaluation details or diagnostics",
             ));
         }
-        #[cfg(feature = "gammaloop")]
-        if self.observables && sample.observables.is_none() {
+        #[cfg(feature = "symbolica")]
+        if sample.observables.is_some() && sample.observable_sample.is_some() {
+            return Err(EngineError::eval("mixed observable representations"));
+        }
+        #[cfg(feature = "symbolica")]
+        if self.observables && sample.observables.is_none() && sample.observable_sample.is_none() {
             return Err(EngineError::eval("missing requested observables"));
         }
-        #[cfg(not(feature = "gammaloop"))]
+        #[cfg(not(feature = "symbolica"))]
         if self.observables {
             return Err(EngineError::eval(
-                "observables currently require the gammaloop feature",
+                "observables require the symbolica feature",
             ));
         }
         if let Some(detail) = &sample.evaluation
@@ -221,14 +246,18 @@ fn canonical_request(
     request: &EvaluationRequest,
 ) -> Result<EvaluationRequest, EngineError> {
     let mut canonical = request.clone();
-    if !descriptor.components.iter().any(|c| c == "value")
+    if let Some(projection) = &descriptor.scalar_projection
+        && !descriptor.components.iter().any(|c| c == "value")
         && request.components.iter().any(|c| c == "value")
-        && descriptor.scalar_projection.is_some()
     {
         canonical.components.retain(|c| c != "value");
-        for name in ["real", "imag"] {
+        let required: &[&str] = match projection.component() {
+            Some(name) => &[name],
+            None => &["real", "imag"],
+        };
+        for name in required {
             if !canonical.components.iter().any(|c| c == name) {
-                canonical.components.push(name.into());
+                canonical.components.push((*name).into());
             }
         }
     }
@@ -237,7 +266,8 @@ fn canonical_request(
 }
 
 /// Shared task/configuration projection; neither process workers nor native
-/// backends apply outer weights or implement their own scalar-task semantics.
+/// numerical backends apply outer weights or implement their own scalar-task semantics.
+/// Sparse observable contributions have their own explicitly weighted contract.
 pub fn evaluate_requested<T: Evaluator + ?Sized>(
     evaluator: &mut T,
     batch: &Batch,
@@ -256,26 +286,25 @@ pub fn evaluate_requested<T: Evaluator + ?Sized>(
         }
         canonical.validate_sample(&sample)?;
         if remap {
-            let re = canonical
-                .components
-                .iter()
-                .position(|c| c == "real")
-                .unwrap();
-            let im = canonical
-                .components
-                .iter()
-                .position(|c| c == "imag")
-                .unwrap();
+            let at = |name: &str| canonical.components.iter().position(|c| c == name);
             sample.values = request
                 .components
                 .iter()
                 .map(|name| {
                     if name == "value" {
-                        projection
-                            .unwrap()
-                            .project(num::Complex::new(sample.values[re], sample.values[im]))
+                        // canonical_request added the projection's inputs.
+                        let projection = projection.as_ref().expect("validated scalar projection");
+                        match projection.component() {
+                            Some(component) => sample.values[at(component).unwrap()],
+                            None => projection
+                                .project_complex(num::Complex::new(
+                                    sample.values[at("real").unwrap()],
+                                    sample.values[at("imag").unwrap()],
+                                ))
+                                .expect("complex scalar projection"),
+                        }
                     } else {
-                        sample.values[canonical.components.iter().position(|c| c == name).unwrap()]
+                        sample.values[at(name).unwrap()]
                     }
                 })
                 .collect();

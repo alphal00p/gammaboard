@@ -36,7 +36,6 @@ pub struct SamplerQueueCheckpoint {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SamplerAggregatorCheckpoint {
-    #[serde(default)]
     pub performance_generation: i64,
     #[serde(deserialize_with = "crate::compatibility::deserialize_model_version")]
     pub format_version: u32,

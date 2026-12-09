@@ -57,7 +57,7 @@ const useRunCatalog = ({ refreshInterval, includeChildren, paused = false }) => 
   return { runs, isConnected, isLoadingRuns: isLoading, isFetchingRuns: isFetching, hasMoreRuns: nextOffset != null, loadMoreRuns: loadMore, isLoadingMoreRuns: isLoadingMore };
 };
 
-export const useRuns = ({ refreshInterval = 2000, includeChildren = false, selectedRun = null } = {}) => {
+export const useRuns = ({ refreshInterval = 5000, includeChildren = false, selectedRun = null } = {}) => {
   // The root catalog owns selection and pagination. Showing children augments
   // it instead of replacing it with a temporarily empty request result.
   const roots = useRunCatalog({ refreshInterval, includeChildren: false });

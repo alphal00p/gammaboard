@@ -13,6 +13,8 @@ pub(crate) struct Performance {
     pub first: Option<i64>,
     pub last: Option<i64>,
     #[serde(default)]
+    pub traffic_bounds: Option<[i64; 2]>,
+    #[serde(default)]
     pub recent: super::recent::Recent,
     pub children: usize,
     pub failed: usize,
@@ -29,12 +31,18 @@ impl Performance {
         if let Some([a, b]) = selection {
             totals.campaign_rate((b - a) as f64 / 1000.);
         }
-        json!({"rate":totals.rate.value(),"busy":totals.busy.iter().map(|m|m.value()).collect::<Vec<_>>(),
+        json!({"database_traffic":crate::performance::traffic::rows(&totals.traffic,selection.map_or(0.,|[a,b]|(b-a) as f64/1000.)),"rate":totals.rate.value(),"busy":totals.busy.iter().map(|m|m.value()).collect::<Vec<_>>(),
             "selection":selection,"worker_seconds":self.worker_seconds,"reporting_workers":self.workers,"reporting_children":self.reporting_children})
     }
 }
 impl Combine for Performance {
     fn combine(&mut self, b: &Self) {
+        if let Some([a, b]) = b.traffic_bounds {
+            self.traffic_bounds = Some(
+                self.traffic_bounds
+                    .map_or([a, b], |[x, y]| [x.min(a), y.max(b)]),
+            );
+        }
         let previous_end = self.last;
         self.measurements.combine(&b.measurements);
         self.worker_seconds += b.worker_seconds;
@@ -94,7 +102,7 @@ impl Resource for Performance {
         };
         let rows:Vec<(i64,String,String,Value)>=sqlx::query_as("SELECT task_id,role,worker_id,state FROM task_performance_workers WHERE run_id=$1 ORDER BY task_id,role,worker_id")
             .bind(child).fetch_all(&mut *conn).await?;
-        for (_, _, _, value) in rows {
+        for (_, role, _, value) in rows {
             let state: WorkerState = decode(value)?;
             if state.format != crate::performance::FORMAT {
                 return Err(sqlx::Error::Protocol(
@@ -104,13 +112,27 @@ impl Resource for Performance {
             out.first = out.first.into_iter().chain(Some(state.first)).min();
             out.last = out.last.into_iter().chain(Some(state.last)).max();
             out.measurements.combine(&state.all);
+            if let Some((a, b)) = state.traffic.first.zip(state.traffic.last) {
+                out.traffic_bounds = Some(
+                    out.traffic_bounds
+                        .map_or([a, b], |[x, y]| [x.min(a), y.max(b)]),
+                );
+                out.measurements
+                    .traffic
+                    .entry((role == "evaluator", "*".into()))
+                    .or_default()
+                    .combine(&state.traffic.view([i64::MIN, i64::MAX]));
+                out.recent.add_traffic(&state.traffic, role == "evaluator");
+            }
         }
         out.workers = out.measurements.workers.len();
         out.worker_seconds = out.measurements.workers.values().map(|w| w.seconds).sum();
         out.reporting_children = usize::from(out.workers > 0);
         out.measurements.workers.clear(); // Parent totals never carry an O(children) worker map.
         if let Some(end) = out.last {
-            out.recent = super::recent::Recent::child(conn, child, end).await?;
+            let regular = super::recent::Recent::child(conn, child, end).await?;
+            out.recent
+                .merge(&regular, end - crate::performance::WINDOW_MS);
         }
         Ok(Some(out))
     }

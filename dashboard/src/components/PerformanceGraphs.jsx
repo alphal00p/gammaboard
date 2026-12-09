@@ -35,7 +35,7 @@ export const mergeHistoryDetail = (full, detail) => full.states.map((state) => {
   }) };
 });
 
-const PerformanceGraphs = ({ runId, taskId = null, selection = null, onSelectionChange, pollMs = 5000 }) => {
+const PerformanceGraphs = ({ runId, taskId = null, selection = null, onSelectionChange, pollMs = 2000 }) => {
   const [yViews, setYViews] = useState({});
   const resource = usePerformanceHistory({ runId, taskId, selection, pollMs });
   const { data, error, isFetching: loading } = resource;

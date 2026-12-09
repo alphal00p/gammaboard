@@ -209,7 +209,7 @@ the persisted cache, and telemetry-only invalidation left the scientific snapsho
 count unchanged. The [current CI record](validation/2026-12-06-branch-consolidation.md)
 lists correctness, recovery, migration and frontend checks separately from timings.
 
-- [Migration and invalidation triggers](../migrations/202612060001_campaign_resources.sql).
+- [Migration and invalidation triggers](../migrations/202612060001_initial_schema.sql).
 - [Reduction tree and publication acknowledgement](../src/stores/campaign_resources/mod.rs).
 - [Scientific contribution selection](../src/stores/campaign_resources/source.rs),
   [result combination](../src/stores/campaign_resources/results.rs), and
@@ -222,6 +222,5 @@ lists correctness, recovery, migration and frontend checks separately from timin
   [HTTP/publication harness](../benchmarks/campaign_scaling.py), and
   [controller timer](../benchmarks/campaign_tick.rs).
 
-Database model 14 is required. The migration preserves existing results and
-performance data and builds campaign caches lazily. The live deployment and its
-database were not changed during this work.
+Campaign caches build lazily from scientific results and task performance.
+The current fresh schema is model 15; see [compatibility](compatibility.md).

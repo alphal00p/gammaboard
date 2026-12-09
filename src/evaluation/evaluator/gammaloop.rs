@@ -1,388 +1,103 @@
-#[cfg(test)]
-use super::gammaloop_config::GammaLoopPreprocessing;
-pub use super::gammaloop_config::{GammaLoopParams, TrainingProjection};
+pub use super::gammaloop_config::{
+    BinSelector, CombinationProjection, GammaLoopParams, ObservableComponent, TrainingProjection,
+};
 use crate::core::EngineResultExt;
 #[cfg(test)]
 use crate::{AccumulatorConfig, AccumulatorState, BatchResult};
 use gammalooprs::integrands::process::EvaluationTarget;
-use std::{any::Any, ops::ControlFlow, panic::AssertUnwindSafe};
+use std::{any::Any, panic::AssertUnwindSafe};
 
-use gammaloop_api::{
-    CLISettings,
-    state::{CommandHistory, RunHistory, State},
-};
-use gammalooprs::graph::GroupId;
+use gammaloop_api::state::State;
 use gammalooprs::initialisation::initialise;
-use gammalooprs::integrands::HasIntegrand;
 use gammalooprs::integrands::evaluation::EvaluationResult;
 use gammalooprs::integrands::process::{
     GaussianReferenceFunction, MomentumSpaceEvaluationInput, ProcessIntegrand,
-    SamplingChannelInspection,
 };
 use gammalooprs::model::Model;
+#[cfg(test)]
 use gammalooprs::settings::RuntimeSettings;
-use gammalooprs::settings::runtime::{
-    DiscreteGraphSamplingType, Precision, SamplingSettings, SamplingSettingsParser,
-    StabilityLevelSetting,
-};
+use gammalooprs::settings::runtime::SamplingSettings;
 use gammalooprs::utils::F;
-use serde::Serialize;
 use serde_json::{Value as JsonValue, json};
 use symbolica::numerical_integration::Sample;
 
 use crate::{
-    Batch, Domain, DomainBranch, EngineError,
+    Batch, EngineError,
     evaluation::{EvalBatchOptions, Evaluator, GammaLoopAccumulatorState},
-    resources::resolve_resource_path,
 };
 
 pub struct GammaLoopEvaluator {
     integrand: ProcessIntegrand,
     model: Model,
-    metadata: GammaLoopMetadata,
+    metadata: JsonValue,
+    descriptor: crate::EvaluatorDescriptor,
     momentum_space: bool,
-    training_projection: TrainingProjection,
     graph_groups: Option<Vec<usize>>,
-    domain: Domain,
     reference_gaussian: Option<GaussianReferenceFunction>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-struct GammaLoopMetadata {
-    kind: &'static str,
-    state_folder: String,
-    process_id: usize,
-    integrand_name: String,
-    momentum_space: bool,
-    coordinate_space: &'static str,
-    domain_axes: Vec<&'static str>,
-    graph_groups: Option<Vec<usize>>,
-    sampling_channels: Vec<SamplingChannelInspection>,
-    sampling: SamplingSettingsParser,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reference_gaussian: Option<GaussianReferenceFunction>,
+    /// Bound against the saved observable definition identified here.
+    observable_components: Vec<(String, super::gammaloop_config::BoundObservableComponent)>,
+    observable_definition: Option<crate::evaluation::observables::ObservableDefinitionId>,
 }
 
 impl GammaLoopEvaluator {
     fn load_integrand_and_model(
-        mut params: GammaLoopParams,
-    ) -> Result<(ProcessIntegrand, Model, GammaLoopMetadata), EngineError> {
-        params.state_folder = resolve_resource_path(&params.state_folder).map_err(|err| {
-            EngineError::build(format!(
-                "failed to resolve gammaloop state_folder '{}': {err}",
-                params.state_folder.display()
-            ))
-        })?;
+        params: &GammaLoopParams,
+    ) -> Result<
+        (
+            ProcessIntegrand,
+            Model,
+            std::sync::Arc<super::gammaloop_metadata::Description>,
+        ),
+        EngineError,
+    > {
+        let description = super::gammaloop_metadata::inspect(params)?;
         crate::activate_symbolica_oem_license().build_err()?;
-        initialise()
-            .map_err(|err| EngineError::build(format!("gammaloop initialization: {err}")))?;
-        if params.momentum_space && params.reference_gaussian.is_some() {
-            return Err(EngineError::invalid_input(
-                "reference_gaussian requires x-space evaluation to exercise sampling maps",
-            ));
-        }
-        let selection = if params.preprocessing.commands.is_empty() && params.process_id.is_none() {
-            params.integrand_name.as_ref().map(|name| {
-                gammalooprs::processes::ProcessLoadSelection {
-                    integrand_selectors: vec![
-                        gammalooprs::processes::ProcessLoadIntegrandSelector::Name(name.clone()),
-                    ],
-                    ..Default::default()
-                }
-            })
-        } else {
-            None
+        initialise().build_err()?;
+        let selection = gammalooprs::processes::ProcessLoadSelection {
+            integrand_selectors: vec![
+                gammalooprs::processes::ProcessLoadIntegrandSelector::Qualified {
+                    process_name: description.integrand.process_name.clone(),
+                    integrand_name: description.integrand.integrand_name.clone(),
+                },
+            ],
+            ..Default::default()
         };
-        let mut state =
-            State::load_with_selection(params.state_folder.clone(), None, None, selection.as_ref())
-                .map_err(|err| {
-                    EngineError::build(format!(
-                        "failed to load state from {}: {err:#}",
-                        params.state_folder.display()
-                    ))
-                })?;
-        Self::run_preprocessing(&params, &mut state)?;
+        let mut state = State::load_at_revision(
+            description.path.clone(),
+            &description.integrand.saved_revision,
+            Some(&selection),
+        )
+        .build_err()?;
         state
             .activate_loaded_integrand_backends(false)
             .build_err()?;
-
-        let (process_id, integrand_name) = state
-            .find_integrand_ref(params.process_id.as_ref(), params.integrand_name.as_ref())
-            .map_err(|err| EngineError::build(format!("failed to find integrand: {err}")))?;
-
+        // Selective loading renumbers process IDs; names preserve the saved identity.
+        let process =
+            gammaloop_api::state::ProcessRef::Name(description.integrand.process_name.clone());
+        let (process_id, name) = state
+            .find_integrand_ref(Some(&process), Some(&description.integrand.integrand_name))
+            .build_err()?;
         let model = state
-            .resolve_model_for_integrand(process_id, &integrand_name)
+            .resolve_model_for_integrand(process_id, &name)
             .build_err()?;
         let integrand = state
             .process_list
-            .get_integrand_mut(process_id, integrand_name.clone())
+            .get_integrand_mut(process_id, name)
             .build_err()?;
-        let selected_names = integrand.get_settings().sampling.selected_graph_names();
-        let mut integrand = integrand
-            .clone_with_selected_graph_groups(&model, selected_names)
+        *integrand.get_mut_settings() =
+            serde_json::from_value(description.integrand.effective_settings.clone()).build_err()?;
+        let selected = integrand.get_settings().sampling.selected_graph_names();
+        let integrand = integrand
+            .clone_with_selected_graph_groups(&model, selected)
             .build_err()?;
-        if params.use_f128 {
-            let levels = &mut integrand.get_mut_settings().stability.levels;
-            levels.retain(|level| level.precision != Precision::Double);
-            if levels.is_empty() {
-                levels.push(StabilityLevelSetting::default_quad());
-            }
-        }
-        let reference_gaussian = params
-            .reference_gaussian
-            .as_ref()
-            .map(|reference| reference.for_integrand(&integrand))
-            .transpose()
-            .build_err()?;
-        let sampling_channels =
-            Self::sampling_channels(&integrand, params.graph_groups.as_deref())?;
-        let momentum_space = params.momentum_space;
-        let metadata = GammaLoopMetadata {
-            kind: "gammaloop",
-            state_folder: params.state_folder.to_string_lossy().into_owned(),
-            process_id,
-            integrand_name,
-            momentum_space,
-            coordinate_space: if momentum_space {
-                "momentum_space"
-            } else {
-                "x_space"
-            },
-            domain_axes: Self::domain_axes(&integrand),
-            graph_groups: params.graph_groups,
-            sampling_channels,
-            sampling: integrand.get_settings().sampling.as_parser(),
-            reference_gaussian,
-        };
-        Ok((integrand, model, metadata))
+        Ok((integrand, model, description))
     }
 
-    fn sampling_channels(
-        integrand: &ProcessIntegrand,
-        selected_groups: Option<&[usize]>,
-    ) -> Result<Vec<SamplingChannelInspection>, EngineError> {
-        let Some(parameters) = integrand
-            .get_settings()
-            .sampling
-            .get_parameterization_settings()
-        else {
-            return Ok(Vec::new());
-        };
-        integrand
-            .graph_group_master_names()
-            .into_iter()
-            .enumerate()
-            .filter(|(group, _)| selected_groups.is_none_or(|selected| selected.contains(group)))
-            .map(|(_, name)| {
-                let graph_id = integrand
-                    .find_graph_id_by_name(name)
-                    .ok_or_else(|| EngineError::build(format!("missing master graph '{name}'")))?;
-                let setup = match integrand {
-                    ProcessIntegrand::Amplitude(amplitude) => {
-                        &amplitude.data.graph_terms[graph_id].multi_channeling_setup
-                    }
-                    ProcessIntegrand::CrossSection(cross_section) => {
-                        &cross_section.data.graph_terms[graph_id].multi_channeling_setup
-                    }
-                };
-                Ok(setup
-                    .canonical_sampling_catalogue(name, &parameters)
-                    .build_err()?
-                    .inspection())
-            })
-            .collect()
-    }
-
-    pub fn resolve_domain_from_params(params: GammaLoopParams) -> Result<Domain, EngineError> {
-        match std::panic::catch_unwind(AssertUnwindSafe(|| -> Result<Domain, EngineError> {
-            let graph_groups = params.graph_groups.clone();
-            let (integrand, _model, metadata) = Self::load_integrand_and_model(params)?;
-            Self::build_domain(&integrand, metadata.momentum_space, graph_groups.as_deref())
-        })) {
-            Ok(result) => result,
-            Err(payload) => Err(EngineError::build(format!(
-                "gammaloop domain resolution panicked: {}",
-                Self::panic_message(payload)
-            ))),
-        }
-    }
-
-    fn build_domain(
-        integrand: &ProcessIntegrand,
-        momentum_space: bool,
-        selected_graph_groups: Option<&[usize]>,
-    ) -> Result<Domain, EngineError> {
-        fn continuous_leaf(
-            integrand: &ProcessIntegrand,
-            momentum_space: bool,
-            discrete_selection: &[usize],
-        ) -> Result<Domain, EngineError> {
-            let dims = if momentum_space {
-                let dims = integrand.get_n_dim();
-                if !dims.is_multiple_of(3) {
-                    return Err(EngineError::build(format!(
-                        "gammaloop momentum-space domain dimension must be divisible by 3, got {dims}"
-                    )));
-                }
-                dims
-            } else {
-                integrand
-                    .expected_x_space_dimension(discrete_selection)
-                    .map_err(|err| {
-                        EngineError::build(format!(
-                            "failed to infer x-space dimensions for selection {:?}: {err}",
-                            discrete_selection
-                        ))
-                    })?
-            };
-            Ok(Domain::continuous(dims))
-        }
-
-        fn build_group_branch(
-            integrand: &ProcessIntegrand,
-            momentum_space: bool,
-            group_idx: usize,
-        ) -> Result<Domain, EngineError> {
-            let settings = integrand.get_settings();
-            let SamplingSettings::DiscreteGraphs(discrete_settings) = &settings.sampling else {
-                return continuous_leaf(integrand, momentum_space, &[]);
-            };
-
-            let group_id = GroupId::from(group_idx);
-            let base_selection = [group_idx];
-
-            if discrete_settings.sample_orientations {
-                let orientation_count =
-                    integrand.group_orientation_count(group_id).ok_or_else(|| {
-                        EngineError::build(format!(
-                            "failed to infer orientation count for graph group {group_idx}"
-                        ))
-                    })?;
-                let orientation_branches = (0..orientation_count)
-                    .map(|orientation_idx| {
-                        let mut selection = vec![group_idx, orientation_idx];
-                        let domain = match &discrete_settings.sampling_type {
-                            DiscreteGraphSamplingType::SamplingMultiChanneling(_) => {
-                                let channel_count =
-                                    integrand.group_channel_count(group_id).ok_or_else(|| {
-                                        EngineError::build(format!(
-                                            "failed to infer channel count for graph group {group_idx}"
-                                        ))
-                                    })?;
-                                let channel_branches = (0..channel_count)
-                                    .map(|channel_idx| {
-                                        selection.push(channel_idx);
-                                        let leaf = continuous_leaf(
-                                            integrand,
-                                            momentum_space,
-                                            selection.as_slice(),
-                                        )?;
-                                        selection.pop();
-                                        Ok(DomainBranch::new(channel_idx, leaf))
-                                    })
-                                    .collect::<Result<Vec<_>, EngineError>>()?;
-                                Domain::discrete(Some("channel".to_string()), channel_branches)
-                            }
-                            _ => continuous_leaf(integrand, momentum_space, selection.as_slice())?,
-                        };
-                        Ok(DomainBranch::new(orientation_idx, domain))
-                    })
-                    .collect::<Result<Vec<_>, EngineError>>()?;
-                return Ok(Domain::discrete(
-                    Some("orientation".to_string()),
-                    orientation_branches,
-                ));
-            }
-
-            match &discrete_settings.sampling_type {
-                DiscreteGraphSamplingType::SamplingMultiChanneling(_) => {
-                    let channel_count =
-                        integrand.group_channel_count(group_id).ok_or_else(|| {
-                            EngineError::build(format!(
-                                "failed to infer channel count for graph group {group_idx}"
-                            ))
-                        })?;
-                    let channel_branches = (0..channel_count)
-                        .map(|channel_idx| {
-                            let selection = [group_idx, channel_idx];
-                            let leaf =
-                                continuous_leaf(integrand, momentum_space, selection.as_slice())?;
-                            Ok(DomainBranch::new(channel_idx, leaf))
-                        })
-                        .collect::<Result<Vec<_>, EngineError>>()?;
-                    Ok(Domain::discrete(
-                        Some("channel".to_string()),
-                        channel_branches,
-                    ))
-                }
-                _ => continuous_leaf(integrand, momentum_space, &base_selection),
-            }
-        }
-
-        match integrand.get_settings().sampling.clone() {
-            SamplingSettings::Default(_) | SamplingSettings::MultiChanneling(_) => {
-                if selected_graph_groups.is_some() {
-                    return Err(EngineError::build(
-                        "gammaloop graph_groups requires discrete graph sampling",
-                    ));
-                }
-                continuous_leaf(integrand, momentum_space, &[])
-            }
-            SamplingSettings::DiscreteGraphs(_) => {
-                let group_count = integrand.graph_group_master_names().len();
-                let group_indices = selected_graph_groups
-                    .map(|indices| indices.to_vec())
-                    .unwrap_or_else(|| (0..group_count).collect());
-                if group_indices.is_empty() {
-                    return Err(EngineError::build(
-                        "gammaloop graph_groups must select at least one graph group",
-                    ));
-                }
-                let mut group_branches = Vec::with_capacity(group_indices.len());
-                for (local_group_idx, group_idx) in group_indices.iter().copied().enumerate() {
-                    if group_idx >= group_count {
-                        return Err(EngineError::build(format!(
-                            "gammaloop graph_groups contains {group_idx}, but the integrand has {group_count} graph groups"
-                        )));
-                    }
-                    if group_indices[..local_group_idx].contains(&group_idx) {
-                        return Err(EngineError::build(format!(
-                            "gammaloop graph_groups contains duplicate graph group {group_idx}"
-                        )));
-                    }
-                    let branch = build_group_branch(integrand, momentum_space, group_idx)?;
-                    group_branches.push(DomainBranch::new(local_group_idx, branch));
-                }
-                if group_branches.is_empty() {
-                    return Err(EngineError::build(
-                        "failed to infer gammaloop domain: no graph groups found",
-                    ));
-                }
-                Ok(Domain::discrete(
-                    Some("graph_group".to_string()),
-                    group_branches,
-                ))
-            }
-        }
-    }
-
-    fn domain_axes(integrand: &ProcessIntegrand) -> Vec<&'static str> {
-        match integrand.get_settings().sampling.clone() {
-            SamplingSettings::Default(_) | SamplingSettings::MultiChanneling(_) => Vec::new(),
-            SamplingSettings::DiscreteGraphs(discrete_settings) => {
-                let mut axes = vec!["graph_group"];
-                if discrete_settings.sample_orientations {
-                    axes.push("orientation");
-                }
-                if matches!(
-                    discrete_settings.sampling_type,
-                    DiscreteGraphSamplingType::SamplingMultiChanneling(_)
-                ) {
-                    axes.push("channel");
-                }
-                axes
-            }
-        }
+    #[cfg(test)]
+    pub fn resolve_domain_from_params(
+        params: GammaLoopParams,
+    ) -> Result<crate::Domain, EngineError> {
+        Ok(super::gammaloop_metadata::inspect(&params)?.domain.clone())
     }
 
     fn panic_message(payload: Box<dyn Any + Send>) -> String {
@@ -412,60 +127,35 @@ impl GammaLoopEvaluator {
         }
     }
 
-    fn run_preprocessing(params: &GammaLoopParams, state: &mut State) -> Result<(), EngineError> {
-        let mut run_history = RunHistory::default();
-        let mut cli_settings = CLISettings::default();
-        cli_settings.state.folder = params.state_folder.clone();
-        cli_settings.session.read_only_state = params.preprocessing.read_only;
-        let mut default_runtime_settings = RuntimeSettings::default();
-
-        for (index, raw_command) in params.preprocessing.commands.iter().enumerate() {
-            let command = CommandHistory::from_raw_string(raw_command).map_err(|err| {
-                EngineError::build(format!(
-                    "failed to parse preprocessing.commands[{index}] '{raw_command}': {err}"
-                ))
-            })?;
-
-            tracing::info!(
-                index,
-                command = raw_command,
-                read_only = params.preprocessing.read_only,
-                "running gammaloop preprocessing command"
-            );
-
-            let execution = command
-                .command
-                .run(
-                    state,
-                    &mut run_history,
-                    &mut cli_settings,
-                    &mut default_runtime_settings,
-                )
-                .map_err(|err| {
-                    EngineError::build(format!(
-                        "failed to execute preprocessing.commands[{index}] '{raw_command}': {err}"
-                    ))
-                })?;
-
-            if let ControlFlow::Break(_) = execution.flow {
-                return Err(EngineError::build(format!(
-                    "preprocessing.commands[{index}] triggered flow break and is not supported: '{}'",
-                    raw_command
-                )));
-            }
-        }
-
-        Ok(())
-    }
-
     pub fn from_params(params: GammaLoopParams) -> Result<Self, EngineError> {
         match std::panic::catch_unwind(AssertUnwindSafe(|| -> Result<Self, EngineError> {
-            let (mut integrand, model, metadata) = Self::load_integrand_and_model(params.clone())?;
-            let domain = Self::build_domain(
-                &integrand,
-                metadata.momentum_space,
-                params.graph_groups.as_deref(),
-            )?;
+            let (mut integrand, model, description) = Self::load_integrand_and_model(&params)?;
+            let descriptor = description.descriptor(&params)?;
+            let observable_components = description.observable_components(&params)?;
+            let observable_definition = description
+                .integrand
+                .observables
+                .as_ref()
+                .map(|observables| observables.definition.id());
+            let reference_gaussian = params
+                .reference_gaussian
+                .as_ref()
+                .map(|reference| reference.for_integrand(&integrand))
+                .transpose()
+                .build_err()?;
+            let mut metadata = description.metadata(&params);
+            if let Some(reference) = &reference_gaussian {
+                metadata["reference_gaussian"] = json!(reference);
+            }
+            let graph_groups = (!description.integrand.domain.axes().is_empty()).then(|| {
+                description
+                    .integrand
+                    .domain
+                    .branches()
+                    .iter()
+                    .filter_map(|b| b.evaluation_group.map(|id| id.0))
+                    .collect()
+            });
             // Native map compilation needs a larger stack, especially in debug
             // builds. Join before returning; evaluation stays on the worker thread.
             std::thread::scope(|scope| {
@@ -488,12 +178,13 @@ impl GammaLoopEvaluator {
             Ok(Self {
                 integrand,
                 model,
-                momentum_space: metadata.momentum_space,
-                reference_gaussian: metadata.reference_gaussian.clone(),
+                momentum_space: params.momentum_space,
+                reference_gaussian,
                 metadata,
-                training_projection: params.training_projection,
-                graph_groups: params.graph_groups,
-                domain,
+                descriptor,
+                graph_groups,
+                observable_components,
+                observable_definition,
             })
         })) {
             Ok(result) => result,
@@ -579,10 +270,15 @@ impl GammaLoopEvaluator {
                 (None, None, None)
             }
             SamplingSettings::DiscreteGraphs(_) => {
-                Self::call_external("resolve_discrete_selection", || {
+                let selection = Self::call_external("resolve_discrete_selection", || {
                     self.integrand
                         .resolve_discrete_selection(discrete_dim.as_slice())
-                })?
+                })?;
+                (
+                    selection.group_id,
+                    selection.orientation_id,
+                    selection.channel_id,
+                )
             }
         };
 
@@ -662,24 +358,17 @@ impl GammaLoopEvaluator {
                             Default::default(),
                         )
                         .map(|mut batch| batch.samples.remove(0)),
-                    None => match &mut self.integrand {
-                        ProcessIntegrand::Amplitude(integrand) => integrand.evaluate_sample(
-                            &sample,
-                            &self.model,
-                            F(point.total_weight()),
+                    None => self
+                        .integrand
+                        .evaluate_samples_raw(
+                            EvaluationTarget::Physical(&self.model),
+                            std::slice::from_ref(&sample),
                             1,
                             false,
-                            Default::default(),
-                        ),
-                        ProcessIntegrand::CrossSection(integrand) => integrand.evaluate_sample(
-                            &sample,
-                            &self.model,
-                            F(point.total_weight()),
-                            1,
                             false,
                             Default::default(),
-                        ),
-                    },
+                        )
+                        .map(|mut batch| batch.samples.remove(0)),
                 })?
             };
             let value = Self::project_result_value(&result);
@@ -717,15 +406,10 @@ fn set_top_level_sample_weight(sample: &mut Sample<F<f64>>, integrator_weight: F
 
 impl Evaluator for GammaLoopEvaluator {
     fn descriptor(&self) -> crate::EvaluatorDescriptor {
-        let mut d =
-            crate::EvaluatorDescriptor::complex(self.domain.clone(), self.training_projection);
-        d.observables = true;
-        d.details = true;
-        d.diagnostics = true;
-        d
+        self.descriptor.clone()
     }
     fn metadata(&self) -> JsonValue {
-        serde_json::to_value(&self.metadata).unwrap_or_else(|_| json!({}))
+        self.metadata.clone()
     }
     fn evaluate(
         &mut self,
@@ -734,14 +418,47 @@ impl Evaluator for GammaLoopEvaluator {
         emit: &mut dyn FnMut(crate::SampleOutput) -> Result<(), EngineError>,
     ) -> Result<(), EngineError> {
         request.validate(&self.descriptor())?;
-        let mut observables = if request.observables {
-            Some(Self::call_external("new_observable_accumulator", || {
+        enum Output {
+            Real,
+            Imag,
+            Observable(usize),
+        }
+        let outputs = request
+            .components
+            .iter()
+            .map(|name| match name.as_str() {
+                "real" => Ok(Output::Real),
+                "imag" => Ok(Output::Imag),
+                _ => self
+                    .observable_components
+                    .iter()
+                    .position(|(component, _)| component == name)
+                    .map(Output::Observable)
+                    .ok_or_else(|| {
+                        EngineError::eval(format!("unsupported GammaLoop component {name}"))
+                    }),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        // Observable components need each draw's events, not its histograms.
+        let prepare = request.observables
+            || outputs
+                .iter()
+                .any(|output| matches!(output, Output::Observable(_)));
+        let mut observables = if prepare {
+            let runtime = Self::call_external("new_observable_accumulator", || {
                 self.integrand.new_observable_accumulator()
-            })?)
+            })?;
+            if !self.observable_components.is_empty()
+                && Some(runtime.definition().id()) != self.observable_definition
+            {
+                return Err(EngineError::eval(
+                    "the integrand's observable definition differs from the one its components were bound to",
+                ));
+            }
+            Some(runtime)
         } else {
             None
         };
-        let empty = observables.as_ref().map(|o| o.snapshot_bundle());
         for point in batch.points() {
             let results = self.evaluate_native_batch(
                 &Batch::new(vec![point.clone()]),
@@ -750,11 +467,25 @@ impl Evaluator for GammaLoopEvaluator {
             )?;
             let result = &results[0];
             let value = Self::project_result_value(result);
+            let prepared = observables
+                .as_mut()
+                .map(|observables| {
+                    Self::call_external("prepare_observable_sample", || {
+                        observables.prepare_sample(&result.event_groups, &F(point.total_weight()))
+                    })
+                })
+                .transpose()?;
             let mut sample = crate::SampleOutput::values(
-                request
-                    .components
+                outputs
                     .iter()
-                    .map(|name| if name == "real" { value.re } else { value.im })
+                    .map(|output| match output {
+                        Output::Real => value.re,
+                        Output::Imag => value.im,
+                        Output::Observable(index) => self.observable_components[*index].1.value(
+                            prepared.as_ref().expect("prepared above"),
+                            point.total_weight(),
+                        ),
+                    })
                     .collect(),
             );
             if request.details {
@@ -768,14 +499,14 @@ impl Evaluator for GammaLoopEvaluator {
                 sample.diagnostics =
                     Some(GammaLoopAccumulatorState::diagnostics_from_evaluation_results(&results));
             }
-            if let Some(observables) = &mut observables {
-                Self::call_external("reset_observable_sample", || {
-                    observables.restore_snapshot_bundle(empty.as_ref().unwrap())
-                })?;
-                Self::call_external("accumulate_observable_sample", || {
-                    observables.accumulate_sample(&result.event_groups, &F(1.0))
-                })?;
-                sample.observables = Some(observables.snapshot_bundle());
+            if let (true, Some(observables), Some(prepared)) =
+                (request.observables, &observables, prepared)
+            {
+                sample.observable_sample =
+                    Some(crate::evaluation::observables::SampleContribution {
+                        definition: observables.definition().clone(),
+                        sample: prepared,
+                    });
             }
             emit(sample)?;
         }

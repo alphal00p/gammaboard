@@ -1,0 +1,170 @@
+{
+  "candidate/readout/nlo-os/r1/complete.json": {
+    "requests": 112
+  },
+  "candidate/readout/nlo-os/r1/cleanup.json": {
+    "clean": true,
+    "errors": [],
+    "elapsed_seconds": 2.2210767855867743,
+    "runtime_directory": "/tmp/gmb-scale-_zx8bxsf"
+  },
+  "candidate/readout/nlo-os/r2/cleanup.json": {
+    "clean": true,
+    "errors": [],
+    "elapsed_seconds": 2.438298233784735,
+    "runtime_directory": "/tmp/gmb-scale-rpxkx297"
+  },
+  "candidate/readout/nlo-os/r2/complete.json": {
+    "requests": 112
+  },
+  "candidate/readout/nlo-os/r0/cleanup.json": {
+    "clean": true,
+    "errors": [],
+    "elapsed_seconds": 2.43030923884362,
+    "runtime_directory": "/tmp/gmb-scale-i6q0nm2a"
+  },
+  "candidate/readout/nlo-os/r0/complete.json": {
+    "requests": 112
+  },
+  "candidate/readout/large/r2/complete.json": {
+    "requests": 84,
+    "capacity_limited_campaigns": [
+      [
+        50,
+        0
+      ],
+      [
+        50,
+        4
+      ]
+    ]
+  },
+  "candidate/readout/large/r2/cleanup.json": {
+    "clean": true,
+    "errors": [],
+    "elapsed_seconds": 2.225648677907884,
+    "runtime_directory": "/tmp/gmb-scale-3f2dvkbr"
+  },
+  "candidate/readout/large/r1/cleanup.json": {
+    "clean": true,
+    "errors": [],
+    "elapsed_seconds": 2.324216339737177,
+    "runtime_directory": "/tmp/gmb-scale-pjmmjj5a"
+  },
+  "candidate/readout/large/r1/complete.json": {
+    "requests": 84,
+    "capacity_limited_campaigns": [
+      [
+        50,
+        0
+      ],
+      [
+        50,
+        4
+      ]
+    ]
+  },
+  "candidate/readout/large/r0/cleanup.json": {
+    "clean": true,
+    "errors": [],
+    "elapsed_seconds": 2.2276776852086186,
+    "runtime_directory": "/tmp/gmb-scale-ggj6ycre"
+  },
+  "candidate/readout/large/r0/complete.json": {
+    "requests": 84,
+    "capacity_limited_campaigns": [
+      [
+        50,
+        0
+      ],
+      [
+        50,
+        4
+      ]
+    ]
+  },
+  "main/readout/nlo-os/r0/complete.json": {
+    "requests": 112
+  },
+  "main/readout/nlo-os/r0/cleanup.json": {
+    "clean": true,
+    "errors": [],
+    "elapsed_seconds": 2.426310575567186,
+    "runtime_directory": "/tmp/gmb-scale-6r8k2v63"
+  },
+  "main/readout/nlo-os/r1/cleanup.json": {
+    "clean": true,
+    "errors": [],
+    "elapsed_seconds": 2.224602948874235,
+    "runtime_directory": "/tmp/gmb-scale-gcaack_t"
+  },
+  "main/readout/nlo-os/r1/complete.json": {
+    "requests": 112
+  },
+  "main/readout/nlo-os/r2/cleanup.json": {
+    "clean": true,
+    "errors": [],
+    "elapsed_seconds": 2.4289491903036833,
+    "runtime_directory": "/tmp/gmb-scale-bt6dptbt"
+  },
+  "main/readout/nlo-os/r2/complete.json": {
+    "requests": 112
+  },
+  "main/readout/large/r1/cleanup.json": {
+    "clean": true,
+    "errors": [],
+    "elapsed_seconds": 2.4516844153404236,
+    "runtime_directory": "/tmp/gmb-scale-0hhwsft6"
+  },
+  "main/readout/large/r1/complete.json": {
+    "requests": 84,
+    "capacity_limited_campaigns": [
+      [
+        50,
+        0
+      ],
+      [
+        50,
+        4
+      ]
+    ]
+  },
+  "main/readout/large/r2/complete.json": {
+    "requests": 84,
+    "capacity_limited_campaigns": [
+      [
+        50,
+        0
+      ],
+      [
+        50,
+        4
+      ]
+    ]
+  },
+  "main/readout/large/r2/cleanup.json": {
+    "clean": true,
+    "errors": [],
+    "elapsed_seconds": 2.448007741011679,
+    "runtime_directory": "/tmp/gmb-scale-3tmsartl"
+  },
+  "main/readout/large/r0/cleanup.json": {
+    "clean": true,
+    "errors": [],
+    "elapsed_seconds": 2.2842582874000072,
+    "runtime_directory": "/tmp/gmb-scale-g8bgbuhv"
+  },
+  "main/readout/large/r0/complete.json": {
+    "requests": 84,
+    "capacity_limited_campaigns": [
+      [
+        50,
+        0
+      ],
+      [
+        50,
+        4
+      ]
+    ]
+  }
+}

@@ -1,0 +1,192 @@
+{
+  "definition": {
+    "default_clustered_pdgs": null,
+    "process_info": null,
+    "settings": {
+      "observables": {
+        "synthetic_000000": {
+          "kind": "continuous",
+          "log_x_axis": false,
+          "log_y_axis": false,
+          "n_bins": 4,
+          "quantity": "synthetic_000000",
+          "title": "Synthetic observable",
+          "type_description": "AL",
+          "x_max": 1.0,
+          "x_min": 0.0
+        }
+      },
+      "quantities": {
+        "synthetic_000000": {
+          "pdgs": [
+            1
+          ],
+          "quantity": "Px",
+          "type": "particle"
+        }
+      },
+      "selectors": {}
+    },
+    "version": 5
+  },
+  "histograms": {
+    "synthetic_000000": {
+      "bins": [
+        {
+          "bin_id": null,
+          "centered": {
+            "co_moment": 0.0,
+            "count": 1,
+            "mean_left": 0.49818618839138346,
+            "mean_right": 0.49818618839138346
+          },
+          "entry_count": 1,
+          "label": null,
+          "mitigated_fill_count": 0,
+          "sum_weights": 0.49818618839138346,
+          "sum_weights_squared": 0.248189478303935,
+          "x_max": 0.25,
+          "x_min": 0.0
+        },
+        {
+          "bin_id": null,
+          "centered": {
+            "co_moment": 0.0,
+            "count": 1,
+            "mean_left": 0.0,
+            "mean_right": 0.0
+          },
+          "entry_count": 0,
+          "label": null,
+          "mitigated_fill_count": 0,
+          "sum_weights": 0.0,
+          "sum_weights_squared": 0.0,
+          "x_max": 0.5,
+          "x_min": 0.25
+        },
+        {
+          "bin_id": null,
+          "centered": {
+            "co_moment": 0.0,
+            "count": 1,
+            "mean_left": 0.0,
+            "mean_right": 0.0
+          },
+          "entry_count": 0,
+          "label": null,
+          "mitigated_fill_count": 0,
+          "sum_weights": 0.0,
+          "sum_weights_squared": 0.0,
+          "x_max": 0.75,
+          "x_min": 0.5
+        },
+        {
+          "bin_id": null,
+          "centered": {
+            "co_moment": 0.0,
+            "count": 1,
+            "mean_left": 0.49818618839138346,
+            "mean_right": 0.49818618839138346
+          },
+          "entry_count": 1,
+          "label": null,
+          "mitigated_fill_count": 0,
+          "sum_weights": 0.49818618839138346,
+          "sum_weights_squared": 0.248189478303935,
+          "x_max": 1.0,
+          "x_min": 0.75
+        }
+      ],
+      "correlations": {
+        "aggregates": [],
+        "estimator": {
+          "type": "unmodified"
+        },
+        "in_range_total": {
+          "centered": {
+            "co_moment": 0.0,
+            "count": 1,
+            "mean_left": 0.9963723767827669,
+            "mean_right": 0.9963723767827669
+          },
+          "pending": 0.0,
+          "sum": 0.99275791321574
+        },
+        "including_flows_total": {
+          "centered": {
+            "co_moment": 0.0,
+            "count": 1,
+            "mean_left": 0.9963723767827669,
+            "mean_right": 0.9963723767827669
+          },
+          "pending": 0.0,
+          "sum": 0.99275791321574
+        },
+        "mode": {
+          "type": "none"
+        },
+        "original_bin_count": 4,
+        "rebinned": false,
+        "rows": [
+          [],
+          [],
+          [],
+          [],
+          [],
+          []
+        ]
+      },
+      "discrete_min_bin_id": null,
+      "discrete_ordering": null,
+      "include_upper_edge": false,
+      "kind": "continuous",
+      "log_x_axis": false,
+      "log_y_axis": false,
+      "overflow_bin": {
+        "bin_id": null,
+        "centered": {
+          "co_moment": 0.0,
+          "count": 1,
+          "mean_left": 0.0,
+          "mean_right": 0.0
+        },
+        "entry_count": 0,
+        "label": null,
+        "mitigated_fill_count": 0,
+        "sum_weights": 0.0,
+        "sum_weights_squared": 0.0,
+        "x_max": null,
+        "x_min": 1.0
+      },
+      "phase": "real",
+      "sample_count": 1,
+      "statistics": {
+        "in_range_entry_count": 2,
+        "mitigated_cluster_count": 0,
+        "nan_value_count": 0
+      },
+      "supports_misbinning_mitigation": true,
+      "title": "Synthetic observable",
+      "type_description": "AL",
+      "underflow_bin": {
+        "bin_id": null,
+        "centered": {
+          "co_moment": 0.0,
+          "count": 1,
+          "mean_left": 0.0,
+          "mean_right": 0.0
+        },
+        "entry_count": 0,
+        "label": null,
+        "mitigated_fill_count": 0,
+        "sum_weights": 0.0,
+        "sum_weights_squared": 0.0,
+        "x_max": 0.0,
+        "x_min": null
+      },
+      "value_transform": "identity",
+      "x_max": 1.0,
+      "x_min": 0.0
+    }
+  }
+}

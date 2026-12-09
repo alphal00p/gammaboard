@@ -4,7 +4,7 @@ use super::{EvaluationRequest, GammaLoopDiagnostics, SampleEvaluation, SampleOut
 use crate::EngineError;
 use serde::{Deserialize, Serialize};
 
-pub const ENCODING: &str = "gammaboard-evaluation-binary-v1";
+pub const ENCODING: &str = "gammaboard-evaluation-binary-v3";
 fn fail(s: impl Into<String>) -> EngineError {
     EngineError::eval(s)
 }
@@ -21,8 +21,8 @@ pub struct EvaluationResponse {
 
 #[derive(Default)]
 pub struct Encoder {
-    #[cfg(feature = "gammaloop")]
-    observables: super::observable_wire::Encoder,
+    #[cfg(feature = "symbolica")]
+    definition: Option<super::observables::ObservableBundleDefinition>,
     schema_sent: bool,
 }
 impl Encoder {
@@ -36,10 +36,37 @@ impl Encoder {
         for v in &sample.values {
             out.extend(v.to_le_bytes());
         }
-        #[cfg(feature = "gammaloop")]
+        #[cfg(feature = "symbolica")]
         if request.observables {
-            self.observables
-                .append_bundle(sample.observables.as_ref().unwrap(), out)?;
+            let (tag, bytes) = if let Some(contribution) = &sample.observable_sample {
+                match &self.definition {
+                    Some(definition) if definition != &contribution.definition => {
+                        return Err(fail("observable definition changed"));
+                    }
+                    None => self.definition = Some(contribution.definition.clone()),
+                    _ => (),
+                }
+                (
+                    1,
+                    contribution
+                        .sample
+                        .to_bytes()
+                        .map_err(|e| fail(e.to_string()))?,
+                )
+            } else {
+                (
+                    0,
+                    serde_json::to_vec(sample.observables.as_ref().unwrap())
+                        .map_err(|e| fail(e.to_string()))?,
+                )
+            };
+            out.push(tag);
+            out.extend(
+                u32::try_from(bytes.len())
+                    .map_err(|_| fail("observable frame too large"))?
+                    .to_le_bytes(),
+            );
+            out.extend(bytes);
         }
         if request.details {
             let d = sample.evaluation.as_ref().unwrap();
@@ -79,17 +106,17 @@ impl Encoder {
     /// Called only after a whole batch succeeds. A failed first batch must not
     /// suppress the schema on the next successful response.
     pub fn response(&mut self) -> Result<EvaluationResponse, EngineError> {
-        #[cfg(feature = "gammaloop")]
+        #[cfg(feature = "symbolica")]
         let schema = if !self.schema_sent {
-            self.observables
-                .schema()
+            self.definition
+                .as_ref()
                 .map(serde_json::to_value)
                 .transpose()
                 .map_err(|e| fail(e.to_string()))?
         } else {
             None
         };
-        #[cfg(not(feature = "gammaloop"))]
+        #[cfg(not(feature = "symbolica"))]
         let schema = None;
         self.schema_sent |= schema.is_some();
         Ok(EvaluationResponse {
@@ -108,21 +135,21 @@ fn optional_float(out: &mut Vec<u8>, value: Option<f64>) {
 
 #[derive(Default)]
 pub struct Decoder {
-    #[cfg(feature = "gammaloop")]
+    #[cfg(feature = "symbolica")]
     declared_schema: Option<serde_json::Value>,
-    #[cfg(feature = "gammaloop")]
-    observables: super::observable_wire::Decoder,
+    #[cfg(feature = "symbolica")]
+    definition: Option<super::observables::ObservableBundleDefinition>,
 }
 impl Decoder {
     pub fn with_schema(schema: Option<serde_json::Value>) -> Self {
-        #[cfg(feature = "gammaloop")]
+        #[cfg(feature = "symbolica")]
         {
             Self {
                 declared_schema: schema,
                 ..Default::default()
             }
         }
-        #[cfg(not(feature = "gammaloop"))]
+        #[cfg(not(feature = "symbolica"))]
         {
             let _ = schema;
             Self::default()
@@ -147,7 +174,7 @@ impl Decoder {
                 return Err(fail("evaluation result count mismatch"));
             }
             for sample in samples {
-                request.validate_sample(&sample)?;
+                validate_received(request, &sample)?;
                 emit(sample)?;
             }
             return Ok(());
@@ -155,28 +182,45 @@ impl Decoder {
         if response.encoding.as_deref() != Some(ENCODING) || response.samples.is_some() {
             return Err(fail("unsupported evaluation encoding"));
         }
-        #[cfg(feature = "gammaloop")]
+        #[cfg(feature = "symbolica")]
         if request.observables || response.observable_schema.is_some() {
             if let (Some(declared), Some(actual)) =
                 (&self.declared_schema, &response.observable_schema)
                 && declared != actual
+                && serde_json::from_value::<super::observables::ObservableBundleDefinition>(
+                    declared.clone(),
+                )
+                .ok()
+                .zip(
+                    serde_json::from_value::<super::observables::ObservableBundleDefinition>(
+                        actual.clone(),
+                    )
+                    .ok(),
+                )
+                .is_none_or(|(a, b)| a != b)
             {
                 return Err(fail("observable schema differs from descriptor"));
             }
             let schema = response
                 .observable_schema
                 .or_else(|| self.declared_schema.clone());
-            self.observables.install_schema(
-                schema
-                    .map(serde_json::from_value)
-                    .transpose()
-                    .map_err(|e| fail(e.to_string()))?,
-            )?;
+            if let Some(schema) = schema {
+                // Only sparse producers share a definition. Snapshot frames are self-contained.
+                let definition = serde_json::from_value(schema).map_err(|e| fail(e.to_string()))?;
+                if self
+                    .definition
+                    .as_ref()
+                    .is_some_and(|old| old != &definition)
+                {
+                    return Err(fail("observable definition changed"));
+                }
+                self.definition = Some(definition);
+            }
             self.declared_schema = None;
         }
-        #[cfg(not(feature = "gammaloop"))]
+        #[cfg(not(feature = "symbolica"))]
         if response.observable_schema.is_some() || request.observables {
-            return Err(fail("observables require gammaloop feature"));
+            return Err(fail("observables require symbolica feature"));
         }
         let mut input = Input(bytes);
         for _ in 0..count {
@@ -185,9 +229,42 @@ impl Decoder {
                     .map(|_| input.float())
                     .collect::<Result<_, _>>()?,
             );
-            #[cfg(feature = "gammaloop")]
+            #[cfg(feature = "symbolica")]
             if request.observables {
-                sample.observables = Some(self.observables.read_bundle(&mut input)?);
+                let tag = input.word::<1>()?[0];
+                let size = input.index()?;
+                let payload = input
+                    .0
+                    .get(..size)
+                    .ok_or_else(|| fail("truncated observable frame"))?;
+                match tag {
+                    0 => {
+                        sample.observables = Some(
+                            serde_json::from_slice(payload)
+                                .map_err(|e| fail(format!("invalid observable snapshot: {e}")))?,
+                        )
+                    }
+                    1 => {
+                        let definition = self
+                            .definition
+                            .as_ref()
+                            .ok_or_else(|| fail("missing observable definition"))?
+                            .clone();
+                        let contribution =
+                            super::observables::ObservableSample::from_bytes(payload)
+                                .map_err(|e| fail(e.to_string()))?;
+                        // Validate the definition and complete-draw contribution before emitting it.
+                        contribution
+                            .validate(&definition)
+                            .map_err(|e| fail(e.to_string()))?;
+                        sample.observable_sample = Some(super::observables::SampleContribution {
+                            definition,
+                            sample: contribution,
+                        });
+                    }
+                    _ => return Err(fail("unsupported observable representation")),
+                }
+                input.0 = &input.0[size..];
             }
             if request.details {
                 sample.evaluation = Some(SampleEvaluation {
@@ -216,7 +293,7 @@ impl Decoder {
                     total_canonical_physical_preparation_time_ms: input.optional_float()?,
                 });
             }
-            request.validate_sample(&sample)?;
+            validate_received(request, &sample)?;
             emit(sample)?;
         }
         if !input.0.is_empty() {
@@ -224,6 +301,18 @@ impl Decoder {
         }
         Ok(())
     }
+}
+
+fn validate_received(
+    request: &EvaluationRequest,
+    sample: &SampleOutput,
+) -> Result<(), EngineError> {
+    request.validate_sample(sample)?;
+    #[cfg(feature = "symbolica")]
+    if let Some(bundle) = &sample.observables {
+        super::reduction::validate_sample_bundle(bundle)?;
+    }
+    Ok(())
 }
 
 pub(crate) struct Input<'a>(pub(crate) &'a [u8]);
@@ -238,14 +327,9 @@ impl Input<'_> {
         self.0 = &self.0[N..];
         Ok(word)
     }
-    #[cfg(feature = "gammaloop")]
+    #[cfg(feature = "symbolica")]
     pub(crate) fn index(&mut self) -> Result<usize, EngineError> {
         Ok(u32::from_le_bytes(self.word()?) as usize)
-    }
-    #[cfg(feature = "gammaloop")]
-    pub(crate) fn count(&mut self) -> Result<usize, EngineError> {
-        usize::try_from(u64::from_le_bytes(self.word()?))
-            .map_err(|_| fail("observable counter overflow"))
     }
     fn counter(&mut self) -> Result<i64, EngineError> {
         let v = i64::from_le_bytes(self.word()?);
@@ -389,17 +473,28 @@ mod tests {
     }
 }
 
-#[cfg(all(test, feature = "gammaloop"))]
+#[cfg(all(test, feature = "symbolica"))]
 mod schema_tests {
     use super::*;
     #[test]
     fn discovery_schema_can_supply_first_binary_observable_response() {
-        let schema = serde_json::json!({"histograms":{}});
+        use super::super::observables::*;
+        let definition = ObservableBundleDefinition::default();
+        let schema = serde_json::to_value(&definition).unwrap();
+        let sample = definition
+            .worker()
+            .prepare_sample(&Vec::<Vec<Event<f64>>>::new(), &1.0)
+            .unwrap();
+        let bytes = sample.to_bytes().unwrap();
+        let mut row = 2_f64.to_le_bytes().to_vec();
+        row.push(1);
+        row.extend((bytes.len() as u32).to_le_bytes());
+        row.extend(bytes);
         let request = EvaluationRequest {
             observables: true,
             ..EvaluationRequest::values(vec!["real".into()])
         };
-        let mut decoder = Decoder::with_schema(Some(schema.clone()));
+        let mut decoder = Decoder::with_schema(Some(schema));
         for _ in 0..2 {
             decoder
                 .decode(
@@ -407,11 +502,13 @@ mod schema_tests {
                         encoding: Some(ENCODING.into()),
                         ..Default::default()
                     },
-                    &2_f64.to_le_bytes(),
+                    &row,
                     1,
                     &request,
-                    &mut |sample| {
-                        assert_eq!(serde_json::to_value(sample.observables).unwrap(), schema);
+                    &mut |output| {
+                        let actual = output.observable_sample.unwrap();
+                        assert_eq!(actual.sample, sample);
+                        assert_eq!(actual.definition, definition);
                         Ok(())
                     },
                 )

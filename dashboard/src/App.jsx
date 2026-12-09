@@ -77,8 +77,8 @@ function AppContent() {
   const { workspace: mode, runId: selectedRun, children: showChildRuns } = navigation;
   const setShowChildRuns = (value) => navigate({ children: value });
   const { runs, hasMoreRuns, loadMoreRuns, isLoadingMoreRuns, isLoadingRuns, selectedRunMissing } = useRuns({ includeChildren: showChildRuns, selectedRun });
-  const serverStatus = useServerStatus(3000);
-  const workersData = useWorkersData({ runId: null, pollMs: 3000 });
+  const serverStatus = useServerStatus(5000);
+  const workersData = useWorkersData({ runId: null, pollMs: 5000 });
   const [pendingRunSelection, setPendingRunSelection] = useState(null);
   const runList = asArray(runs);
 
@@ -102,11 +102,11 @@ function AppContent() {
     setPendingRunSelection(null);
   }, [pendingRunSelection, runList, navigate]);
 
-  const selectRunIncludingChildren = useCallback((runId) => {
+  const selectRunIncludingChildren = useCallback((runId, { standalone = false } = {}) => {
     // Navigate when requested, not when a later poll finally contains the run.
     // The user may open another workspace (and an unsaved draft) in between.
-    navigate({ workspace: "runs", runTab: "tasks", taskId: null, children: true });
-    setPendingRunSelection(runId);
+    setPendingRunSelection(null);
+    navigate({ workspace: "runs", runTab: "tasks", runId, taskId: null, ...(standalone ? {} : { children: true }) });
   }, [navigate]);
 
   const selectRun = useCallback((runId) => {

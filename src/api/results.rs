@@ -20,13 +20,38 @@ pub async fn run_results(
         if task_id.is_some_and(|id| id != task.id) {
             continue;
         }
-        let snapshot = store
+        let mut snapshot = store
             // Result exports must retain histograms and diagnostics. The compact
             // plot-history cache deliberately strips these potentially large fields.
             .get_task_output_snapshots(run_id, task.id, None, 1)
             .await?
             .into_iter()
             .next();
+        if !run.archived
+            && matches!(
+                task.task,
+                crate::core::RunTaskSpec::IntegrationCampaign { .. }
+            )
+            && crate::stores::campaign_resources::observables::latest(
+                store.pool(),
+                run_id,
+                task.id,
+            )
+            .await
+            .map_err(|e| ApiError::Internal(e.to_string()))?.is_some()
+            && let Some((id, observables)) = sqlx::query_as::<_, (i64, Value)>("SELECT p.id,expand_publication_fields(p.body,p.id)->'observables' FROM campaign_observable_outputs o JOIN task_publications p ON p.id=o.publication_id WHERE o.task_id=$1")
+                .bind(task.id).fetch_optional(store.pool()).await.map_err(|e|ApiError::Internal(e.to_string()))?
+        {
+            let output = snapshot.get_or_insert_with(|| crate::stores::TaskOutputSnapshot {
+                id: format!("observable-publication:{id}"),
+                run_id,
+                task_id: task.id.to_string(),
+                persisted_output: json!({}),
+                created_at: Some(chrono::Utc::now()),
+                sampler_uptime_ms: None,
+            });
+            output.persisted_output["observables"] = observables;
+        }
         tasks.push(json!({"id": task.id.to_string(), "name": task.name, "definition":task.task, "state": task.state, "failure_reason": task.failure_reason,
             "samples": task.nr_completed_samples, "snapshot": snapshot,
             "measurement": task.measurement_output, "controller": task.controller_output}));
@@ -34,7 +59,7 @@ pub async fn run_results(
     if task_id.is_some() && tasks.is_empty() {
         return Err(ApiError::NotFound("task does not belong to run".into()));
     }
-    Ok(json!({"format_version": 2, "run": run, "tasks": tasks}))
+    Ok(json!({"format_version": 5, "run": run, "tasks": tasks}))
 }
 
 /// Import data only. Never preprocess a card, load an evaluator, or restore a sampler.
@@ -45,8 +70,8 @@ pub async fn import_results(
 ) -> anyhow::Result<Value> {
     use anyhow::{Context, ensure};
     ensure!(
-        bundle["format_version"] == 2,
-        "import requires result format 2; export again with the current gb run results command"
+        bundle["format_version"] == 5,
+        "import requires result format 5; export again with the current gb run results command"
     );
     let source: crate::stores::RunProgress = serde_json::from_value(bundle["run"].clone())?;
     let name = name.unwrap_or_else(|| format!("{} (archive)", source.run_name));
@@ -88,8 +113,11 @@ pub async fn import_results(
         if !task["snapshot"].is_null() {
             let snapshot: crate::stores::TaskOutputSnapshot =
                 serde_json::from_value(task["snapshot"].clone())?;
+            let reference =
+                crate::stores::publications::write(&mut tx, id, task_id, snapshot.persisted_output)
+                    .await?;
             sqlx::query("INSERT INTO persisted_observable_snapshots(run_id,task_id,persisted_observable,created_at) VALUES($1,$2,$3,COALESCE($4,now()))")
-                .bind(id).bind(task_id).bind(&snapshot.persisted_output).bind(snapshot.created_at).execute(&mut *tx).await?;
+                .bind(id).bind(task_id).bind(reference).bind(snapshot.created_at).execute(&mut *tx).await?;
         }
     }
     sqlx::query("UPDATE runs SET archived=true WHERE id=$1")

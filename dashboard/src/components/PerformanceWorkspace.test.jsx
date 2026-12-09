@@ -127,12 +127,12 @@ describe("performance measurements", () => {
     expect(useRunPerformancePanels).toHaveBeenLastCalledWith(expect.objectContaining({ selection: { seconds: 30 } }));
   });
 
-  test("retains cached values with a warning on a failed or missing refresh", () => {
+  test("unchanged measurements stay valid and failed refreshes show a warning", () => {
     vi.useFakeTimers();
     const { rerender } = render(<PerformanceWorkspace {...props} />);
     act(() => vi.advanceTimersByTime(10001));
     expect(screen.getByTestId("measurements")).toBeInTheDocument();
-    expect(screen.getByRole("alert")).toHaveTextContent("unavailable");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     useRunPerformancePanels.mockReturnValue({ ...response, error: "Refresh failed" });
     rerender(<PerformanceWorkspace {...props} />);
     expect(screen.getByRole("alert")).toHaveTextContent("Refresh failed");
@@ -146,7 +146,7 @@ test("campaign diagnostics retain their chosen child when scheduling rotates", (
   useCampaign.mockReturnValue({data:metadata,isFetching:false,error:null});
   const campaignProps={...props,runs:[{run_id:1,kind:"integration_campaign"}],tasks:[{id:"10",task_kind:"integration_campaign"}],view:"diagnostics"};
   const {rerender}=render(<PerformanceWorkspace {...campaignProps} />);
-  expect(useRunPerformancePanels).toHaveBeenLastCalledWith(expect.objectContaining({runId:2,pollMs:10000}));
+  expect(useRunPerformancePanels).toHaveBeenLastCalledWith(expect.objectContaining({runId:2,pollMs:2000}));
   useCampaign.mockReturnValue({data:{...metadata,controller_output:{selected_child_run_ids:[3]}},isFetching:false,error:null});
   rerender(<PerformanceWorkspace {...campaignProps} />);
   expect(useRunPerformancePanels).toHaveBeenLastCalledWith(expect.objectContaining({runId:2}));

@@ -13,8 +13,8 @@ pub mod traits;
 pub use batch_ids::next_batch_ids;
 pub use errors::{EngineError, EngineResultExt, StoreError, StoreResultExt};
 pub use models::{
-    AssignmentTarget, BatchClaim, BatchFailOutcome, BatchQueueCounts, BatchStatus,
-    CampaignPublication, CampaignResultView, CompletedBatch, CompletedWindow,
+    AggregationPublication, AssignmentTarget, BatchClaim, BatchFailOutcome, BatchQueueCounts,
+    BatchStatus, CampaignPublication, CampaignResultView, CompletedBatch, CompletedWindow,
     DerivedResultSnapshot, EstimateKind, EvaluationBatch, EvaluatorPerformanceMetrics,
     EvaluatorPerformanceSnapshot, FetchedBatch, InsertBatchesMetrics, InsertBatchesOutcome,
     MeanEstimate, MeasurementResult, NodeAssignmentUpdate, NodeCapabilities, NodeLaunchRequest,

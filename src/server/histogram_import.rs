@@ -225,28 +225,32 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "gammaloop")]
+    #[cfg(feature = "symbolica")]
     fn imports_gammaloop_export_without_changing_estimates() {
         use crate::evaluation::observables::{
             HistogramAccumulatorState, ObservablePhase, ObservableSnapshotBundle,
             ObservableValueTransform,
         };
-        let mut histogram = HistogramAccumulatorState::continuous(
-            "Energy".into(),
-            "LO".into(),
-            ObservablePhase::Real,
-            ObservableValueTransform::Identity,
-            0.0,
-            2.0,
-            false,
-            false,
-            2,
-        );
+        let mut histogram =
+            HistogramAccumulatorState::continuous(feynkit_observables::ContinuousHistogramConfig {
+                title: "Energy".into(),
+                type_description: "LO".into(),
+                phase: ObservablePhase::Real,
+                value_transform: ObservableValueTransform::Identity,
+                x_min: 0.0,
+                x_max: 2.0,
+                log_x_axis: false,
+                log_y_axis: false,
+                include_upper_edge: false,
+                n_bins: 2,
+            })
+            .unwrap();
         histogram.fill_continuous_sample(&[(0.5, 2.0)]).unwrap();
         histogram.fill_continuous_sample(&[(1.5, 4.0)]).unwrap();
         histogram.update_results();
         let snapshot = histogram.snapshot();
         let bundle = ObservableSnapshotBundle {
+            definition: None,
             histograms: [("energy".into(), snapshot.clone())].into(),
         };
         let file = tempfile::NamedTempFile::new().unwrap();
@@ -268,7 +272,7 @@ mod tests {
             );
             assert_eq!(
                 result["histograms"]["energy"]["bins"][index]["error"],
-                bin.error(snapshot.sample_count)
+                snapshot.variance(index).unwrap().sqrt()
             );
         }
     }

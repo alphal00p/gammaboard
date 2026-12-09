@@ -2,6 +2,36 @@ import { fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, test, vi } from "vitest";
 import TablePanel from "./TablePanel";
 
+test("pulls disclose full precision and panel notes use the shared information view", () => {
+  const navigate = vi.fn();
+  render(<TablePanel title="Campaign Sub-runs" onSelectRun={navigate} state={{ panel_id: "campaign_children",
+    columns: ["name", "run", "real pull (σ)"], rows: [["child", 4, 2.34567]],
+    payload: { column_formats: { "real pull (σ)": "comparison_decimal" },
+      row_action: { kind: "select_run", column: "run" },
+      description: "Campaign comparison.", help: { text: " Campaign comparison. " } },
+  }} />);
+  const pull = screen.getByRole("button", { name: "real pull (σ) details" });
+  expect(pull).toHaveTextContent("2.35");
+  fireEvent.click(pull);
+  expect(screen.getByText(/before the campaign coefficient/)).toBeVisible();
+  expect(screen.getByText(/2.3456700000000001e\+0/)).toBeVisible();
+  expect(navigate).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "Campaign Sub-runs information" }));
+  expect(screen.getAllByText("Campaign comparison.")).toHaveLength(1);
+});
+
+test("sorting follows the field when signed-only pull columns disappear", () => {
+  const state = { panel_id: "campaign_children", columns: ["name", "real", "real pull (σ)", "samples"],
+    rows: [["a", 1, 5, 100], ["b", 2, 1, 200]], payload: { sortable: true,
+      absolute_components: { columns: ["name", "abs real", "samples"], rows: [["a", 3, 100], ["b", 2, 200]] },
+    } };
+  render(<TablePanel title="Campaign Sub-runs" state={state} />);
+  fireEvent.click(screen.getByRole("button", { name: "samples", exact: true }));
+  fireEvent.click(screen.getByRole("switch", { name: "Absolute components" }));
+  expect(screen.getByRole("columnheader", { name: "samples", exact: true })).toHaveAttribute("aria-sort", "descending");
+  expect(within(screen.getAllByRole("row")[1]).getByText("b")).toBeVisible();
+});
+
 const columns = ["Component", "Sign", "Integrand", "Max Weighted Value", "Impact", "Point"];
 const point = {
   kind: "sample_point",

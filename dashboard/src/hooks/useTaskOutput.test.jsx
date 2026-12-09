@@ -83,3 +83,38 @@ test("late responses cannot overwrite another task or warm its cache", async () 
   rerender({taskId:"1"});
   expect(result.current.panelStates).toEqual([]);
 });
+
+
+test("unchanged responses keep panel objects and use the server's terminal refresh hint", async () => {
+  fetchRunTaskPanels.mockResolvedValue({ ...response("validator", "observables", "saved"), resource: { revision: "source-1" } });
+  const { result, rerender } = renderHook(({paused}) => useTaskOutput({runId:11,taskId:"validator",section:"observables",paused}), {initialProps:{paused:false}});
+  await waitFor(()=>expect(result.current.panelStates[0]?.text).toBe("saved"));
+  const panels = result.current.panelStates;
+  rerender({paused:true});
+  fetchRunTaskPanels.mockResolvedValue({not_modified:true,resource:{revision:"source-1"},poll_after_ms:null});
+  rerender({paused:false});
+  await waitFor(()=>expect(result.current.isRevalidating).toBe(false));
+  expect(fetchRunTaskPanels.mock.lastCall[2].revision).toBe("source-1");
+  expect(result.current.panelStates).toBe(panels);
+  vi.useFakeTimers();
+  try {
+    const count=fetchRunTaskPanels.mock.calls.length;
+    await act(async()=>vi.advanceTimersByTimeAsync(30000));
+    expect(fetchRunTaskPanels).toHaveBeenCalledTimes(count);
+  } finally { vi.useRealTimers(); }
+});
+
+test("remembered observable selection is included in the first request without a follow-up poll", async () => {
+  const source = "run:22:task:33:observables";
+  const key = `gammaboard.panel-values.v1.${source}`;
+  window.localStorage.setItem(key, JSON.stringify({ gammaloop_histogram_bundle: { selected_histogram: "jet_pt_002" } }));
+  fetchRunTaskPanels.mockResolvedValue({ source_id: source, poll_after_ms: null,
+    panels: [{ panel_id: "gammaloop_histogram_bundle", kind: "table", history: "none" }], updates: [] });
+  vi.useFakeTimers();
+  try {
+    renderHook(() => useTaskOutput({ runId: 22, taskId: 33, section: "observables" }));
+    await act(async () => vi.advanceTimersByTimeAsync(100));
+    expect(fetchRunTaskPanels).toHaveBeenCalledTimes(1);
+    expect(fetchRunTaskPanels.mock.calls[0][2].panelState.gammaloop_histogram_bundle.selected_histogram).toBe("jet_pt_002");
+  } finally { vi.useRealTimers(); window.localStorage.removeItem(key); }
+});

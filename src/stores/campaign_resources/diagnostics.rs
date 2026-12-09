@@ -126,7 +126,9 @@ impl Resource for Diagnostics {
         settings: &Settings,
         child: i32,
     ) -> Result<Option<Self>, sqlx::Error> {
-        let Some(source) = super::source::load(conn, settings, child, true).await? else {
+        let Some(source) =
+            super::source::load(conn, settings, child, super::source::Kind::Diagnostics).await?
+        else {
             return Ok(None);
         };
         let mut out = Self {

@@ -1,0 +1,46 @@
+{
+  "main/large/50/0": {
+    "arm": "main",
+    "fixture": "large",
+    "total": 50,
+    "active": 0,
+    "phase": "initial",
+    "trial_repeat": 0,
+    "error": "Error: database error: error returned from database: total size of jsonb array elements exceeds the maximum of 268435455 bytes",
+    "source": "interrupted-attempts/readout-capacity/main-large-r0/initial-50-0-controller.log",
+    "scope": "Campaign publication unavailable; no HTTP speedup reported. Identical later repetitions are not retried."
+  },
+  "main/large/50/4": {
+    "arm": "main",
+    "fixture": "large",
+    "total": 50,
+    "active": 4,
+    "phase": "initial",
+    "trial_repeat": 0,
+    "error": "Error: database error: error returned from database: total size of jsonb array elements exceeds the maximum of 268435455 bytes",
+    "source": "main/readout/large/r0/initial-50-4-controller.log",
+    "scope": "Campaign publication unavailable; no HTTP speedup reported. Identical later repetitions are not retried."
+  },
+  "candidate/large/50/0": {
+    "arm": "candidate",
+    "fixture": "large",
+    "total": 50,
+    "active": 0,
+    "phase": "initial",
+    "trial_repeat": 0,
+    "error": "Error: database error: error returned from database: total size of jsonb array elements exceeds the maximum of 268435455 bytes",
+    "source": "candidate/readout/large/r0/initial-50-0-controller.log",
+    "scope": "Campaign publication unavailable; no HTTP speedup reported. Identical later repetitions are not retried."
+  },
+  "candidate/large/50/4": {
+    "arm": "candidate",
+    "fixture": "large",
+    "total": 50,
+    "active": 4,
+    "phase": "initial",
+    "trial_repeat": 0,
+    "error": "Error: database error: error returned from database: total size of jsonb array elements exceeds the maximum of 268435455 bytes",
+    "source": "candidate/readout/large/r0/initial-50-4-controller.log",
+    "scope": "Campaign publication unavailable; no HTTP speedup reported. Identical later repetitions are not retried."
+  }
+}

@@ -1,56 +1,35 @@
 //! Controlled histogram work: stable layouts, deterministic fills, known totals.
 use super::UnitObservablesParams;
+use crate::EngineError;
 use crate::Point;
 use crate::evaluation::observables::{
-    HistogramBinSnapshot, HistogramSnapshot, HistogramSnapshotKind, HistogramStatisticsSnapshot,
-    ObservablePhase, ObservableSnapshotBundle, ObservableValueTransform,
+    BinContribution, HistogramSample, HistogramStatisticsSnapshot, ObservableBundleDefinition,
+    ObservableSample, SampleContribution, observable_error,
 };
+use serde_json::json;
 
-pub(super) fn template(config: &UnitObservablesParams) -> ObservableSnapshotBundle {
-    let empty = HistogramBinSnapshot {
-        x_min: None,
-        x_max: None,
-        bin_id: None,
-        label: None,
-        entry_count: 0,
-        sum_weights: 0.0,
-        sum_weights_squared: 0.0,
-        mitigated_fill_count: 0,
-    };
-    let histogram = HistogramSnapshot {
-        kind: HistogramSnapshotKind::Continuous,
-        title: "Synthetic observable".into(),
-        type_description: "AL".into(),
-        phase: ObservablePhase::Real,
-        value_transform: ObservableValueTransform::Identity,
-        supports_misbinning_mitigation: false,
-        x_min: Some(0.0),
-        x_max: Some(1.0),
-        sample_count: 1,
-        log_x_axis: false,
-        log_y_axis: false,
-        discrete_min_bin_id: None,
-        discrete_ordering: None,
-        bins: (0..config.bins)
-            .map(|i| HistogramBinSnapshot {
-                x_min: Some(i as f64 / config.bins as f64),
-                x_max: Some((i + 1) as f64 / config.bins as f64),
-                ..empty.clone()
-            })
-            .collect(),
-        underflow_bin: empty.clone(),
-        overflow_bin: empty,
-        statistics: HistogramStatisticsSnapshot {
-            in_range_entry_count: config.filled_bins_per_sample,
-            nan_value_count: 0,
-            mitigated_pair_count: 0,
-        },
-    };
-    ObservableSnapshotBundle {
-        histograms: (0..config.histograms)
-            .map(|i| (format!("synthetic_{i:06}"), histogram.clone()))
-            .collect(),
+pub(super) fn template(
+    config: &UnitObservablesParams,
+) -> Result<SyntheticObservables, EngineError> {
+    let mut quantities = serde_json::Map::new();
+    let mut observables = serde_json::Map::new();
+    for i in 0..config.histograms {
+        let name = format!("synthetic_{i:06}");
+        quantities.insert(
+            name.clone(),
+            json!({"type":"particle","pdgs":[i+1],"quantity":"Px"}),
+        );
+        observables.insert(name.clone(), json!({"quantity":name,"title":"Synthetic observable","x_min":0.0,"x_max":1.0,"n_bins":config.bins,"log_y_axis":false}));
     }
+    let settings =
+        serde_json::from_value(json!({"quantities":quantities,"observables":observables}))
+            .map_err(observable_error)?;
+    let definition = ObservableBundleDefinition::new(&settings).map_err(observable_error)?;
+    Ok(SyntheticObservables { definition })
+}
+
+pub(super) struct SyntheticObservables {
+    definition: ObservableBundleDefinition,
 }
 
 fn mix(mut key: u64) -> u64 {
@@ -60,19 +39,26 @@ fn mix(mut key: u64) -> u64 {
 }
 
 pub(super) fn sample(
-    template: &ObservableSnapshotBundle,
+    runtime: &mut SyntheticObservables,
     config: &UnitObservablesParams,
     point: &Point,
     value: f64,
-) -> ObservableSnapshotBundle {
-    let mut result = template.clone();
+) -> Result<SampleContribution, EngineError> {
+    if point.total_weight() == 0.0 {
+        return Ok(SampleContribution {
+            definition: runtime.definition.clone(),
+            sample: ObservableSample::new(&runtime.definition, Vec::new())
+                .map_err(observable_error)?,
+        });
+    }
+    let mut histograms = Vec::with_capacity(config.histograms);
     let x = point.continuous.first().copied().unwrap_or(0.0);
     let start = ((x.rem_euclid(1.0) * config.bins as f64) as usize).min(config.bins - 1);
     let key = point
         .continuous
         .iter()
         .fold(config.seed, |key, x| mix(key ^ x.to_bits()));
-    for (i, histogram) in result.histograms.values_mut().enumerate() {
+    for i in 0..config.histograms {
         let weight = |j| {
             if config.vary_weights {
                 0.5 + (mix(key ^ mix(i as u64) ^ j as u64) >> 11) as f64 / (1_u64 << 53) as f64
@@ -85,13 +71,32 @@ pub(super) fn sample(
         } else {
             config.filled_bins_per_sample as f64
         };
-        for j in 0..config.filled_bins_per_sample {
-            let bin = &mut histogram.bins[(start + i + j) % config.bins];
-            let contribution = value * (weight(j) / total);
-            bin.entry_count = 1;
-            bin.sum_weights = contribution;
-            bin.sum_weights_squared = contribution * contribution;
+        let mut bins = (0..config.filled_bins_per_sample)
+            .map(|j| BinContribution {
+                index: (start + i + j) % config.bins,
+                weight: value * (weight(j) / total) * point.total_weight(),
+                entry_count: 1,
+                mitigated_fill_count: 0,
+            })
+            .collect::<Vec<_>>();
+        if bins.iter().any(|bin| !bin.weight.is_finite()) {
+            return Err(observable_error("synthetic contribution overflow"));
         }
+        bins.sort_unstable_by_key(|bin| bin.index);
+        histograms.push(HistogramSample {
+            observable_index: i,
+            bins,
+            statistics: HistogramStatisticsSnapshot {
+                in_range_entry_count: config.filled_bins_per_sample,
+                nan_value_count: 0,
+                mitigated_cluster_count: 0,
+            },
+        });
     }
-    result
+    let sample =
+        ObservableSample::new(&runtime.definition, histograms).map_err(observable_error)?;
+    Ok(SampleContribution {
+        definition: runtime.definition.clone(),
+        sample,
+    })
 }

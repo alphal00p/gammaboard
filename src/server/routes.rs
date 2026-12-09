@@ -67,8 +67,17 @@ pub(super) fn build_app(state: AppState) -> Router {
                 .layer(DefaultBodyLimit::max(histogram_import::MAX_IMPORT_BYTES)),
         )
         .route(
+            "/histogram-bundle/publication-export",
+            post(histogram_export::export_publication),
+        )
+        .route(
             "/histogram-bundle/campaign-export",
             post(histogram_export::export_campaign),
+        )
+        .route(
+            "/histogram-bundle/rebin",
+            post(histogram_analysis::rebin)
+                .layer(DefaultBodyLimit::max(histogram_import::MAX_IMPORT_BYTES)),
         )
         .route(
             "/histogram-bundle/import",

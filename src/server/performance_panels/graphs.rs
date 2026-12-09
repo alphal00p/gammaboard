@@ -113,6 +113,7 @@ pub(in crate::server) const DISPLAY_BINS: usize = 600;
 pub(in crate::server) struct Graphs {
     bounds: [f64; 2],
     bins: [Vec<Bin>; 5],
+    traffic_bins: [Vec<Bin>; 4],
     previous: BTreeMap<(bool, String), Value>,
     pub(in crate::server) cadence: [Cadence; 2],
     pub(in crate::server) measurements: measurements::Measurements,
@@ -137,6 +138,7 @@ impl Graphs {
         Self {
             bounds,
             bins: std::array::from_fn(|_| (0..count).map(|_| Bin::default()).collect()),
+            traffic_bins: std::array::from_fn(|_| (0..count).map(|_| Bin::default()).collect()),
             previous: BTreeMap::new(),
             cadence: Default::default(),
             measurements: Default::default(),
@@ -218,7 +220,34 @@ impl Graphs {
         }
     }
 
+    pub(in crate::server) fn observe_traffic(
+        &mut self,
+        s: &crate::performance::traffic::Segment,
+        evaluator: bool,
+    ) {
+        let totals = s.stats.totals();
+        let seconds = (s.to - s.from) as f64 / 1000.;
+        if seconds <= 0. {
+            return;
+        }
+        for (direction, bytes) in totals[..2].iter().enumerate() {
+            add_interval(
+                &mut self.traffic_bins[usize::from(!evaluator) * 2 + direction],
+                self.bounds,
+                s.from as f64,
+                s.to as f64,
+                Some(bytes / seconds),
+                seconds,
+                "traffic",
+            );
+        }
+    }
     pub(in crate::server) fn merge_graphs(&mut self, other: Self) {
+        for (a, b) in self.traffic_bins.iter_mut().zip(other.traffic_bins) {
+            for (a, b) in a.iter_mut().zip(b) {
+                a.combine(&b);
+            }
+        }
         for (a, b) in self.bins.iter_mut().zip(other.bins) {
             for (a, b) in a.iter_mut().zip(b) {
                 a.combine(&b);
@@ -280,6 +309,25 @@ impl Graphs {
             finish(&mut line, bins);
             busy.push(line);
         }
+        let mut traffic = Vec::new();
+        for (i, mut bins) in self.traffic_bins.into_iter().enumerate() {
+            // Sum endpoint rates over wall time, rather than averaging workers.
+            for bin in &mut bins {
+                bin.seconds = bin.ranges.iter().map(|r| (r[1] - r[0]) / 1000.).sum();
+            }
+            let mut line = series(
+                &format!("database-traffic-{i}"),
+                [
+                    "Evaluators sent B/s",
+                    "Evaluators received B/s",
+                    "Sampler / aggregator sent B/s",
+                    "Sampler / aggregator received B/s",
+                ][i],
+                ["#005f73", "#0a9396", "#7c3aed", "#e76f51"][i],
+            );
+            finish(&mut line, bins);
+            traffic.push(line);
+        }
         let mut rate = series("accepted-rate", "Accepted samples / s", "#0a9396");
         finish(&mut rate, rates);
         for (id, label, series, percent) in [
@@ -290,7 +338,16 @@ impl Graphs {
                 vec![rate],
                 false,
             ),
+            (
+                "database_traffic_history",
+                "Database payload traffic (B/s)",
+                traffic,
+                false,
+            ),
         ] {
+            if id == "database_traffic_history" && series.iter().all(|s| s.points.is_empty()) {
+                continue;
+            }
             add_panel(
                 &mut panels,
                 &mut states,

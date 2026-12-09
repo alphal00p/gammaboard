@@ -360,6 +360,7 @@ pub struct CampaignResultView {
     pub results: Option<Vec<MeasurementResult>>,
     pub observables: Option<JsonValue>,
     pub revision: String,
+    pub sampling_statistics: crate::evaluation::accumulator::SamplingStatistics,
 }
 
 /// Scientific result materialized above accumulator state. Metrics remain
@@ -385,13 +386,11 @@ pub struct WorkerBusyMetrics {
 /// Identity and timing shared by all worker reports. A task may be absent while idle.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct WorkerReportContext {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database_traffic: Option<crate::database_traffic::Report>,
     pub report_sequence: u64,
-    #[serde(default)]
     pub task_generation: i64,
-    #[serde(default)]
     pub epoch_started_at: Option<DateTime<Utc>>,
-    #[serde(default)]
     pub progress_baseline: i64,
     pub epoch: String,
     pub node_uuid: String,
@@ -681,5 +680,20 @@ mod tests {
             serde_json::from_value::<ResultSourceRef>(value).expect("deserialize"),
             source
         );
+    }
+}
+
+/// One immutable accumulator generation, captured once before asynchronous I/O.
+#[derive(Debug)]
+pub struct AggregationPublication {
+    pub current: JsonValue,
+    pub output: Option<JsonValue>,
+    pub publish_current: bool,
+}
+impl AggregationPublication {
+    pub fn output(&self) -> Option<&JsonValue> {
+        self.output
+            .as_ref()
+            .or_else(|| self.publish_current.then_some(&self.current))
     }
 }

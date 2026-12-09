@@ -118,9 +118,9 @@ test("a fixed past viewport refreshes its navigation context only every thirty s
   });
   render(<Harness initial={{ start: 101000, end: 201000, follow: false }} />);
   await act(async () => vi.advanceTimersByTimeAsync(151));
-  await act(async () => vi.advanceTimersByTimeAsync(5000));
+  await act(async () => vi.advanceTimersByTimeAsync(2000));
   expect(fetchRunPerformanceGraphs.mock.lastCall[3]).toEqual({ context: false, revision: "first" });
   expect(renderPanels.mock.lastCall[0].panelStates[0].x_range).toEqual(full.bounds);
-  await act(async () => vi.advanceTimersByTimeAsync(25000));
+  await act(async () => vi.advanceTimersByTimeAsync(28000));
   expect(fetchRunPerformanceGraphs.mock.lastCall[3]).toEqual({ context: true, revision: "first" });
 });

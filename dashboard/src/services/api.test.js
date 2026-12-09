@@ -1,5 +1,5 @@
 import { afterEach, expect, test, vi } from "vitest";
-import { deleteRun, fetchSession, fetchRunPerformance, fetchRunPerformanceGraphs, fetchCampaign, updateOfflineNode, editRunTask, createRun, saveTemplateFile, fetchTemplateFile, previewCampaignEdit, applyCampaignEdit } from "./api";
+import { fetchRunTaskPanels, deleteRun, fetchSession, fetchRunPerformance, fetchRunPerformanceGraphs, fetchCampaign, updateOfflineNode, editRunTask, createRun, saveTemplateFile, fetchTemplateFile, previewCampaignEdit, applyCampaignEdit } from "./api";
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -168,4 +168,21 @@ test("a session change discards reads completed while credentials were changing"
   finish({ ok: true, json: async () => ({ authenticated: true }) });
   await pending;
   expect(readResourceCache("during-login")).toBeNull();
+});
+
+
+test("pure task requests deduplicate by selection and revision, while actions never deduplicate", async () => {
+  const releases=[];
+  const fetch=vi.fn().mockImplementation(()=>new Promise(resolve=>releases.push(()=>resolve({ok:true,json:async()=>({})}))));
+  vi.stubGlobal("fetch",fetch);
+  const first=fetchRunTaskPanels(55,"66",{section:"observables",revision:"v1"});
+  const same=fetchRunTaskPanels(55,"66",{section:"observables",revision:"v1"});
+  const selected=fetchRunTaskPanels(55,"66",{section:"observables",revision:"v1",panelState:{selected:"x"}});
+  const action={panelActions:[{panel_id:"x",action_id:"go"}]};
+  const action1=fetchRunTaskPanels(55,"66",action);
+  const action2=fetchRunTaskPanels(55,"66",action);
+  await Promise.resolve();
+  expect(fetch).toHaveBeenCalledTimes(4);
+  releases.forEach(f=>f());
+  await Promise.all([first,same,selected,action1,action2]);
 });

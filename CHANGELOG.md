@@ -1,5 +1,37 @@
 # Changelog
 
+## Unreleased — FeynKit observable protocol 5 (fresh deployment)
+
+- Pin GammaLoop/FeynKit to `bedb753f59` (observable protocol 5, metadata schema 5,
+  independent aggregates 3; state format 27 unchanged).
+- **Upgrade:** database model 21 is a fresh single-schema deployment; result bundles use
+  format 5. Earlier observable snapshots, accumulators, checkpoints, campaign baselines and
+  result bundles are not read. Recreate databases and runs from their cards.
+- The `afb` quantity is gone upstream; use a two-bin `CosTheta` histogram with `beam_pdg`,
+  `include_upper_edge = true` and full covariance.
+- Add observable components to GammaLoop evaluators:
+  `[evaluator.observable_components] afb = { observable, bins = [[bin, weight], ...], projection }`
+  is a real output beside `real` and `imag`, a weighted combination of one observable's bins.
+  A bin is a canonical index or a discrete bin label; tasks keep labels as written and workers
+  bind them to canonical indices. Vector and scalar accumulators train, stratify and stop on a
+  component without transferring observable data; `training_projection = { component = "afb" }`
+  does the same under the `gammaloop` accumulator and forms a scalar task's `value`.
+- Snapshots require `include_upper_edge` and report `mitigated_cluster_count`. The Python
+  SDK adds `continuous_edge`/`continuous_bin` and rejects non-canonical grids and
+  zero-entry bins with nonzero weight before sending.
+- Campaign observable baselines move each changed child in one transaction across all
+  histogram accumulators (FeynKit `prepare_update`/`commit`): a changed inactive source
+  or coefficient is one replacement, not a removal pass followed by an addition pass.
+  A refused change leaves the baseline untouched before it is rebuilt. Stored
+  baselines keep format 3.
+- GammaLoop metadata inspection activates the bundled Symbolica license first. A
+  controller validating a card with `runtime_overrides` previously aborted when
+  another process of the same Unix user held unlicensed Symbolica.
+- Hybrid guide: validated managed-PostgreSQL TCP rules (`reject` the local subnet and
+  admit one `hostssl` worker role above the launcher's `samenet trust`), worker grants,
+  Slurm log paths, `wckey`/Python requirements for state preparation and control-socket
+  pitfalls. [Validation](docs/validation/2026-12-09-ubelix-gl638-hybrid.md).
+
 ## Unreleased — consistent request-oriented CLI
 
 - Worker launch/start/restore submit durable requests using instance policy; a service-owned controller fulfills local requests.

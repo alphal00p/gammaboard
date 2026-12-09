@@ -3,6 +3,7 @@ use super::*;
 use crate::evaluation::EvaluatorBatch;
 use crate::evaluation::{Accumulator, Point};
 use gammaloop_api::state::GraphImportOptions;
+use gammalooprs::settings::runtime::Precision;
 use gammalooprs::{
     graph::Graph, model::ModelGammaLoopExt, settings::GlobalSettings, utils::load_generic_model,
 };
@@ -20,7 +21,7 @@ fn fixture() -> &'static std::path::Path {
             state.model_parameters = state.model.default_param_card();
             state
                 .import_graphs(
-                    Graph::import_dot(
+                    Graph::from_dot(
                         r#"
             digraph sampling_cut_bubble {
                 final_state="scalar_1,scalar_1";
@@ -124,13 +125,10 @@ fn params(reference: bool, sampled_channels: bool) -> GammaLoopParams {
         integrand_name: Some("default".into()),
         reference_gaussian: reference
             .then(|| GaussianReferenceFunction::new(1.5, vec![0.2, -0.3, 0.1]).unwrap()),
-        preprocessing: GammaLoopPreprocessing {
-            commands: if sampled_channels {
-                vec!["set process string '[sampling]\ngraphs = \"monte_carlo\"\nsampling_channels = \"monte_carlo\"'".into()]
-            } else {
-                Vec::new()
-            },
-            ..Default::default()
+        runtime_overrides: if sampled_channels {
+            json!({"sampling":{"graphs":"monte_carlo","sampling_channels":"monte_carlo"}})
+        } else {
+            JsonValue::Null
         },
         ..Default::default()
     }
@@ -177,7 +175,7 @@ fn reference_maps_preserve_normalization_moments_and_channel_selection() {
                 })
             });
             let result = evaluator
-                .eval_batch(
+                .eval_materialized(
                     &Batch::from_iter(points),
                     &AccumulatorConfig::Gammaloop,
                     EvalBatchOptions {
@@ -189,7 +187,7 @@ fn reference_maps_preserve_normalization_moments_and_channel_selection() {
             let AccumulatorState::Gammaloop(state) = result.accumulator else {
                 panic!("GammaLoop accumulator")
             };
-            total.merge_in_place(state).unwrap();
+            total.merge_in_place(*state).unwrap();
         }
         eprintln!(
             "reference sampled_channels={sampled}: normalization={:.6}, moment={:.6}, samples={}, elapsed={:?}",
@@ -215,21 +213,8 @@ fn reference_maps_preserve_normalization_moments_and_channel_selection() {
 
 fn histogram_params() -> GammaLoopParams {
     let mut config = params(false, true);
-    config.preprocessing.commands.push(
-        r#"set process string '
-        [quantities.graph_id]
-        type = "graph_id"
-        [observables.graphs]
-        title = "graph"
-        type_description = "acceptance"
-        quantity = "graph_id"
-        phase = "real"
-        kind = "discrete"
-        domain = { type = "graph_ids" }
-        labels = { type = "graph_name" }
-    '"#
-        .into(),
-    );
+    config.runtime_overrides["quantities"] = json!({"graph_id":{"type":"graph_id"}});
+    config.runtime_overrides["observables"] = json!({"graphs":{"title":"graph","type_description":"acceptance","quantity":"graph_id","phase":"real","kind":"discrete","domain":{"type":"graph_ids"},"labels":{"type":"graph_name"}}});
     config
 }
 
@@ -250,7 +235,7 @@ fn physical_histograms_and_training_feedback_apply_outer_weights_once() {
     for point in &points {
         let unit = Point::new(point.continuous.clone(), point.discrete.clone(), 1.0);
         let unit = evaluator
-            .eval_batch(
+            .eval_materialized(
                 &Batch::new(vec![unit]),
                 &AccumulatorConfig::Gammaloop,
                 options,
@@ -262,7 +247,7 @@ fn physical_histograms_and_training_feedback_apply_outer_weights_once() {
         assert!(unit_state.real_mean().is_finite() && unit_state.real_mean() != 0.0);
         expected.push(unit_state.real_mean() * point.total_weight());
         let weighted = evaluator
-            .eval_batch(
+            .eval_materialized(
                 &Batch::new(vec![point.clone()]),
                 &AccumulatorConfig::Gammaloop,
                 options,
@@ -281,7 +266,7 @@ fn physical_histograms_and_training_feedback_apply_outer_weights_once() {
                 (b.sum_weights_squared - expected_squared).abs() < expected_squared.abs() * 1e-10
             );
         }
-        singles.merge_in_place(weighted_state).unwrap();
+        singles.merge_in_place(*weighted_state).unwrap();
     }
     let batch = Batch::new(points);
     for mode in [
@@ -289,7 +274,7 @@ fn physical_histograms_and_training_feedback_apply_outer_weights_once() {
         AccumulatorConfig::scalar(),
         AccumulatorConfig::Empty,
     ] {
-        let result = evaluator.eval_batch(&batch, &mode, options).unwrap();
+        let result = evaluator.eval_materialized(&batch, &mode, options).unwrap();
         for (actual, expected) in result
             .feedback
             .as_ref()
@@ -307,7 +292,7 @@ fn physical_histograms_and_training_feedback_apply_outer_weights_once() {
             assert_eq!(state.bundle.histograms["graphs"].sample_count, 3);
             assert_eq!(
                 serde_json::to_value(&state.bundle).unwrap(),
-                serde_json::to_value(&singles.bundle).unwrap()
+                serde_json::to_value(singles.snapshot_bundle().unwrap()).unwrap()
             );
         }
     }
@@ -322,15 +307,74 @@ fn physical_histograms_and_training_feedback_apply_outer_weights_once() {
             .is_err()
     );
     let recovered = evaluator
-        .eval_batch(&batch, &AccumulatorConfig::Gammaloop, options)
+        .eval_materialized(&batch, &AccumulatorConfig::Gammaloop, options)
         .unwrap();
     let AccumulatorState::Gammaloop(recovered) = recovered.accumulator else {
         panic!()
     };
     assert_eq!(
         serde_json::to_value(recovered.bundle).unwrap(),
-        serde_json::to_value(singles.bundle).unwrap()
+        serde_json::to_value(singles.snapshot_bundle().unwrap()).unwrap()
     );
+}
+
+#[test]
+fn observable_components_train_without_histograms_and_match_them() {
+    let mut params = histogram_params();
+    params.observable_components = [(
+        "bubble".to_string(),
+        ObservableComponent {
+            observable: "graphs".into(),
+            // The graph's inferred `graph_name` label.
+            bins: vec![("sampling_cut_bubble".into(), 1.0)],
+            projection: CombinationProjection::Real,
+        },
+    )]
+    .into();
+    params.training_projection = TrainingProjection::Component("bubble".into());
+    let mut evaluator = GammaLoopEvaluator::from_params(params).unwrap();
+    assert_eq!(
+        evaluator.descriptor().components,
+        ["real", "imag", "bubble"]
+    );
+    let options = EvalBatchOptions {
+        require_training_values: true,
+        stratification: None,
+    };
+    let batch = Batch::new(
+        [0.3, 0.5, 0.7]
+            .into_iter()
+            .enumerate()
+            .map(|(i, x)| Point::new(vec![x, 0.41, 0.61], vec![0, (i % 2) as i64], (i + 2) as f64))
+            .collect(),
+    );
+    let native = evaluator
+        .eval_materialized(&batch, &AccumulatorConfig::Gammaloop, options)
+        .unwrap();
+    let trained = native.feedback.as_ref().unwrap().values().to_vec();
+    let AccumulatorState::Gammaloop(state) = native.accumulator else {
+        panic!()
+    };
+    // The component's weighted values are exactly what the selected bin records.
+    let filled = state.bundle.histograms["graphs"].bins[0].sum_weights;
+    assert!(filled != 0.0);
+    assert!((trained.iter().sum::<f64>() - filled).abs() <= filled.abs() * 1e-12);
+    assert_eq!(
+        state.training_statistics().unwrap().count,
+        batch.len() as i64
+    );
+    // Vector and scalar tasks train on the same values without observable data.
+    for mode in [
+        AccumulatorConfig::vector(
+            vec!["bubble".into()],
+            crate::core::TrainingProjection::component("bubble"),
+        ),
+        AccumulatorConfig::scalar(),
+    ] {
+        let result = evaluator.eval_materialized(&batch, &mode, options).unwrap();
+        assert_eq!(result.feedback.as_ref().unwrap().values(), trained);
+        assert!(matches!(result.accumulator, AccumulatorState::Vector(_)));
+    }
 }
 
 #[test]
@@ -355,7 +399,7 @@ fn observable_bins_use_conditional_statistics_and_keep_pooled_reference() {
         .iter()
         .map(|point| {
             let result = evaluator
-                .eval_batch(
+                .eval_materialized(
                     &Batch::new(vec![point.clone()]),
                     &AccumulatorConfig::Gammaloop,
                     EvalBatchOptions::default(),
@@ -399,7 +443,7 @@ fn observable_bins_use_conditional_statistics_and_keep_pooled_reference() {
         .collect();
     let batch = Batch::new(points);
     let whole = evaluator
-        .eval_batch(
+        .eval_materialized(
             &batch,
             &AccumulatorConfig::Gammaloop,
             EvalBatchOptions {
@@ -456,10 +500,7 @@ fn observable_bins_use_conditional_statistics_and_keep_pooled_reference() {
         close(bin.sum_weights_squared, squares[i]);
     }
     let estimates =
-        crate::evaluation::observables::ObservableSnapshotBundle::sum_independent_estimates(
-            &state.histograms,
-        )
-        .unwrap();
+        crate::evaluation::observable_estimates::sum_snapshots(&state.histograms).unwrap();
     for b in 0..histogram.bins.len() {
         let mut total_mean = 0.;
         let mut total_variance = 0.;
@@ -493,11 +534,19 @@ fn observable_bins_use_conditional_statistics_and_keep_pooled_reference() {
             );
         }
         close(
-            estimates.histograms["graphs"].bins[b].mean.unwrap(),
+            estimates.histograms()["graphs"]
+                .bin(b)
+                .unwrap()
+                .mean
+                .unwrap(),
             total_mean,
         );
         close(
-            estimates.histograms["graphs"].bins[b].error.unwrap(),
+            estimates.histograms()["graphs"]
+                .bin(b)
+                .unwrap()
+                .error
+                .unwrap(),
             total_variance.sqrt(),
         );
     }
@@ -506,7 +555,7 @@ fn observable_bins_use_conditional_statistics_and_keep_pooled_reference() {
         StratifiedAccumulatorState::new(plan.clone(), AccumulatorConfig::Gammaloop).unwrap();
     for (points, labels) in batch.points().chunks(17).zip(labels.chunks(17)) {
         let chunk = evaluator
-            .eval_batch(
+            .eval_materialized(
                 &Batch::new(points.to_vec()),
                 &AccumulatorConfig::Gammaloop,
                 EvalBatchOptions {
@@ -527,7 +576,13 @@ fn observable_bins_use_conditional_statistics_and_keep_pooled_reference() {
         restored.covariance().unwrap()[0],
         state.covariance().unwrap()[0],
     );
-    for (a, b) in restored.pooled.as_ref().unwrap().bundle.histograms["graphs"]
+    for (a, b) in restored
+        .pooled
+        .as_ref()
+        .unwrap()
+        .snapshot_bundle()
+        .unwrap()
+        .histograms["graphs"]
         .bins
         .iter()
         .zip(&histogram.bins)
@@ -535,16 +590,13 @@ fn observable_bins_use_conditional_statistics_and_keep_pooled_reference() {
         close(a.sum_weights, b.sum_weights);
         close(a.sum_weights_squared, b.sum_weights_squared);
     }
-    let restored_estimates =
-        crate::evaluation::observables::ObservableSnapshotBundle::sum_independent_estimates(
-            &restored.histograms,
-        )
-        .unwrap();
-    for (a, b) in restored_estimates.histograms["graphs"]
-        .bins
-        .iter()
-        .zip(&estimates.histograms["graphs"].bins)
-    {
+    let restored_estimates = crate::evaluation::observable_estimates::sum_snapshots(
+        &restored.conditional_histograms().unwrap(),
+    )
+    .unwrap();
+    for i in 0..estimates.histograms()["graphs"].layout().bins().len() {
+        let a = restored_estimates.histograms()["graphs"].bin(i).unwrap();
+        let b = estimates.histograms()["graphs"].bin(i).unwrap();
         close(a.mean.unwrap(), b.mean.unwrap());
         close(a.error.unwrap(), b.error.unwrap());
     }
@@ -552,7 +604,7 @@ fn observable_bins_use_conditional_statistics_and_keep_pooled_reference() {
         .map(|i| 1 - plan.partition.classify(&values[i % 3]).unwrap())
         .collect();
     let missed = evaluator
-        .eval_batch(
+        .eval_materialized(
             &batch,
             &AccumulatorConfig::Gammaloop,
             EvalBatchOptions {
@@ -598,7 +650,7 @@ fn observable_bins_use_conditional_statistics_and_keep_pooled_reference() {
         ..plan
     };
     let trained = evaluator
-        .eval_batch(
+        .eval_materialized(
             &batch,
             &AccumulatorConfig::Gammaloop,
             EvalBatchOptions {
@@ -628,22 +680,8 @@ fn reference_rejects_physics_observables_and_momentum_input() {
     let invalid: Result<GammaLoopParams, _> =
         serde_json::from_value(json!({"reference_gaussian": {"width": 0.0}}));
     assert!(invalid.is_err());
-    let mut config = params(true, false);
-    config.preprocessing.commands.push(
-        r#"set process string '
-        [quantities.graph_id]
-        type = "graph_id"
-        [observables.graphs]
-        title = "graph"
-        type_description = "acceptance"
-        quantity = "graph_id"
-        phase = "real"
-        kind = "discrete"
-        domain = { type = "graph_ids" }
-        labels = { type = "graph_name" }
-    '"#
-        .into(),
-    );
+    let mut config = histogram_params();
+    config.reference_gaussian = params(true, false).reference_gaussian;
     assert!(
         GammaLoopEvaluator::from_params(config)
             .err()
@@ -689,4 +727,79 @@ fn quad_override_uses_native_stability_levels_and_preserves_the_reference_value(
     let actual = GammaLoopEvaluator::project_result_value(&actual[0]);
     assert!(expected.re > 0.0 && expected.im > 0.0);
     assert!((actual - expected).norm() < expected.norm() * 1e-8);
+}
+
+trait MaterializedTestBatch: crate::Evaluator {
+    fn eval_materialized(
+        &mut self,
+        batch: &Batch,
+        config: &AccumulatorConfig,
+        options: EvalBatchOptions<'_>,
+    ) -> Result<BatchResult, crate::EngineError> {
+        let mut result = self.eval_batch(batch, config, options)?;
+        match &mut result.accumulator {
+            AccumulatorState::Gammaloop(state) => state.materialize_observables()?,
+            AccumulatorState::Stratified(state) => {
+                state.histograms = state.conditional_histograms()?;
+                state.histogram_batches.clear();
+                if let Some(pooled) = &mut state.pooled {
+                    pooled.materialize_observables()?;
+                }
+            }
+            _ => (),
+        }
+        Ok(result)
+    }
+}
+impl<T: crate::Evaluator + ?Sized> MaterializedTestBatch for T {}
+
+#[test]
+fn finite_out_of_domain_draws_count_but_bad_shapes_and_nonfinite_inputs_fail() {
+    let mut evaluator = GammaLoopEvaluator::from_params(histogram_params()).unwrap();
+    let domain = evaluator.domain();
+    let dimensions = domain.fixed_continuous_dims().unwrap();
+    let discrete = vec![0; domain.fixed_discrete_depth().unwrap()];
+    let points = [-1.0, 0.0, 1.0, 2.0]
+        .into_iter()
+        .map(|boundary| {
+            let mut coordinates = vec![0.5; dimensions];
+            coordinates[0] = boundary;
+            Point::new(coordinates, discrete.clone(), 3.0)
+        })
+        .collect();
+    let output = evaluator
+        .eval_materialized(
+            &Batch::new(points),
+            &AccumulatorConfig::Gammaloop,
+            EvalBatchOptions::default(),
+        )
+        .unwrap();
+    let state = output.accumulator.gammaloop().unwrap();
+    assert_eq!(state.sample_count(), 4);
+    assert_eq!(state.bundle.histograms["graphs"].sample_count, 4);
+    assert_eq!(state.real_mean(), 0.0);
+    for invalid in [
+        vec![f64::NAN; dimensions],
+        vec![f64::INFINITY; dimensions],
+        vec![],
+    ] {
+        assert!(
+            evaluator
+                .eval_values(
+                    &Batch::new(vec![Point::new(invalid, discrete.clone(), 1.0)]),
+                    &["real".into()]
+                )
+                .is_err()
+        );
+    }
+    let mut bad = discrete;
+    bad[0] = 99;
+    assert!(
+        evaluator
+            .eval_values(
+                &Batch::new(vec![Point::new(vec![0.0; dimensions], bad, 1.0)]),
+                &["real".into()]
+            )
+            .is_err()
+    );
 }
