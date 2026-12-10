@@ -2,7 +2,7 @@ name = "synthetic-process"
 target = { kind = "vector", components = { real = 0.5, imag = 0.0 } }
 [evaluator]
 kind = "process_evaluator"
-command = ["$resources/../target/dev-optim/examples/synthetic_evaluator"]
+command = ["synthetic_evaluator"]
 [evaluator.args]
 continuous_dims = 6
 value_coordinate = 0

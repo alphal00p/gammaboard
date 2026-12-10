@@ -115,6 +115,9 @@ elif args[0]=='exec':
     if args[-1]=='build-info':
         data=json.loads(image.read_text());print(json.dumps({'git_revision':data['revision'],'build_id':data['revision'],'model_version':7}))
     elif args[-1]=='/smoke/smoke.sh':
+        binds={value.split(':')[1]:Path(value.split(':')[0]) for i,value in enumerate(args) if i>0 and args[i-1]=='--bind'}
+        assert binds['/smoke/resources/db'].is_relative_to(os.environ['GAMMABOARD_BUILD_SCRATCH'])
+        assert (binds['/smoke']/'resources/db').is_dir() and binds['/smoke/resources/db'].is_dir()
         if os.environ.get('FAIL_SMOKE'):sys.exit(1)
         (image.parent/'smoke.result').write_text('passed\n')
     elif args[-2:]==['gammaloop','--help']:print('GammaLoop')
@@ -512,13 +515,13 @@ def test_real_cargo_reuses_dependencies_but_updates_revision(tmp_path):
         assert (output / "prepare_gammaloop").is_file()
 
     build("a" * 40, "first")
-    dependency = next((tmp_path / "compiled").glob("**/target/release/deps/libcache_dep-*.rlib"))
+    dependency = next((tmp_path / "compiled").glob("**/libcache_dep-*.rlib"))
     unchanged = dependency.stat().st_mtime_ns
     build("b" * 40, "second")
     assert dependency.stat().st_mtime_ns == unchanged
     # A changed system-library environment must start a separate cache.
     build("c" * 40, "third", packages="2")
     assert (
-        len(list((tmp_path / "compiled").glob("**/target/release/deps/libcache_dep-*.rlib"))) == 2
+        len(list((tmp_path / "compiled").glob("**/libcache_dep-*.rlib"))) == 2
     )
     assert "sqlx-cli" not in (ROOT / "jobs/service.def").read_text()

@@ -1,31 +1,71 @@
 # Benchmarks
 
-One CLI produces separate PNG/SVG plots, CSV summaries, raw JSON, and a local
-HTML index. Feedback off/on is paired by default. Use Linux, an optimized binary,
-PostgreSQL tools, `taskset`, and Python with NumPy/matplotlib. The suite owns a
-private database; no dashboard or running deployment is needed.
+Two commands cover every kept harness:
+
+- `python -m benchmarks smoke` runs each harness at toy size through its whole
+  lifecycle: private deployment, run, measurement, report, teardown. It measures
+  nothing; it checks that the harnesses still work. Core CI runs it on every push,
+  and the manual physics workflow runs the GammaLoop ones. It takes about 6 minutes,
+  on 2 CPUs as on 128.
+- `python -m benchmarks baseline` runs the full measurement once. It writes
+  `summary.md` (the tables behind [the baseline](baseline.md)), the paper figures
+  and a report per harness. It takes about 2.5 hours on 128 cores: 1.5 hours in
+  the frontier and amortization sweeps and 25 minutes seeding the campaign fixture.
+
+Both need Linux, the PostgreSQL server tools (`initdb`, `pg_ctl`, `psql`),
+`taskset`, and a Python with the process SDK, matplotlib and psycopg. Each harness
+owns its private database; no dashboard or running deployment is needed.
 
 ```bash
-cargo build --locked --profile dev-optim --bin gammaboard
+cargo build --release --locked --workspace --bins --example campaign_fixture \
+  --example campaign_tick --example campaign_publish --example gammaloop_process \
+  --example gammaloop_transport --example prepare_gammaloop --example synthetic_evaluator
+target/release/examples/prepare_gammaloop "$PWD/results/gg_hhh"
 python3 -m venv .venv
-.venv/bin/pip install numpy matplotlib
-.venv/bin/python -m benchmarks all --quick --output results/quick
+.venv/bin/pip install ./process_api/python matplotlib 'psycopg[binary]'
+.venv/bin/python -m benchmarks smoke --binary target/release/gammaboard \
+  --gammaloop-state "$PWD/results/gg_hhh" --output results/smoke
+taskset -c 0-127 .venv/bin/python -m benchmarks baseline --binary target/release/gammaboard \
+  --gammaloop-state "$PWD/results/gg_hhh" --cpu-limit 128 --output results/baseline
 ```
 
-Open `results/quick/report.html`, or individual plots directly. Reports include
-failed/unmeasured coverage rather than converting failures to zero throughput.
-Use `--binary PATH` for another executable and `--python PATH` for its process
-worker interpreter. `CARGO_TARGET_DIR` is honored. `just benchmark` is shorthand.
+Examples are read from `examples/` next to `--binary` (`--examples DIR` to
+override). Without `--gammaloop-state` the GammaLoop harnesses are skipped and
+listed as such. The output directory holds `inputs/` (a copy of the binaries,
+examples, harness sources and migrations it ran with, so a rebuild cannot change a
+running suite), one directory per harness, `summary.md`/`summary.json` and a
+`report.html` index. Harness code is imported when the run starts, but run cards,
+proxies and `frontier.toml` are still read from the tree, so leave the checkout
+alone until the run finishes. A failing harness does not stop the others; the
+command exits non-zero and its directory keeps `failure.txt`. `--only NAME...`
+reruns a subset into a fresh output directory.
 
-## Current suites and recorded evidence
+| Harness | Baseline | Cores | Smoke |
+| --- | --- | --- | --- |
+| `protocol` | Process API overhead per call (paper Fig. 4): batches 16–131,072, 3 repetitions | 2 | 2 batches, 1 repetition |
+| `io` | Sampler and evaluator database I/O, batches 256–131,072 | up to 32 | 2 batches, 1 thread |
+| `amortization` | Extra runtime versus a direct pipeline (Fig. 5): 5 µs/sample and 164 ms/batch sweeps, 1/16 evaluators, batches 128/2,048/32,768, 3 repetitions | 25 | 1 evaluator, 1 batch per sweep |
+| `frontier` | Accepted throughput (Fig. 6): 0/5/200 µs per sample, 1–128 evaluator processes on 16 cores, feedback off/on, 3 repetitions | 24 | 5 µs, 1–2 evaluators |
+| `db_traffic` | Worker database bytes and meter coverage, 16 evaluators, 120 s window | 20 | 1 evaluator, 15 s |
+| `campaign` | Campaign controller and dashboard reads, 1,000 children with 2 and 8 active | 8 | 2 children |
+| `gammaloop_ab` | Native versus process GammaLoop (Table 1), 30 s stages, 3 repetitions | 4 | 2,048 samples |
+| `gammaloop_transport` | In-process adapter costs, batches 128/512/1,024 | 1 | one batch |
+| `synthetic` | Smoke only: native vs process-wrapper moments, traced fixed-stream replay | 4 | |
+| `hepkit` | Smoke only; the paired study needs saved artifacts ([README](../benchmarks/hepkit/README.md)) | 4 | 2,048 samples |
+
+Smoke layouts may put several roles on one CPU so they fit a small CI runner.
+The baseline pins roles to disjoint physical cores, but the host is not reserved:
+on a shared machine, treat times as indicative and say so next to the numbers.
+`CARGO_TARGET_DIR` is honored for the default `--binary`. `just benchmark` is
+shorthand for `python3 -m benchmarks`.
+
+## Other suites and recorded evidence
 
 | Question | Entry point | Recorded comparison |
 | --- | --- | --- |
 | Training barriers, uniform/guided scheduling and transport costs | [Consolidated synthetic/physics suite](../benchmarks/synthetic/README.md#consolidated-fixed-work-comparison) | [Automatic scheduling](benchmarks/automatic-scheduling-20261205.md) |
-| Campaign controller and dashboard reads versus number of children | [Campaign dashboard reproduction](../benchmarks/dashboard/README.md) | [Baseline](baseline.md), [campaign scaling](campaign-incremental-resources.md) |
-| Worker database bytes and how much of them the traffic meter sees | [Database traffic proxies](../benchmarks/db_traffic/README.md) | [Baseline](baseline.md) |
 | Native/process evaluator correctness without a database | [Synthetic evaluator kit](../benchmarks/synthetic/README.md#check-without-a-database) | Tests run in CI |
-| GammaLoop metadata, FeynKit observables and result pipelines | [Paired GammaLoop pipeline suite](../benchmarks/hepkit/README.md) | [Baseline](baseline.md) (protocol-3 figures, carried over) |
+| GammaLoop metadata, FeynKit observables and result pipelines, two builds side by side | [Paired GammaLoop pipeline suite](../benchmarks/hepkit/README.md) | [Baseline](baseline.md) (protocol-3 figures, carried over) |
 
 [The baseline](baseline.md) separates numbers measured on the current build from
 ones carried over from earlier commits. Recorded numbers are tied to their
@@ -82,7 +122,7 @@ payload sizes, and a typed-JSON alternative using the saved A/B inputs.
 | `evaluator-io` | Claim/decode/submit against a prefilled queue |
 | `protocol` | Rust/Python adapter time minus callback time; no database |
 | `amortization` | Extra steady-state runtime versus a matched in-memory pipeline |
-| `all` | Frontier, both I/O sweeps, and protocol; amortization is separate |
+| `smoke` / `baseline` | Every kept harness, as above |
 
 ```bash
 python -m benchmarks frontier --output results/frontier
@@ -100,9 +140,13 @@ for targeted overrides; explicit settings must fit the machine.
 
 ## Interpret results
 
-**Frontier:** zero-delay evaluator doublings from 1 to 512, with sparse 5 µs,
-200 µs, and 5 ms curves. Delays use batch sleeps with seeded 10% jitter, not CPU
-work. Default modes transmit six-dimensional materialized samples with feedback
+**Frontier:** the standalone command runs zero-delay evaluator doublings from 1
+to 512, with sparse 5 µs, 200 µs, and 5 ms curves. The baseline runs the dense
+paper grid instead: every evaluator count at 0, 5 and 200 µs, evaluator processes
+sharing 16 cores (`evaluator_cores`), three repetitions that rotate the point order
+and reverse every other one (`repetitions`). Each point is a fresh run; figures
+show medians with the full range across repetitions shaded. Delays use batch
+sleeps with seeded 10% jitter, not CPU work. Default modes transmit six-dimensional materialized samples with feedback
 off/on; `--include-rng` adds compact inference. Batch defaults and exact points
 are in [frontier.toml](../benchmarks/frontier.toml). These are selected scaling
 curves, not an optimization search over every configuration. Readiness, stable
@@ -119,7 +163,9 @@ hardware saturation. `--profile` records database waits for diagnosis.
 validation, conversion/accumulation, cleanup, pipes, and scheduling. Subtracts
 paired callback time; this is adapter overhead, not pure IPC latency. Sampler
 measurements retain native generations; training includes feedback. Ordinary
-evaluators return values in both modes, so similar curves are expected.
+evaluators return values in both modes, so similar curves are expected. Each
+repetition (`--repetitions`, default 3) is a separate helper process; every other
+one runs the batch sizes in reverse.
 
 **Amortization:** real calibrated CPU work, paired with a direct in-memory reference.
 Defaults: 1/16 evaluators, five batches from 128 to 32,768, three repeats, feedback

@@ -135,10 +135,17 @@ to reject stale worker identities.
 
 ## Shutdown
 
-`stop` accepts `wait` and optional `timeout_ms`, returning a durable `stop_id`.
-With `wait: true`, accepted runs finish before workers stop. The service completes
-exports, drains/checkpoints workers and waits for external cleanup acknowledgment.
-Poll `status` for the matching ID and inspect `stop_result.success`.
+`stop` accepts `wait`, optional `timeout_ms` and `evict_unresponsive`, returning a
+durable `stop_id`. With `wait: true`, accepted runs finish before workers stop. The
+service completes exports, drains/checkpoints workers and waits for external cleanup
+acknowledgment. Poll `status` for the matching ID and inspect `stop_result.success`.
+
+Workers still registered after the drain and stop deadlines end the request with
+`stop_result.phase` `worker_timeout` and their names, roles, runs and last heartbeat
+in `unresponsive_workers`. `status.draining` stays `true`, so new work remains
+blocked until a later `stop` succeeds. With `evict_unresponsive: true` the service
+instead expires those workers' leases after the same deadlines and finishes;
+`stop_result.evicted_workers` lists them and their in-flight work is lost.
 
 The service publishes `ready_to_exit` briefly before shutting down. A lost
 connection before confirmation is unconfirmed shutdown. Deployment owners verify

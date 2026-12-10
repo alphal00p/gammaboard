@@ -1,8 +1,9 @@
 """Real-instance native/process GammaLoop A/B benchmark, including observables.
 
-Run with python -m benchmarks.gammaloop_ab --help. Every calibration and measured
-case owns a fresh PostgreSQL/service/worker deployment. No synthetic evaluator is
-used. The process child shares its parent's CPU allowance.
+Run with python -m benchmarks.gammaloop_ab --help, or through the benchmark
+orchestrator (`run(ctx)`), which produces the paper's Table 1. Every calibration
+and measured case owns a fresh PostgreSQL/service/worker deployment. No synthetic
+evaluator is used. The process child shares its parent's CPU allowance.
 """
 
 import argparse
@@ -14,33 +15,25 @@ import json
 import math
 from pathlib import Path
 import shutil
-import socket
 import statistics
 import subprocess
 import time
+from types import SimpleNamespace
 
 from . import common
 
-
-def inline(value):
-    """Encode the small JSON-compatible configuration subset as inline TOML."""
-    if isinstance(value, dict):
-        return "{ " + ", ".join(
-            f"{json.dumps(k)} = {inline(v)}" for k, v in value.items() if v is not None
-        ) + " }"
-    if isinstance(value, list):
-        return "[" + ", ".join(map(inline, value)) + "]"
-    return json.dumps(value, allow_nan=False)
+STAGES = {"train": "Training", "inference": "Inference"}
+EXAMPLE_ARGS = common.ROOT / "process_api/examples/rust_gammaloop/args.json"
 
 
-def card(backend, params, domain, worker, samples, batch_size, observable_format=None):
+def card(backend, params, worker, samples, batch_size, observable_format=None):
     evaluator = dict(kind="gammaloop", **params)
     if backend == "process":
         evaluator = dict(
             kind="process_evaluator", command=[str(worker)] + (["--observable-format", observable_format] if observable_format else []), cwd=str(worker.parent), args=params,
         )
     return f'''name = "gammaloop-{backend}"
-evaluator = {inline(evaluator)}
+evaluator = {common.inline(evaluator)}
 evaluator_requirements = {{ bench_evaluator = 1 }}
 sampler_requirements = {{ bench_sampler = 1 }}
 
@@ -77,9 +70,11 @@ sampler = {{ from_stage = "train", config = {{ kind = "havana_inference", seed =
 
 
 def state_hashes(directory):
+    # GammaLoop adds a log file under logs/ each time it loads the state.
     return {
         str(p.relative_to(directory)): common.file_hash(p)
-        for p in sorted(directory.rglob("*")) if p.is_file()
+        for p in sorted(directory.rglob("*"))
+        if p.is_file() and p.relative_to(directory).parts[0] != "logs"
     }
 
 
@@ -90,7 +85,7 @@ def seconds(start, end):
 def scientific_result(results, phase, count):
     task = next(t for t in results["tasks"] if t["name"] == phase)
     output = task["snapshot"]["persisted_output"]
-    histograms = output["bundle"]["histograms"]
+    histograms = common.histograms(output)
     if not histograms or any(h["sample_count"] != count for h in histograms.values()):
         raise RuntimeError(f"{phase}: missing observables or incomplete histogram sample counts")
     integral = {}
@@ -113,11 +108,11 @@ def scientific_result(results, phase, count):
     )
 
 
-def run_case(args, backend, label, params, domain, samples, cpus):
+def run_case(args, backend, label, params, samples, cpus):
     output = args.output / label
     output.mkdir()
     run_card = output / "run.toml"
-    run_card.write_text(card(backend, params, domain, args.worker, samples, args.batch_size, args.observable_format))
+    run_card.write_text(card(backend, params, args.worker, samples, args.batch_size, args.observable_format))
     started = time.monotonic()
     before_load = common.core_loads(cpus)
     print(f"{label}: starting fresh instance; samples={samples}", flush=True)
@@ -183,85 +178,202 @@ def run_case(args, backend, label, params, domain, samples, cpus):
     return rows
 
 
+def table_one(rows):
+    """Paper Table 1: mean ± sample standard deviation over repetitions per stage."""
+    table = []
+    for phase, stage in STAGES.items():
+        selected = [r for r in rows if r["phase"] == phase]
+        samples = {r["samples"] for r in selected}
+        if len(samples) != 1:
+            raise ValueError(f"{phase}: trials used different sample budgets")
+        row = dict(stage=stage, samples=samples.pop())
+        for backend in ("native", "process"):
+            durations = [r["seconds"] for r in selected if r["backend"] == backend]
+            row[f"{backend}_mean_seconds"] = statistics.mean(durations)
+            row[f"{backend}_stdev_seconds"] = statistics.stdev(durations) if len(durations) > 1 else None
+            row[f"{backend}_trials"] = len(durations)
+        row["ratio"] = row["process_mean_seconds"] / row["native_mean_seconds"]
+        table.append(row)
+    return table
+
+
+def table_markdown(table):
+    def cell(row, backend):
+        mean, stdev = row[f"{backend}_mean_seconds"], row[f"{backend}_stdev_seconds"]
+        # One repetition has no sample standard deviation; show the bare mean.
+        return f"{mean:.2f}" if stdev is None else f"{mean:.2f} ± {stdev:.2f}"
+
+    lines = ["| Stage | Samples | Native (s) | Process (s) | Ratio |", "|---|---:|---:|---:|---:|"]
+    lines += [
+        f"| {r['stage']} | {r['samples']:,} | {cell(r, 'native')} | {cell(r, 'process')} | {r['ratio']:.3f} |"
+        for r in table
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def scientific_checks(rows):
+    """Native and process trials of the same repetition must agree exactly."""
+    checks = []
+    for phase in STAGES:
+        native = [r for r in rows if r["phase"] == phase and r["backend"] == "native"]
+        process = [r for r in rows if r["phase"] == phase and r["backend"] == "process"]
+        for index, (a, b) in enumerate(zip(native, process), 1):
+            check = dict(
+                phase=phase, pair=index, native_integral=a["integral"], process_integral=b["integral"],
+                integral_equal=a["integral"] == b["integral"],
+                histograms_equal=a["histogram_sha256"] == b["histogram_sha256"],
+                histogram_count=a["histogram_count"],
+                diagnostics_complete=a["diagnostics_samples"] == a["samples"] and b["diagnostics_samples"] == b["samples"],
+                diagnostic_counters_equal=a["diagnostic_counters"] == b["diagnostic_counters"],
+            )
+            check["passed"] = all(check[k] for k in ("integral_equal", "histograms_equal", "diagnostics_complete", "diagnostic_counters_equal"))
+            checks.append(check)
+    return checks
+
+
 def summarize(output, rows, metadata):
     columns = ["case", "backend", "phase", "samples", "seconds", "samples_per_second", "reported_cpu_seconds"]
     with (output / "measurements.csv").open("w", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=columns, extrasaction="ignore")
         writer.writeheader()
         writer.writerows(rows)
-    summary = []
-    for phase in ("train", "inference"):
-        native_mean = statistics.mean(r["seconds"] for r in rows if r["phase"] == phase and r["backend"] == "native")
-        for backend in ("native", "process"):
-            selected = [r for r in rows if r["phase"] == phase and r["backend"] == backend]
-            durations = [r["seconds"] for r in selected]
-            mean = statistics.mean(durations)
-            summary.append(dict(
-                phase=phase, backend=backend, samples=selected[0]["samples"], trials=len(selected),
-                mean_seconds=mean, min_seconds=min(durations), max_seconds=max(durations),
-                stdev_seconds=statistics.stdev(durations) if len(durations) > 1 else None,
-                samples_per_second=selected[0]["samples"] / mean,
-                time_ratio_to_native=mean / native_mean,
-            ))
-    checks = []
-    for phase in ("train", "inference"):
-        native = [r for r in rows if r["phase"] == phase and r["backend"] == "native"]
-        process = [r for r in rows if r["phase"] == phase and r["backend"] == "process"]
-        for index, (a, b) in enumerate(zip(native, process), 1):
-            if "integral" in a:
-                checks.append(dict(
-                    phase=phase, pair=index, native_integral=a["integral"], process_integral=b["integral"],
-                    integral_equal=a["integral"] == b["integral"],
-                    histograms_equal=a["histogram_sha256"] == b["histogram_sha256"],
-                    histogram_count=a["histogram_count"],
-                    diagnostics_complete=a.get("diagnostics_samples")==a["samples"] and b.get("diagnostics_samples")==b["samples"],
-                    diagnostic_counters_equal=a.get("diagnostic_counters")==b.get("diagnostic_counters"),
-                ))
+    table = table_one(rows)
+    checks = scientific_checks(rows)
     common.write_json(output / "scientific-checks.json", checks)
-    common.write_json(output / "summary.json", dict(metadata=metadata, summary=summary, measurements=rows, scientific_checks=checks))
-    table = "\n".join(
-        f"<tr><td>{r['phase']}</td><td>{r['backend']}</td><td>{r['samples']:,}</td>"
-        f"<td>{r['mean_seconds']:.3f}</td><td>{r['min_seconds']:.3f}–{r['max_seconds']:.3f}</td>"
-        f"<td>{r['samples_per_second']:,.0f}</td><td>{r['time_ratio_to_native']:.3f}×</td></tr>"
-        for r in summary
+    common.write_json(output / "summary.json", dict(metadata=metadata, table=table, measurements=rows, scientific_checks=checks))
+    markdown = table_markdown(table)
+    (output / "table.md").write_text(markdown)
+    body = "\n".join(
+        f"<tr><td>{r['stage']}</td><td>{r['samples']:,}</td>"
+        + "".join(
+            f"<td>{r[f'{b}_mean_seconds']:.3f}"
+            + (f" ± {r[f'{b}_stdev_seconds']:.3f}" if r[f"{b}_stdev_seconds"] is not None else "")
+            + "</td>"
+            for b in ("native", "process")
+        )
+        + f"<td>{r['ratio']:.3f}</td></tr>"
+        for r in table
     )
     (output / "report.html").write_text(f'''<!doctype html><meta charset="utf-8">
 <title>GammaLoop native / process A/B</title>
 <style>body{{font:16px system-ui;max-width:1100px;margin:3em auto;padding:0 2em;color:#223}}
 table{{border-collapse:collapse;width:100%}}td,th{{padding:.7em;text-align:right;border-bottom:1px solid #ccd}}
-td:first-child,td:nth-child(2){{text-align:left}}pre{{white-space:pre-wrap;background:#f3f5f8;padding:1em}}</style>
+td:first-child{{text-align:left}}pre{{white-space:pre-wrap;background:#f3f5f8;padding:1em}}</style>
 <h1>GammaLoop: native versus process API</h1>
 <p>Fresh real PostgreSQL/service deployment per trial. One pinned evaluator and one
 separate pinned sampler; the process child shares the evaluator core. Same saved
 state, seeds, fixed sample budgets, batch sizes and observable accumulators.
-Havana training is followed by inference from its trained grid.</p>
-<table><tr><th>Stage</th><th>Backend</th><th>Samples</th><th>Mean seconds</th><th>Range</th><th>Samples/s</th><th>Time/native</th></tr>{table}</table>
-<p>Stage time is the database task's completed_at minus started_at: it includes
-task initialization, sampling, evaluation, IPC, database traffic, reduction and
-finalization. Instance setup/teardown and run creation are excluded and retained
-separately in each timing.json. Calibration trials are excluded. CPU cores are
-pinned but the host is shared; the observed range is not a confidence interval.
-Thirty-second timing windows do not imply high statistical accuracy of the integral.</p>
+Havana training is followed by inference from its trained grid. Backend order
+alternates between repetitions.</p>
+<table><tr><th>Stage</th><th>Samples</th><th>Native (s)</th><th>Process (s)</th><th>Ratio</th></tr>{body}</table>
+<p>Times are mean ± sample standard deviation over repetitions; the ratio is mean
+process time over mean native time. Stage time is the database task's completed_at
+minus started_at: it includes task initialization, sampling, evaluation, IPC,
+database traffic, reduction and finalization. Instance setup/teardown and run
+creation are excluded and retained separately in each timing.json. Calibration
+trials are excluded. CPU cores are pinned but the host is shared. Thirty-second
+timing windows do not imply high statistical accuracy of the integral.</p>
 <p><a href="measurements.csv">All measurements (CSV)</a> · <a href="summary.json">Summary (JSON)</a></p>
 <h2>Numerical and observable checks</h2>
-<p>Every saved histogram must contain the full sample count. These comparisons
-compare diagnostic counters and coverage as well as numerical results. Measured
-diagnostic timings are checked separately, since elapsed times cannot match exactly. Errors below are Monte Carlo standard errors, not timing errors.</p>
+<p>Every saved histogram must contain the full sample count. Estimates, Monte Carlo
+standard errors, histogram hashes and diagnostic counters must agree exactly between
+the native and process trial of each repetition. Measured diagnostic timings are
+excluded, since elapsed times cannot match exactly.</p>
 <pre>{html.escape(json.dumps(checks, indent=2))}</pre>
 <h2>Reproduction metadata</h2><pre>{html.escape(json.dumps(metadata, indent=2))}</pre>''')
-    return summary
+    return table, checks, markdown
 
 
-def available_offset():
-    for offset in range(18000, 19000):
-        try:
-            with socket.socket() as api, socket.socket() as db:
-                api.bind(("127.0.0.1", 4000 + offset))
-                db.bind(("127.0.0.1", 5400 + offset))
-                return offset
-        except OSError:
-            pass
-    raise RuntimeError("no available benchmark port pair")
+def calibrate(args, params, cpus):
+    """Pilot both backends, then pick 2048-multiple budgets near args.seconds per stage."""
+    samples = dict(train=8192, inference=8192)
+    for attempt in range(3):
+        pilot = []
+        for backend in ("native", "process"):
+            pilot.extend(run_case(args, backend, f"calibration-{attempt}-{backend}", params, samples, cpus))
+        shortest = {phase: min(r["seconds"] for r in pilot if r["phase"] == phase) for phase in samples}
+        if min(shortest.values()) >= 5 or attempt == 2:
+            break
+        samples = {phase: max(n, math.ceil(n * 6 / shortest[phase] / 2048) * 2048) for phase, n in samples.items()}
+    return {
+        phase: max(4096, round(args.seconds * statistics.geometric_mean(
+            r["samples_per_second"] for r in pilot if r["phase"] == phase
+        ) / 2048) * 2048) for phase in samples
+    }
+
+
+def measure(args, params, cpus):
+    """Describe, calibrate, run alternating trials and summarise; shared by CLI and run(ctx).
+
+    args carries output, binary (gb beside it), worker, port_offset, keep_instance,
+    batch_size, observable_format, seconds, repetitions and the optional fixed budgets.
+    """
+    inputs = args.output / "inputs"
+    inputs.mkdir(exist_ok=True)
+    state = Path(params["state_folder"])
+    common.write_json(inputs / "args.json", params)
+    description = subprocess.run(
+        common.pinned_command([cpus[3]], [str(args.worker), "--describe", str(inputs / "args.json")]),
+        capture_output=True, text=True, timeout=180, check=True,
+    )
+    (inputs / "describe.stderr").write_text(description.stderr)
+    common.write_json(inputs / "description.json", json.loads(description.stdout))
+    hashes = state_hashes(state)
+    common.write_json(inputs / "state-hashes.json", hashes)
+    metadata = dict(
+        experiment="gammaloop-ab", **common.machine_metadata(), seconds_target=args.seconds, repetitions=args.repetitions,
+        cpus=dict(infrastructure=cpus[:2], sampler=cpus[2], evaluator=cpus[3]),
+        batch_size=args.batch_size, training_seed=41, inference_seed=42, state_folder=str(state),
+        build_info=json.loads(subprocess.check_output([str(args.binary), "--json", "build-info"], text=True)),
+        binary_hashes={p.name: common.file_hash(p) for p in (args.binary, args.binary.with_name("gb"), args.worker)},
+        source_revision=subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=common.ROOT, text=True).strip(),
+        source_dirty=bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=common.ROOT, text=True)),
+    )
+    common.write_json(args.output / "manifest.json", metadata)
+    if args.train_samples is not None:
+        samples = dict(train=args.train_samples, inference=args.inference_samples)
+    else:
+        samples = calibrate(args, params, cpus)
+    metadata.update(calibrated=args.train_samples is None, observable_format_override=args.observable_format, samples=samples)
+    common.write_json(args.output / "manifest.json", metadata)
+    rows = []
+    for repeat in range(args.repetitions):
+        for backend in (("native", "process") if repeat % 2 == 0 else ("process", "native")):
+            rows.extend(run_case(args, backend, f"trial-{repeat+1}-{backend}", params, samples, cpus))
+            common.write_json(args.output / "measurements.json", rows)
+    metadata["state_unchanged"] = hashes == state_hashes(state)
+    common.write_json(args.output / "manifest.json", metadata)
+    if not metadata["state_unchanged"]:
+        raise RuntimeError("state changed during measurements; inspect retained artifacts")
+    table, checks, markdown = summarize(args.output, rows, metadata)
+    failed = [c for c in checks if not c["passed"]]
+    if failed:
+        raise RuntimeError(f"native/process results differ in {len(failed)} pair(s); see scientific-checks.json")
+    return table, checks, markdown, metadata
+
+
+def run(ctx):
+    """Orchestrator entry: smoke runs one fixed 2,048-sample pair, baseline Table 1."""
+    if ctx.gammaloop_state is None:
+        raise RuntimeError("gammaloop_ab needs the gg -> HHH state from prepare_gammaloop")
+    params = json.loads(EXAMPLE_ARGS.read_text())
+    params["state_folder"] = str(Path(ctx.gammaloop_state).absolute())
+    if len(ctx.cpus) < 4:
+        raise RuntimeError("gammaloop_ab needs four physical cores")
+    cpus = common.idle_cpus(ctx.cpus, 4)
+    fixed = 2048 if ctx.smoke else None
+    args = SimpleNamespace(
+        output=ctx.output, binary=ctx.binary, worker=ctx.example("gammaloop_process"),
+        port_offset=ctx.port_offset, keep_instance=None, batch_size=512, observable_format=None,
+        seconds=30, repetitions=1 if ctx.smoke else 3, train_samples=fixed, inference_samples=fixed,
+    )
+    table, checks, markdown, metadata = measure(args, params, cpus)
+    summary = dict(
+        table=table, samples=metadata["samples"], repetitions=args.repetitions,
+        calibrated=metadata["calibrated"], cpus=metadata["cpus"],
+        scientific_checks=dict(pairs=len(checks), passed=all(c["passed"] for c in checks)),
+    )
+    return dict(summary=summary, markdown=markdown, files=["table.md", "summary.json", "report.html", "scientific-checks.json", "measurements.csv"])
 
 
 def main():
@@ -275,7 +387,7 @@ def main():
     parser.add_argument("--repetitions", type=int, default=3)
     parser.add_argument("--batch-size", type=int, default=512, choices=[128, 256, 512, 1024, 2048])
     parser.add_argument("--cpus", help="four distinct physical cores: two infrastructure, sampler, evaluator")
-    parser.add_argument("--port-offset", type=int)
+    parser.add_argument("--port-offset", type=int, default=460, help="API on 4000+offset, PostgreSQL on 5400+offset")
     parser.add_argument("--train-samples", type=int, help="fixed training budget; skips calibration when both budgets are set")
     parser.add_argument("--inference-samples", type=int)
     parser.add_argument("--observable-format", choices=["binary", "json"], help="override the Rust wrapper's observable transport")
@@ -296,68 +408,17 @@ def main():
     cpus = list(map(int, args.cpus.split(","))) if args.cpus else common.idle_cpus(common.physical_cpus(), 4)
     if len(set(cpus)) != 4 or not set(cpus) <= set(common.physical_cpus()):
         parser.error("four available, distinct physical cores are required")
-    args.port_offset = args.port_offset if args.port_offset is not None else available_offset()
     args.output.mkdir(parents=True, exist_ok=False)
+    # A later build or state regeneration must not change a running experiment.
+    args.binary, _ = common.preserve_inputs(args.output, args.binary)
     inputs = args.output / "inputs"
-    inputs.mkdir()
-    for source, name in [(args.binary, "gammaboard"), (args.binary.with_name("gb"), "gb"), (args.worker, "gammaloop_process")]:
-        shutil.copy2(source, inputs / name)
-    args.binary, args.worker = inputs / "gammaboard", inputs / "gammaloop_process"
-    shutil.copytree(state, inputs / "state")
-    shutil.copytree(common.ROOT / "migrations", inputs / "migrations")
-    shutil.copytree(common.ROOT / "benchmarks", inputs / "benchmarks", ignore=shutil.ignore_patterns("__pycache__"))
-    import os
-    os.environ["GAMMABOARD_MIGRATIONS_DIR"] = str(inputs / "migrations")
+    inputs.mkdir(exist_ok=True)
+    shutil.copy2(args.worker, inputs / "gammaloop_process")
+    args.worker = inputs / "gammaloop_process"
+    shutil.copytree(state, inputs / "state", ignore=shutil.ignore_patterns("logs"))
     params["state_folder"] = str(inputs / "state")
-    common.write_json(inputs / "args.json", params)
-    description = subprocess.run([str(args.worker), "--describe", str(inputs / "args.json")], capture_output=True, text=True, timeout=180, check=True)
-    (inputs / "describe.stderr").write_text(description.stderr)
-    description = json.loads(description.stdout)
-    common.write_json(inputs / "description.json", description)
-    hashes = state_hashes(inputs / "state")
-    common.write_json(inputs / "state-hashes.json", hashes)
-    metadata = dict(
-        **common.machine_metadata(), seconds_target=args.seconds, repetitions=args.repetitions,
-        cpus=dict(infrastructure=cpus[:2], sampler=cpus[2], evaluator=cpus[3]),
-        batch_size=args.batch_size, training_seed=41, inference_seed=42,
-        build_info=json.loads(subprocess.check_output([str(args.binary), "build-info"], text=True)),
-        binary_hashes={name: common.file_hash(inputs / name) for name in ("gammaboard", "gb", "gammaloop_process")},
-        source_revision=subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=common.ROOT, text=True).strip(),
-        source_dirty=bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=common.ROOT, text=True)),
-    )
-    common.write_json(args.output / "manifest.json", metadata)
-    if args.train_samples is not None:
-        samples = dict(train=args.train_samples, inference=args.inference_samples)
-    else:
-        samples = dict(train=8192, inference=8192)
-        for attempt in range(3):
-            pilot = []
-            for backend in ("native", "process"):
-                pilot.extend(run_case(args, backend, f"calibration-{attempt}-{backend}", params, description["domain"], samples, cpus))
-            shortest = {phase: min(r["seconds"] for r in pilot if r["phase"] == phase) for phase in samples}
-            if min(shortest.values()) >= 5 or attempt == 2:
-                break
-            samples = {phase: max(n, math.ceil(n * 6 / shortest[phase] / 2048) * 2048) for phase, n in samples.items()}
-        samples = {
-            phase: max(4096, round(args.seconds * statistics.geometric_mean(
-                r["samples_per_second"] for r in pilot if r["phase"] == phase
-            ) / 2048) * 2048) for phase in samples
-        }
-    metadata["calibrated"] = args.train_samples is None
-    metadata["observable_format_override"] = args.observable_format
-    metadata["samples"] = samples
-    common.write_json(args.output / "manifest.json", metadata)
-    rows = []
-    for repeat in range(args.repetitions):
-        for backend in (("native", "process") if repeat % 2 == 0 else ("process", "native")):
-            rows.extend(run_case(args, backend, f"trial-{repeat+1}-{backend}", params, description["domain"], samples, cpus))
-            common.write_json(args.output / "measurements.json", rows)
-    metadata["state_unchanged"] = hashes == state_hashes(inputs / "state")
-    common.write_json(args.output / "manifest.json", metadata)
-    if not metadata["state_unchanged"]:
-        raise RuntimeError("state changed during measurements; inspect retained artifacts")
-    summary = summarize(args.output, rows, metadata)
-    print(json.dumps(summary, indent=2), flush=True)
+    _, _, markdown, _ = measure(args, params, cpus)
+    print(markdown, flush=True)
     print(f"Report: {args.output / 'report.html'}", flush=True)
 
 

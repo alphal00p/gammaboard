@@ -326,6 +326,7 @@ For process samplers, the [standalone checker](../process_api/README.md#check-a-
 validates available prefix-mass responses with `--require-stratified --domain @domain.json`.
 It does not establish sampling independence or statistical correctness.
 
-The [A/B benchmark](../benchmarks/stratification/README.md) retains measured
-comparisons and finite-sample error-calibration limits. Earlier validation reports
-are in git history up to `07ee365c` and describe the code at their recorded revision.
+The tetrahedron A/B harness, its measured comparisons and finite-sample
+error-calibration limits are in git history up to `461cc6a6`. Earlier validation
+reports are in git history up to `07ee365c` and describe the code at their recorded
+revision.

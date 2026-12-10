@@ -75,6 +75,11 @@ pub enum Command {
         wait: bool,
         #[arg(long,value_parser=parse_duration)]
         timeout: Option<Duration>,
+        /// After the usual drain and stop deadlines, expire the leases of workers
+        /// that are still registered and shut down anyway. Whatever those workers
+        /// had in flight is lost. Use it only for workers you know are dead or hung.
+        #[arg(long)]
+        evict_unresponsive: bool,
     },
     Run {
         #[command(subcommand)]
@@ -634,13 +639,18 @@ pub async fn execute(cli: Cli) -> Result<()> {
             return print_value(&serde_json::json!({"token_file":output}), cli.json);
         }
         Command::Logs(args) => return logs(&client, args, cli.json).await,
-        Command::Stop { wait, timeout } => {
+        Command::Stop {
+            wait,
+            timeout,
+            evict_unresponsive,
+        } => {
             let started = std::time::Instant::now();
             let accepted = client
                 .request_with_timeout(
                     &Request::Stop {
                         wait,
                         timeout_ms: timeout.map(ms),
+                        evict_unresponsive,
                     },
                     timeout
                         .unwrap_or(Duration::from_secs(30))

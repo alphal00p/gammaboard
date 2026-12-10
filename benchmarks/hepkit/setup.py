@@ -29,6 +29,23 @@ def leaves(domain, prefix=(), probability=1.0):
             yield list((*prefix, *tail)), r["continuous_dims"], p
 
 
+def replay_fixture(domain, count=8192, seed=1729):
+    """The fixed stream replay.py serves: uniform conditional branches and coordinates."""
+    choices = list(leaves(domain))
+    rng = random.Random(seed)
+    samples = []
+    # Sampling leaves by their conditional probability preserves the stated proposal.
+    for _ in range(count):
+        ds, dims, probability = rng.choices(choices, weights=[c[2] for c in choices])[0]
+        samples.append(dict(discrete=ds, continuous=[rng.uniform(1e-7, 1-1e-7) for _ in range(dims)], sampler_weight=1/probability))
+    assert {tuple(p["discrete"]) for p in samples} == {tuple(c[0]) for c in choices}
+    return dict(domain=domain, samples=samples, seed=seed)
+
+
+def gammaloop_revision(repo):
+    return tomllib.loads((repo / "Cargo.toml").read_text())["dependencies"]["gammalooprs"]["rev"]
+
+
 def setup(out):
     out.mkdir(parents=True, exist_ok=False)
     (out / "inputs").mkdir()
@@ -55,7 +72,7 @@ def setup(out):
         info=json.loads(subprocess.check_output([str(arm/'bin/gammaboard'),'--json','build-info']))
         assert info['git_revision']==revision,(name,'application binary does not match checkout')
         manifest["arms"][name] = dict(revision=revision, source_checkout=str(repo), build_info=info,binaries={p.name: common.file_hash(p) for p in (arm / "bin").iterdir()})
-        manifest["arms"][name]["gammaloop_revision"] = tomllib.loads((repo / 'Cargo.toml').read_text())["dependencies"]["gammalooprs"]["rev"]
+        manifest["arms"][name]["gammaloop_revision"] = gammaloop_revision(repo)
         patch = subprocess.check_output(['git','diff','--binary'],cwd=repo)
         (arm/'source.patch').write_bytes(patch)
         manifest["arms"][name]["patch_sha256"] = common.file_hash(arm/'source.patch')
@@ -79,17 +96,10 @@ def setup(out):
         if label == "nlo-os":
             branch = domain["discrete"]["branches"][1]
             domain["discrete"]["branches"] = [{"index": 0, "domain": branch["domain"]}]
-        choices = list(leaves(domain))
-        rng = random.Random(1729)
-        samples = []
-        # Sampling leaves by their conditional probability preserves the stated proposal.
-        for _ in range(8192):
-            ds, dims, probability = rng.choices(choices, weights=[c[2] for c in choices])[0]
-            samples.append(dict(discrete=ds, continuous=[rng.uniform(1e-7, 1-1e-7) for _ in range(dims)], sampler_weight=1/probability))
-        assert {tuple(p["discrete"]) for p in samples} == {tuple(c[0]) for c in choices}
         target = out / "inputs" / f"{label}.json"
-        common.write_json(target, dict(domain=domain, samples=samples, seed=1729))
-        manifest["inputs"][label] = dict(sha256=common.file_hash(target), leaves=len(choices), samples=len(samples))
+        fixture = replay_fixture(domain)
+        common.write_json(target, fixture)
+        manifest["inputs"][label] = dict(sha256=common.file_hash(target), leaves=len(list(leaves(domain))), samples=len(fixture["samples"]))
     shutil.copy2(VALIDATION / "resource-installation.json", out / "inputs/states.json")
     shutil.copytree(ROOT/'benchmarks/hepkit',out/'inputs/harness-initial',ignore=shutil.ignore_patterns('__pycache__'))
     common.write_json(out / "manifest.json", manifest)

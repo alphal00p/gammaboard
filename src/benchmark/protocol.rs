@@ -40,7 +40,6 @@ fn config(options: &Config, role: &str, domain: &Domain, feedback: bool, stats: 
         "args":{"stats_path":stats,"feedback":feedback,"benchmark":true}});
     if role == "evaluator" {
         definition["domain"] = json!(domain);
-        definition["output"] = json!({"kind":"values", "components":["value"]});
     }
     definition
 }
@@ -148,7 +147,7 @@ pub fn measure(options: Config) -> Result<Value> {
             record(
                 &mut rows,
                 &path,
-                "eval",
+                "evaluate",
                 wall,
                 Case {
                     batch: batch_size,

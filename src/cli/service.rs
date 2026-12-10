@@ -8,7 +8,7 @@ use anyhow::{Context, Result, ensure};
 use gammaboard::{
     PgStore,
     api::{node_launch, nodes},
-    core::RunReadStore,
+    core::{ControlPlaneStore, RunReadStore},
     local_control as control,
     runtime_context::{RuntimeContext, RuntimeOverrides},
     stores::RunLifecycleState,
@@ -307,6 +307,7 @@ pub async fn stop(instance: &Instance, args: StopArgs) -> Result<()> {
             &Request::Stop {
                 wait: args.wait,
                 timeout_ms: args.timeout.map(|d| d.as_millis() as u64),
+                evict_unresponsive: false,
             },
             args.timeout
                 .unwrap_or(Duration::from_secs(30))
@@ -372,6 +373,7 @@ struct Service {
 }
 struct Drain {
     wait: bool,
+    evict: bool,
     runs: Vec<i32>,
     deadline: Option<Instant>,
 }
@@ -397,7 +399,7 @@ impl Service {
         )
     }
     async fn request_stop(&mut self) -> Result<()> {
-        control::request_stop(&self.store, None, false, None).await?;
+        control::request_stop(&self.store, None, false, None, false).await?;
         Ok(())
     }
     async fn tick(&mut self) -> Result<()> {
@@ -424,6 +426,7 @@ impl Service {
             self.error = None;
             self.drain = Some(Drain {
                 wait: request["wait"] == true,
+                evict: request["evict_unresponsive"] == true,
                 runs: serde_json::from_value(request["runs"].clone())?,
                 deadline: request["timeout_ms"]
                     .as_u64()
@@ -467,16 +470,35 @@ impl Service {
             }
             return self.publish().await;
         }
+        let evict = drain.evict;
         let stopped =
             nodes::stop_workers_for_restart(&self.store, self.instance.server.cleanup.clone())
                 .await?;
-        if stopped.sampler_drain_timed_out || stopped.node_stop_timed_out {
-            self.finish(json!({"success":false,"message":"worker shutdown did not complete; database retained"})).await?;
+        let mut evicted = Vec::new();
+        if stopped.node_stop_timed_out && evict {
+            // The operator chose this: drop the leases so the service can close.
+            // Claims of an evicted evaluator are reclaimed like a crashed one's.
+            for node in &stopped.remaining_nodes {
+                tracing::warn!(source = "control", worker = %node.name, "evicting unresponsive worker");
+                self.store.expire_node_lease(&node.uuid).await?;
+            }
+            evicted = stopped.remaining_nodes;
+        } else if stopped.sampler_drain_timed_out || stopped.node_stop_timed_out {
+            let names = stopped
+                .remaining_nodes
+                .iter()
+                .map(|node| node.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            // New work stays blocked: the instance is halfway through shutting down.
+            self.finish(json!({"success":false,"phase":"worker_timeout",
+                "message":format!("workers still registered after the shutdown deadlines: {names}; database retained and new work blocked. Retry `gb stop`, or `gb stop --evict-unresponsive` to drop them and lose their in-flight work"),
+                "unresponsive_workers":stopped.remaining_nodes})).await?;
             return self.publish().await;
         }
         control::process_exports(&self.store, &self.owner).await?;
         self.finish(
-            json!({"success":failed.is_empty(),"phase":"ready_to_exit","failed_runs":failed}),
+            json!({"success":failed.is_empty(),"phase":"ready_to_exit","failed_runs":failed,"evicted_workers":evicted}),
         )
         .await?;
         self.ready = false;
@@ -553,7 +575,7 @@ async fn serve(instance: Instance, args: StartArgs, allowed: bool) -> Result<()>
     );
     let mut api = tokio::select! {
         result=starting=>result?,
-        _=shutdown.recv()=>anyhow::bail!("startup interrupted while preparing task performance"),
+        _=shutdown.recv()=>anyhow::bail!("startup interrupted before the API was ready"),
     };
     service.publish().await?;
     let local = !instance.runtime.externally_managed && instance.server.allow_local_node_spawn;

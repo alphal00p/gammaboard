@@ -501,10 +501,11 @@ fn observable_bins_use_conditional_statistics_and_keep_pooled_reference() {
     }
     let estimates =
         crate::evaluation::observable_estimates::sum_snapshots(&state.histograms).unwrap();
+    assert_eq!(state.histograms.len(), 2);
     for b in 0..histogram.bins.len() {
         let mut total_mean = 0.;
         let mut total_variance = 0.;
-        for k in 0..2 {
+        for (k, stratum) in state.histograms.iter().enumerate() {
             let samples: Vec<_> = labels
                 .iter()
                 .enumerate()
@@ -524,12 +525,9 @@ fn observable_bins_use_conditional_statistics_and_keep_pooled_reference() {
             total_mean += mean;
             total_variance +=
                 samples.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (n * (n - 1.));
-            assert_eq!(
-                state.histograms[k].histograms["graphs"].sample_count,
-                samples.len()
-            );
+            assert_eq!(stratum.histograms["graphs"].sample_count, samples.len());
             close(
-                state.histograms[k].histograms["graphs"].bins[b].average(samples.len()),
+                stratum.histograms["graphs"].bins[b].average(samples.len()),
                 mean,
             );
         }

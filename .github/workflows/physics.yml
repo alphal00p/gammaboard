@@ -106,6 +106,19 @@ jobs:
         run: |
           GAMMABOARD_TEST_REFERENCE_STATE="$PHYSICS/acceptance" GAMMABOARD_E2E_OUTPUT="$PHYSICS/e2e" \
             scripts/test_e2e.sh physics 2>&1 | tee "$PHYSICS/logs/e2e-physics.log"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: GammaLoop benchmark smoke
+        # A/B (paper Table 1), transport profile and the hepkit pipeline at toy size.
+        # Private deployments need the server tools from the runner's PostgreSQL install.
+        run: |
+          export PATH="$(ls -d /usr/lib/postgresql/*/bin | sort -V | tail -n 1):$PATH"
+          python -m pip install ./process_api/python matplotlib
+          cargo build --locked --example gammaloop_transport
+          python -m benchmarks smoke --only gammaloop_ab gammaloop_transport hepkit \
+            --binary target/debug/gammaboard --gammaloop-state "$PHYSICS/gg_hhh" \
+            --output "$PHYSICS/benchmark-smoke" 2>&1 | tee "$PHYSICS/logs/benchmark-smoke.log"
       - name: Install Apptainer
         if: inputs.container
         # Ubuntu 24.04 blocks unprivileged user namespaces through AppArmor, and the
@@ -143,4 +156,7 @@ jobs:
             ${{ runner.temp }}/physics/gammaloop-args.json
             ${{ runner.temp }}/physics/gg_hhh/
             ${{ runner.temp }}/physics/acceptance/
+            ${{ runner.temp }}/physics/benchmark-smoke/
+            !${{ runner.temp }}/physics/benchmark-smoke/inputs/
+            !${{ runner.temp }}/physics/benchmark-smoke/hepkit/*/bin/
           if-no-files-found: warn

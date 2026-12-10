@@ -28,33 +28,43 @@ also break bytes down by protocol message type.
 
 ## Running it
 
-Build release binaries first, then point the script at a fresh output dir:
+`python -m benchmarks smoke` (1 evaluator, 15 s warmup, 15 s window) and
+`python -m benchmarks baseline` (16 evaluators, 120 s + 120 s) run it with the
+other harnesses. On its own, from the repository root inside `nix develop`:
 
 ```sh
 cargo build --release --locked --workspace --bins
-benchmarks/db_traffic/run.sh OUTPUT              # 16 evaluators, 120 s warmup, 120 s window
-benchmarks/db_traffic/run.sh OUTPUT 4 60 60      # smaller
-python3 benchmarks/db_traffic/analyze.py OUTPUT  # redo the table later
+python -m benchmarks.db_traffic.run OUTPUT                 # 16 evaluators, 120 s warmup, 120 s window
+python -m benchmarks.db_traffic.run OUTPUT --evaluators 4 --warmup 60 --measure 60
+python -m benchmarks.db_traffic.analyze OUTPUT             # redo the table later
 ```
 
-It needs `initdb`, `pg_ctl`, `psql`, `curl` and `python3` on the path, which
-`nix develop` gives you. Everything it starts (PostgreSQL, proxies, control,
-workers) runs in its own process group and is stopped when the script exits.
+It starts a private deployment (`benchmarks/common.py` `Session`): the service
+creates and migrates its own PostgreSQL on 5400+offset and serves the API on
+4000+offset. The two proxies listen on the next two PostgreSQL ports (evaluator
++1, sampler +2), and the pinned workers (`bench-s`, `bench-e-NNN`) get
+`--database-url` pointing at their role's proxy. The control API talks to
+PostgreSQL directly. After the warmup the harness waits until the meter shows
+both roles, then snapshots proxies and meter at the start and end of the window.
+Workers, service and PostgreSQL are stopped by the session (`cleanup.json`), the
+proxies right after.
 
-Knobs, all optional environment variables:
+Options:
 
-| Variable | Default | Meaning |
+| Option | Default | Meaning |
 | --- | --- | --- |
-| `BIN_DIR` | `target/release` | where `gammaboard` and `gb` live |
-| `PORT_BASE` | `5497` | PostgreSQL port; +1 is the evaluator proxy, +2 the sampler proxy |
-| `API_PORT` | `8097` | control API |
-| `PYTHON` | `python3` | interpreter for the proxy and the analysis |
+| `--evaluators` | 16 | synthetic evaluators |
+| `--warmup`, `--measure` | 120, 120 | seconds before and of the window |
+| `--binary` | `target/release/gammaboard` | service and worker executable; `gb` next to it |
+| `--python` | this interpreter | runs the proxies |
+| `--cpus` | first 20 physical cores | service/PostgreSQL get two, the proxies one, the sampler one, evaluators the rest (round-robin if fewer) |
+| `--port-offset` | 180 | API 4000+, PostgreSQL 5400+, proxies the next two |
 
 The run itself is [`run.toml`](run.toml): unit evaluator at 35 ms per sample,
 batches of 20, a GammaLoop-style accumulator with 24 histograms of 64 bins,
 naive Monte Carlo. Change it if you want a different payload mix; the
-`traffic_sampler`/`traffic_evaluator` requirements keep the run on the
-harness's own nodes.
+`bench_sampler`/`bench_evaluator` requirements keep the run on the session's
+own nodes.
 
 ## Caveats
 
@@ -70,11 +80,11 @@ harness's own nodes.
 - PostgreSQL runs on the same host over loopback, and the host is not
   reserved, so throughput (samples/s, reports/s) is indicative only. Bytes per
   sample and bytes per report are the stable numbers.
-- The proxy does not do TLS; the generated instance files use
-  `sslmode=disable`.
+- The proxy does not do TLS; the workers connect with `sslmode=disable`.
 - The meter only moves when a worker reports (every couple of seconds), so
   over a short window it is lumpy; give the measured window a few minutes if
-  you care about the last few percent of coverage. Wire rates use the
-  proxies' own clock, meter rates the snapshot times.
+  you care about the last few percent of coverage. The smoke's 15 s window only
+  shows the harness works. Wire rates use the proxies' own clock, meter rates
+  the snapshot times.
 - Samples/s and reports/s in the table are role totals; only the KiB/s
   columns are per worker.

@@ -5,12 +5,27 @@ import json
 import shutil
 import subprocess
 import tomllib
+from copy import deepcopy
 from pathlib import Path
 
 import numpy as np
 
 from benchmarks import common
-from benchmarks.synthetic.guided import evaluator_config
+
+
+def evaluator_config(config, method):
+    """Override only the runtime method, keeping the captured state read-only."""
+    if method not in ["SingleParametric", "SummedFunctionMap"]:
+        raise ValueError("unsupported evaluator method")
+    result = deepcopy(config)
+    if result.get("kind") != "gammaloop":
+        raise ValueError("evaluator method comparison requires gammaloop")
+    preprocessing = result.setdefault("preprocessing", {})
+    preprocessing["read_only"] = True
+    preprocessing.setdefault("commands", []).append(
+        f"set process string '[general]\nevaluator_method = \"{method}\"'"
+    )
+    return result
 
 
 def point_stream(path, coordinates, evaluator, reference_sum):

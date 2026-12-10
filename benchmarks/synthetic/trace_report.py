@@ -256,6 +256,47 @@ def summarize(directory):
     return summary
 
 
+def describe_trace(directory, case):
+    """Per-trial packet/window allocation figures; steady state skips the first window."""
+    summary = summarize(directory)
+    steady = summary["windows"][1:]
+    decoded, packet_sizes = [], []
+    for file in (directory / "trace").glob("*.jsonl"):
+        for line in file.read_text().splitlines():
+            event = json.loads(line)
+            if event.get("name") == "input_decode":
+                decoded.append(event["duration_ns"] / 1e6)
+            if event.get("name") == "inserted":
+                packet_sizes.append((event["id"], event["samples"]))
+    result = {
+        "packets": summary["batches"],
+        "mean_packet_samples": case.samples / summary["batches"],
+        "input_decode_mean_ms": statistics.mean(decoded) if decoded else None,
+        "packet_sizes": [size for _, size in sorted(packet_sizes)],
+    }
+    if steady:
+        result.update(
+            window_seconds=statistics.mean(w["seconds"] for w in steady),
+            packets_per_window=statistics.mean(w["packets"] for w in steady),
+            busiest_to_average=statistics.mean(
+                w["max_worker_evaluation_seconds"] / w["ideal_evaluation_seconds"]
+                for w in steady
+                if w["ideal_evaluation_seconds"] > 0
+            ),
+            tail_prefetch_hold_ms=statistics.mean(
+                w["tail_prefetch_hold_seconds"] * 1000 for w in steady
+            ),
+            final_evaluation_to_feedback_ms=statistics.mean(
+                w["last_eval_to_feedback_ms"] for w in steady
+            ),
+            largest_packet_ms=statistics.mean(
+                w["largest_packet_evaluation_seconds"] * 1000 for w in steady
+            ),
+        )
+    common.write_json(directory / "allocation.json", result)
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)

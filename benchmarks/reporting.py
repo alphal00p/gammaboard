@@ -38,7 +38,7 @@ def publish(directory, title, rows, figures, notes):
     for name in figures:
         path = directory / name
         if path.exists():
-            content += f'<p><a href="{esc(name)}">PNG</a> · <a href="{esc(path.with_suffix(".svg").name)}">SVG</a> · <a href="summary.csv">CSV</a></p>'
+            content += f'<p><a href="{esc(name)}">PNG</a> · <a href="{esc(path.with_suffix(".pdf").name)}">PDF</a> · <a href="summary.csv">CSV</a></p>'
             content += f'<img alt="{esc(path.stem)}" src="{esc(name)}">'
     content += table
     content += (
@@ -62,32 +62,8 @@ h1{{font-size:28px}}p{{line-height:1.6}}.status{{color:#52667b}}img{{display:blo
     )
 
 
-def aggregate(directory, children):
-    manifest = json.loads((directory / "manifest.json").read_text())
-    status = html.escape(manifest.get("status", "unknown"))
-    sections = [
-        f'<h1>GammaBoard benchmark suite</h1><p class="status">{status} · '
-        f'{manifest.get("elapsed_seconds",0):.1f} seconds</p>'
-    ]
-    for child in children:
-        report = child / "report.html"
-        if report.exists():
-            metadata = (
-                json.loads((child / "manifest.json").read_text())
-                if (child / "manifest.json").exists()
-                else {}
-            )
-            label = html.escape(child.name)
-            state = html.escape(metadata.get("status", "unknown"))
-            sections.append(
-                f'<p><a href="{label}/report.html">{label}</a> · {state} · <a href="{label}/summary.csv">CSV</a></p>'
-            )
-    write_html(directory / "report.html", "GammaBoard benchmark suite", "".join(sections))
-    return directory / "report.html"
-
-
 def figure_save(fig, directory, name):
-    for ext in ("png", "svg"):
+    for ext in ("png", "pdf"):
         fig.savefig(directory / f"{name}.{ext}", dpi=160, bbox_inches="tight")
 
 

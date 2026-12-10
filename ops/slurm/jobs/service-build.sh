@@ -63,7 +63,11 @@ if [[ "$family" == gammaboard ]]; then
     timed provider-image apptainer build --mksquashfs-args "${packing[*]}" \
         "${scratch}/provider-smoke.sif" "${build_dir}/provider-smoke.def"
     cp "${scratch}/provider-smoke.sif" "${build_dir}/provider-smoke.sif"
+    # The smoke database is throwaway. On shared storage its fsyncs (initdb, schema)
+    # outgrew the 90 s health wait, so it lives on node-local scratch.
+    mkdir -p "${build_dir}/resources/db" "${scratch}/smoke-db"
     timed smoke apptainer exec --cleanenv --bind "${build_dir}:/smoke" \
+        --bind "${scratch}/smoke-db:/smoke/resources/db" \
         --env GAMMABOARD_SMOKE_PHYSICS=1 \
         --env GAMMABOARD_SMOKE_PROVIDER=/smoke/provider-smoke.sif \
         "${build_dir}/image.sif" bash /smoke/smoke.sh

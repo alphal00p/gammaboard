@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Wire bytes (proxies) versus GammaBoard's traffic meter over the measured window.
 
-Reads the t0/t1 snapshots that run.sh leaves in OUTPUT, prints a per-role table
-and writes OUTPUT/summary.json.
+Reads the t0/t1 snapshots that run.py leaves in OUTPUT, writes OUTPUT/summary.json
+and OUTPUT/summary.txt and prints the per-role table.
 """
 
 import argparse
@@ -13,9 +13,10 @@ ROLES = {"evaluator": "evaluator", "sampler": "sampler_aggregator"}
 KIB = 1024
 
 
-def meter(path):
-    """Lifetime meter totals per role: (sent, received, samples)."""
-    for update in json.loads(path.read_text()).get("updates", []):
+def meter_totals(performance):
+    """Lifetime meter totals per role, (sent, received, samples), from one
+    /api/runs/{id}/performance response."""
+    for update in performance.get("updates", []):
         panel = update["panel"]
         if panel.get("panel_id") == "database_payload_traffic":
             return {
@@ -26,7 +27,14 @@ def meter(path):
                 )
                 for r in panel["payload"]["traffic"]["roles"]
             }
-    raise ValueError(f"{path}: no database_payload_traffic panel")
+    raise ValueError("no database_payload_traffic panel")
+
+
+def meter(path):
+    try:
+        return meter_totals(json.loads(path.read_text()))
+    except ValueError as error:
+        raise ValueError(f"{path}: {error}") from error
 
 
 def role(out, name, workers, top):
@@ -72,6 +80,47 @@ def role(out, name, workers, top):
     )
 
 
+def table(rows):
+    lines = []
+    for r in rows:
+        lines.append(
+            f"{r['role']} x{r['workers']}: {r['samples_per_second']:.0f} samples/s in total, "
+            f"{r['wire_seconds']:.0f} s window"
+        )
+        lines.append(
+            f"  wire  up {r['wire_up_kib_s_per_worker']:8.1f}  down {r['wire_down_kib_s_per_worker']:8.1f} KiB/s per worker"
+        )
+        lines.append(
+            f"  meter up {r['meter_sent_kib_s_per_worker']:8.1f}  down {r['meter_received_kib_s_per_worker']:8.1f} KiB/s per worker"
+        )
+        cover = [
+            f"{c:.0%}" if c is not None else "-"
+            for c in (r["coverage_up"], r["coverage_down"])
+        ]
+        lines.append(f"  meter coverage up {cover[0]}, down {cover[1]}")
+        if r["report_bytes_sent"] is not None:
+            lines.append(
+                f"  performance report: {r['report_bytes_sent']:.0f} B sent, "
+                f"{r['report_bytes_received']:.0f} B reply, {r['reports_per_second']:.1f}/s in total"
+            )
+        for s in r["top_statements"]:
+            lines.append(
+                f"    {s['c2s'] / KIB:7.2f} up {s['s2c'] / KIB:7.2f} down KiB/s  {s['executes']:6.1f}/s  {s['sql'][:90]}"
+            )
+    return "\n".join(lines) + "\n"
+
+
+def analyze(output, top=8):
+    """Write summary.json and summary.txt for one measured OUTPUT; return the summary."""
+    meta = json.loads((output / "meta.json").read_text())
+    rows = [role(output, "evaluator", meta["evaluators"], top)]
+    rows.append(role(output, "sampler", 1, top))
+    summary = dict(meta, roles=rows)
+    (output / "summary.json").write_text(json.dumps(summary, indent=2))
+    (output / "summary.txt").write_text(table(rows))
+    return summary
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
@@ -79,37 +128,8 @@ def main():
         "--top", type=int, default=8, help="statements to list per role"
     )
     args = parser.parse_args()
-    meta = json.loads((args.output / "meta.json").read_text())
-    rows = [role(args.output, "evaluator", meta["evaluators"], args.top)]
-    rows.append(role(args.output, "sampler", 1, args.top))
-    (args.output / "summary.json").write_text(
-        json.dumps(dict(meta, roles=rows), indent=2)
-    )
-    for r in rows:
-        print(
-            f"{r['role']} x{r['workers']}: {r['samples_per_second']:.0f} samples/s in total, "
-            f"{r['wire_seconds']:.0f} s window"
-        )
-        print(
-            f"  wire  up {r['wire_up_kib_s_per_worker']:8.1f}  down {r['wire_down_kib_s_per_worker']:8.1f} KiB/s per worker"
-        )
-        print(
-            f"  meter up {r['meter_sent_kib_s_per_worker']:8.1f}  down {r['meter_received_kib_s_per_worker']:8.1f} KiB/s per worker"
-        )
-        cover = [
-            f"{c:.0%}" if c is not None else "-"
-            for c in (r["coverage_up"], r["coverage_down"])
-        ]
-        print(f"  meter coverage up {cover[0]}, down {cover[1]}")
-        if r["report_bytes_sent"] is not None:
-            print(
-                f"  performance report: {r['report_bytes_sent']:.0f} B sent, "
-                f"{r['report_bytes_received']:.0f} B reply, {r['reports_per_second']:.1f}/s in total"
-            )
-        for s in r["top_statements"]:
-            print(
-                f"    {s['c2s'] / KIB:7.2f} up {s['s2c'] / KIB:7.2f} down KiB/s  {s['executes']:6.1f}/s  {s['sql'][:90]}"
-            )
+    analyze(args.output, args.top)
+    print((args.output / "summary.txt").read_text(), end="")
 
 
 if __name__ == "__main__":

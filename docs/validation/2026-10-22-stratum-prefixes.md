@@ -84,7 +84,7 @@ For tetrahedron, the exact vector integral is `[0,0,0]`.
 
 Browser checks opened all four completed inference tasks, verified the tuple-labelled
 stratum counts, and recorded no page errors. Configuration and result data are in
-[prefix-validation.json](../../benchmarks/stratification/results/prefix-validation.json).
+[2026-10-22-stratum-prefixes.json](2026-10-22-stratum-prefixes.json).
 
 ## Observed uncertainty limitation
 
@@ -116,13 +116,9 @@ inflation, or change to the estimator was introduced to conceal this limitation.
 Use the original [tetrahedron](https://github.com/alphal00p/gammaboard/blob/c5968d1/resources/templates/runs/tetrahedron-stratified.toml)
 and [sine](https://github.com/alphal00p/gammaboard/blob/c5968d1/resources/templates/runs/sine-stratified.toml) cards, paired with
 `tetrahedron-ordinary.toml` and `sine-ordinary.toml` in the same directory.
-The in-process repeat experiment is:
-
-```bash
-cargo run --example stratification_ab -- \
-  --trials 32 --training 131072 --inference 131072 --batch-size 2048 \
-  --output tetrahedron-prefix-repetitions.json
-```
+The in-process repeat experiment used the `stratification_ab` example (in git
+history up to `461cc6a6`) with
+`--trials 32 --training 131072 --inference 131072 --batch-size 2048`.
 
 The task's build logs, workflow evidence, raw results, 32-pair output, frozen grid,
 quadrature script, and browser captures are retained on the execution host under

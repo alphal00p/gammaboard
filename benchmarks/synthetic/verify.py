@@ -8,6 +8,7 @@ from collections import defaultdict
 from pathlib import Path
 
 from benchmarks import common
+from benchmarks.common import histograms
 from benchmarks.synthetic.suite import Case, evaluator_args
 
 MOMENTS = ["count", "sum_abs", "sum_cu", "sum_four", "sum_sq", "sum_weighted_value"]
@@ -25,7 +26,7 @@ def moments(bundle):
         name = "real" if component["name"] == "value" else component["name"]
         for field in MOMENTS:
             result[f"component/{name}/{field}"] = component["state"][field]
-    for name, histogram in output.get("bundle", {}).get("histograms", {}).items():
+    for name, histogram in histograms(output).items():
         result[f"histogram/{name}/count"] = histogram["sample_count"]
         for i, bin_ in enumerate(histogram["bins"]):
             for field in BIN_MOMENTS:
@@ -35,9 +36,6 @@ def moments(bundle):
 
 def layouts(bundle):
     task = next(t for t in bundle["tasks"] if t["name"] == "measure")
-    histograms = (
-        task["snapshot"]["persisted_output"].get("bundle", {}).get("histograms", {})
-    )
     fields = [
         "kind",
         "title",
@@ -61,7 +59,7 @@ def layouts(bundle):
                 for b in h["bins"]
             ],
         }
-        for name, h in histograms.items()
+        for name, h in histograms(task["snapshot"]["persisted_output"]).items()
     }
 
 
@@ -82,7 +80,7 @@ def verify(output, allow_incomplete=False):
         if (
             not cleanup["clean"]
             or cleanup["errors"]
-            or Path(cleanup["runtime_directory"]).exists()
+            or cleanup["retained"]
         ):
             raise ValueError(f"private instance not fully removed: {directory}")
         if not row["scientific"]["valid"]:

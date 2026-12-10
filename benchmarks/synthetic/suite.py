@@ -16,7 +16,7 @@ from datetime import datetime
 from pathlib import Path
 
 from benchmarks import common
-from benchmarks.gammaloop_ab import inline
+from benchmarks.common import histograms, inline
 from benchmarks.synthetic.process_usage import WorkerObserver, summarize_task
 
 
@@ -157,15 +157,15 @@ def scientific_result(bundle, case):
         main["sum_weighted_value"], case.samples, rel_tol=1e-12
     ):
         raise ValueError("incorrect scalar total or sample count")
-    histograms = output.get("bundle", {}).get("histograms", {})
+    observed = histograms(output)
     expected = (
         0
         if case.payload == "values"
         else evaluator_args(case)["observables"]["histograms"]
     )
-    if len(histograms) != expected:
+    if len(observed) != expected:
         raise ValueError("incorrect histogram coverage")
-    for histogram in histograms.values():
+    for histogram in observed.values():
         if len(histogram["bins"]) != evaluator_args(case)["observables"]["bins"]:
             raise ValueError("incorrect histogram bin count")
         total = sum(b["sum_weights"] for b in histogram["bins"])
@@ -175,7 +175,7 @@ def scientific_result(bundle, case):
             raise ValueError("incorrect histogram sample count or total")
     return {
         "mean": main["sum_weighted_value"] / case.samples,
-        "histograms": len(histograms),
+        "histograms": len(observed),
         "valid": True,
     }
 
@@ -249,7 +249,9 @@ def run_case(args, case, repeat, cpus):
     ) as session:
         shutil.copy2(session.instance, directory / "instance.toml")
         session.start_pinned_workers(cpus[3 : 3 + case.workers], cpus[2])
-        with WorkerObserver(session, directory):
+        # Callers pass their own observer instead of patching this module, so
+        # concurrent harnesses in one process do not swap each other's.
+        with getattr(args, "observer", WorkerObserver)(session, directory):
             created = session.cli("run", "create", run_card)
             run = created["run_id"]
             session.cli("run", "start", run, "--max-evaluators", case.workers)

@@ -81,6 +81,28 @@ jobs:
           name: backend-e2e-evidence
           path: target/e2e
           if-no-files-found: ignore
+      - name: Prepare benchmark smoke
+        # Private deployments need the server tools from the runner's PostgreSQL install.
+        run: |
+          python -m pip install matplotlib 'psycopg[binary]'
+          ls -d /usr/lib/postgresql/*/bin | sort -V | tail -n 1 >> "$GITHUB_PATH"
+          cargo build --locked --example campaign_fixture --example campaign_tick \
+            --example campaign_publish --example synthetic_evaluator
+      - name: Benchmark smoke
+        # Every kept harness at toy size through its full lifecycle; it measures
+        # nothing. The GammaLoop harnesses run in the physics workflow.
+        run: |
+          python -m benchmarks smoke --binary target/debug/gammaboard \
+            --output "$RUNNER_TEMP/benchmark-smoke"
+      - name: Preserve benchmark smoke results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-smoke
+          path: |
+            ${{ runner.temp }}/benchmark-smoke/
+            !${{ runner.temp }}/benchmark-smoke/inputs/
+          if-no-files-found: ignore
 
   rust-features:
     runs-on: ubuntu-latest
@@ -108,15 +130,15 @@ jobs:
           if [[ "$BUILD_FEATURES" == symbolica ]]; then
             flags+=(--features symbolica)
             dependencies=$(cargo tree "${flags[@]}" --edges normal --prefix none)
-            rg '^feynkit-observables v' <<< "$dependencies"
-            if rg '^(gammalooprs|gammaloop-api) v' <<< "$dependencies"; then exit 1; fi
+            grep -E '^feynkit-observables v' <<< "$dependencies"
+            if grep -E '^(gammalooprs|gammaloop-api) v' <<< "$dependencies"; then exit 1; fi
           else
             dependencies=$(cargo tree "${flags[@]}" --prefix none)
-            if rg '^(symbolica|feynkit-observables) v' <<< "$dependencies"; then exit 1; fi
+            if grep -E '^(symbolica|feynkit-observables) v' <<< "$dependencies"; then exit 1; fi
           fi
           cargo clippy "${flags[@]}" --all-targets -- -D warnings
           client_dependencies=$(cargo tree -p gammaboard-client --edges normal --prefix none)
-          if rg '^(gammaboard v|sqlx|symbolica|gammaloop)' <<< "$client_dependencies"; then exit 1; fi
+          if grep -E '^(gammaboard v|sqlx|symbolica|gammaloop)' <<< "$client_dependencies"; then exit 1; fi
           cargo clippy -p gammaboard-client --all-targets -- -D warnings
           cargo build --workspace "${flags[@]}" --bins
           cargo test --workspace "${flags[@]}"

@@ -86,8 +86,7 @@ def execute(args):
     evaluator_cpus = cpus[len(sampler_cpus) + db_count :]
     if role == "evaluator":
         evaluator_cpus = evaluator_cpus[:1]
-    args.output.mkdir(parents=True, exist_ok=False)
-    output = args.output.resolve()
+    output = bench.fresh_directory(args.output)
     binary, hashes = bench.preserve_inputs(output, args.binary.resolve(strict=True))
     cases = [(size, feedback, n) for size in sizes for feedback in [False, True] for n in threads]
     started = time.monotonic()
@@ -294,3 +293,44 @@ def report(directory):
         "All thread counts use the same role CPU sets and memory budget. That budget can reduce queue slots and insert bundle size for large batches; effective values are included in the table.",
     ]
     return publish(directory, f'{manifest["role"].title()} I/O', rows, ["throughput.png"], notes)
+
+
+def markdown(role, rows):
+    lines = [
+        f"{role.title()} database I/O, million samples/s (median; I/O busy %).",
+        "",
+        "| Samples per batch | Feedback | I/O threads | Rate | Busy |",
+        "|---:|:---|---:|---:|---:|",
+    ]
+    for r in rows:
+        rate = f'{r["samples_per_second"] / 1e6:.2f}' if r["samples_per_second"] else "—"
+        busy = f'{r["io_busy_percent"]:.0f}' if r["io_busy_percent"] is not None else "—"
+        lines.append(
+            f'| {r["batch_size"]:,} | {"on" if r["feedback"] else "off"} | {r["io_threads"]} | {rate} | {busy} |'
+        )
+    return "\n".join(lines)
+
+
+def run(ctx):
+    from .cli import family, run_family
+
+    options = (
+        ["--batch-sizes", 256, 4096, "--duration", 1, "--warmup", 0.5, "--repetitions", 1]
+        + ["--memory-mib", 512, "--database-cache-mib", 256]
+        if ctx.smoke
+        else []
+    )
+    summary, sections, notable = {}, [], []
+    for role in ("sampler", "evaluator"):
+        threads = ["--io-threads", 1] if ctx.smoke and role == "sampler" else []
+        run_family(family(ctx, f"{role}-io", ctx.output / role, *options, *threads))
+        rows = json.loads((ctx.output / role / "summary.json").read_text())
+        summary[role] = rows
+        sections.append(markdown(role, rows))
+        notable += [f"{role}/report.html", f"{role}/throughput.png"]
+    flags = [
+        f'{role}: {sum(r["flagged_trials"] for r in rows)} trials below 90% I/O busy'
+        for role, rows in summary.items()
+        if not ctx.smoke and any(r["flagged_trials"] for r in rows)
+    ]
+    return dict(summary=summary, markdown="\n\n".join(sections), files=notable, flags=flags)

@@ -3,8 +3,8 @@
 # 64-bin histograms, so the queue carries realistic observable payloads.
 name = "db-traffic"
 target = { kind = "vector", components = { real = 0.5, imag = 0.0 } }
-sampler_requirements = { traffic_sampler = 1 }
-evaluator_requirements = { traffic_evaluator = 1 }
+sampler_requirements = { bench_sampler = 1 }
+evaluator_requirements = { bench_evaluator = 1 }
 
 [evaluator]
 kind = "unit"

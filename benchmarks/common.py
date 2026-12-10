@@ -1,5 +1,6 @@
 """Shared benchmark deployment, run lifecycle, cards and measurement contracts."""
 
+import fcntl
 import json
 import math
 import os
@@ -15,6 +16,8 @@ import hashlib
 import platform
 
 ROOT = Path(__file__).resolve().parents[1]
+# Failed runs keep their private deployment for diagnosis; later runs prune it.
+RETAINED_DAYS = 7
 
 
 def write_json(path, value):
@@ -43,8 +46,16 @@ def machine_metadata():
 
 
 def physical_cpus():
-    """One logical CPU per physical core, restricted to our existing affinity."""
+    """One logical CPU per physical core, restricted to our existing affinity.
+
+    Smoke runs measure nothing. With GAMMABOARD_BENCH_CPU_SLOTS=N they reuse the
+    allowed logical CPUs cyclically to offer at least N slots, so harness CPU
+    layouts fit a small CI runner; roles then share CPUs.
+    """
     allowed = sorted(os.sched_getaffinity(0))
+    slots = int(os.environ.get("GAMMABOARD_BENCH_CPU_SLOTS", "0"))
+    if slots:
+        return [allowed[i % len(allowed)] for i in range(max(slots, len(allowed)))]
     seen, result = set(), []
     for cpu in allowed:
         base = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology")
@@ -88,9 +99,47 @@ def core_loads(candidates, seconds=0.25):
     return loads
 
 
+def by_load(candidates, loads):
+    """Candidates from least to most loaded.
+
+    Repeated smoke slots (GAMMABOARD_BENCH_CPU_SLOTS) stay next to each other.
+    Layouts that split this list into consecutive role blocks then keep the
+    first and last roles on different CPUs, which the Rust I/O and amortization
+    helpers require.
+    """
+    return sorted(candidates, key=lambda c: (loads[c], c))
+
+
 def idle_cpus(candidates, count):
-    loads = core_loads(candidates)
-    return sorted(sorted(candidates, key=lambda c: (loads[c], c))[:count])
+    return sorted(by_load(candidates, core_loads(set(candidates)))[:count])
+
+
+def prune_retained(directory, days=RETAINED_DAYS):
+    """Remove this user's idle private deployments older than `days`."""
+    cutoff = time.time() - days * 86400
+    for path in Path(directory).glob("gmb-scale-*"):
+        try:
+            info = path.lstat()
+            stale = info.st_uid == os.getuid() and info.st_mtime <= cutoff
+            if not stale or not path.is_dir() or path.is_symlink():
+                continue
+            if postmaster_alive(path / "resources/db/postgres/postmaster.pid"):
+                continue  # an orphaned database still uses it
+            with (path / ".lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)  # held by a running Session
+                shutil.rmtree(path)
+        except OSError:
+            continue
+
+
+def postmaster_alive(pid_file):
+    try:
+        os.kill(int(pid_file.read_text().split()[0]), 0)
+    except (FileNotFoundError, IndexError, ValueError, ProcessLookupError):
+        return False
+    except PermissionError:
+        return True
+    return True
 
 
 class Session:
@@ -106,7 +155,14 @@ class Session:
         database_directory="/tmp",
         keep_instance=None,
         worker_environments=None,
+        worker_arguments=None,
+        database_name="gammaboard_db",
     ):
+        """A private deployment: API on 4000+offset, PostgreSQL on 5400+offset.
+
+        worker_environments/worker_arguments map a pinned worker's name to extra
+        environment variables / global service arguments (before `node run`).
+        """
         self.binary, self.output, self.offset = binary, output, offset
         self.deadline = time.monotonic() + budget - 90  # Reserve graceful worker/database shutdown.
         self.keep_instance = keep_instance is not None
@@ -114,16 +170,12 @@ class Session:
             self.directory=Path(keep_instance).absolute()
             self.directory.mkdir(parents=True,exist_ok=False)
         else:
+            prune_retained(database_directory)
             self.directory = Path(tempfile.mkdtemp(prefix="gmb-scale-", dir=database_directory))
-        self.runtime = self.directory / "runtime.toml"
-        self.runtime.write_text(
-            f'[resources]\nroots = [{json.dumps(str(self.directory/"resources"))}]\n'
-            f'[local_postgres]\nsocket_dir = {json.dumps(str(self.directory/"socket"))}\nmax_connections = {max_connections}\n'
-        )
-        if shared_buffers is not None:
-            with self.runtime.open("a") as stream:
-                stream.write(f"shared_buffers = {json.dumps(shared_buffers)}\n")
+            self.lock = (self.directory / ".lock").open("a")
+            fcntl.flock(self.lock, fcntl.LOCK_EX)
         self.instance=self.directory/"instance.toml"
+        self.database_url = f"postgresql://postgres@127.0.0.1:{5400+offset}/{database_name}"
         self.endpoint=f"http://127.0.0.1:{4000+offset}"
         self.instance.write_text(f'''name="benchmark"
 [paths]
@@ -135,7 +187,7 @@ resource_roots=[{json.dumps(str(self.directory/"resources"))}]
 [database]
 mode="managed"
 port={5400+offset}
-name="gammaboard_db"
+name={json.dumps(database_name)}
 data_dir={json.dumps(str(self.directory/"resources/db/postgres"))}
 socket_dir={json.dumps(str(self.directory/"socket"))}
 [database.tuning]
@@ -148,6 +200,7 @@ dashboard_dir={json.dumps(str(ROOT/"dashboard/build"))}
         self.infrastructure_cpus = infrastructure_cpus
         self.workers = []
         self.worker_environments = worker_environments or {}
+        self.worker_arguments = worker_arguments or {}
 
     def argv(self, *args):
         if args[0] == "benchmark" or args[:2] == ("node","run"):
@@ -185,7 +238,9 @@ dashboard_dir={json.dumps(str(ROOT/"dashboard/build"))}
         if result.returncode:
             raise RuntimeError(f"database {command} failed; inspect database.log")
         if command=="stop":
-            deadline=time.monotonic()+20
+            # The service gives PostgreSQL's shutdown checkpoint up to 600 s;
+            # after heavy benchmark writes on a busy disk it can take minutes.
+            deadline=time.monotonic()+630
             receipt=self.directory/"control/status.json"
             while not receipt.exists() or json.loads(receipt.read_text()).get("state")!="stopped":
                 if time.monotonic()>deadline:raise RuntimeError("service process shutdown not confirmed")
@@ -239,13 +294,14 @@ dashboard_dir={json.dumps(str(ROOT/"dashboard/build"))}
             self.db_command("stop")
         except (RuntimeError, subprocess.SubprocessError, OSError) as error:
             errors.append(str(error))
+        retained = self.keep_instance or exc_type is not None or bool(errors)
         write_json(
             self.output / "cleanup.json",
             dict(
                 clean=not errors,
                 errors=errors,
                 elapsed_seconds=time.monotonic() - started,
-                runtime_directory=str(self.directory),
+                retained=retained,
             ),
         )
         if self.keep_instance:
@@ -253,10 +309,15 @@ dashboard_dir={json.dumps(str(ROOT/"dashboard/build"))}
             command=shlex.join([str(self.binary.with_name("gb")),"--instance",str(self.instance),"start"])
             write_json(self.output/"retained-instance.json",dict(instance=str(self.instance),restart_command=command,processes_stopped=not errors,endpoint=self.endpoint))
             print(f"Instance retained at {self.directory}. Reopen without workers: {command}",file=sys.stderr)
-        elif exc_type is None and not errors:
+        elif not retained:
             shutil.rmtree(self.directory)
         else:
-            print(f"Deployment diagnostics retained in {self.directory}", file=sys.stderr)
+            print(
+                f"Deployment diagnostics retained in {self.directory} for {RETAINED_DAYS} days",
+                file=sys.stderr,
+            )
+        if getattr(self, "lock", None) is not None:
+            self.lock.close()
         if errors and exc_type is None:
             raise RuntimeError("; ".join(errors))
 
@@ -273,9 +334,19 @@ dashboard_dir={json.dumps(str(ROOT/"dashboard/build"))}
                     subprocess.Popen(
                         pinned_command(
                             cpu if isinstance(cpu, (list, tuple)) else [cpu],
-                            self.argv(
-                                "node", "run", "--name", name, "--capability", f"{capability}=1"
-                            ),
+                            [
+                                str(self.binary),
+                                "--instance",
+                                str(self.instance),
+                                "--json",
+                                *self.worker_arguments.get(name, []),
+                                "node",
+                                "run",
+                                "--name",
+                                name,
+                                "--capability",
+                                f"{capability}=1",
+                            ],
                         ),
                         cwd=ROOT,
                         stdin=subprocess.DEVNULL,
@@ -335,27 +406,60 @@ def load_results(directory):
     )
 
 
+def inline(value):
+    """Encode the small JSON-compatible configuration subset as inline TOML."""
+    if isinstance(value, dict):
+        return "{ " + ", ".join(
+            f"{json.dumps(k)} = {inline(v)}" for k, v in value.items() if v is not None
+        ) + " }"
+    if isinstance(value, list):
+        return "[" + ", ".join(map(inline, value)) + "]"
+    return json.dumps(value, allow_nan=False)
+
+
+def histograms(output):
+    """Histogram statistics of a persisted `gammaloop` accumulator.
+
+    A receiver with an observable definition persists `observable_receiver`;
+    one without a definition still persists a `bundle`.
+    """
+    receiver = output.get("observable_receiver")
+    if receiver is not None:
+        return receiver["statistics"]["histograms"]
+    return output.get("bundle", {}).get("histograms", {})
+
+
+def fresh_directory(path):
+    """Create an output directory, or accept one that exists and is empty."""
+    path.mkdir(parents=True, exist_ok=True)
+    if any(path.iterdir()):
+        raise FileExistsError(f"{path} is not empty")
+    return path.resolve()
+
+
 def preserve_inputs(output, binary):
-    """A later build or source edit must not change an experiment already running."""
-    # An all-suite run shares one binary/source snapshot across its families.
-    parent = output.parent
-    shared = (parent / "manifest.json").exists() and json.loads(
-        (parent / "manifest.json").read_text()
-    ).get("experiment") == "suite"
-    inputs = (parent if shared else output) / "inputs"
-    copied = inputs / "gammaboard"
-    if not inputs.exists():
-        inputs.mkdir()
-        shutil.copy2(binary, copied)
+    """A later build or source edit must not change an experiment already running.
+
+    A binary that already sits in a snapshot (the suite runner's `inputs/`, next
+    to gb, the harness sources and migrations) is used as is.
+    """
+    snapshot = binary.parent
+    if not ((snapshot / "migrations").is_dir() and (snapshot / "benchmarks").is_dir()):
+        snapshot = output / "inputs"
+        snapshot.mkdir()
+        shutil.copy2(binary, snapshot / "gammaboard")
+        # Deployment drives the server through the gb CLI next to the binary.
+        shutil.copy2(binary.with_name("gb"), snapshot / "gb")
         shutil.copytree(
-            ROOT / "benchmarks", inputs / "benchmarks", ignore=shutil.ignore_patterns("__pycache__")
+            ROOT / "benchmarks", snapshot / "benchmarks", ignore=shutil.ignore_patterns("__pycache__")
         )
         migrations = Path(os.environ.get("GAMMABOARD_MIGRATIONS_DIR", ROOT / "migrations"))
-        shutil.copytree(migrations, inputs / "migrations")
-    os.environ["GAMMABOARD_MIGRATIONS_DIR"] = str(inputs / "migrations")
-    return copied, {
-        str(p.relative_to(inputs)): file_hash(p)
-        for p in (inputs / "benchmarks").rglob("*")
+        shutil.copytree(migrations, snapshot / "migrations")
+        binary = snapshot / "gammaboard"
+    os.environ["GAMMABOARD_MIGRATIONS_DIR"] = str(snapshot / "migrations")
+    return binary, {
+        str(p.relative_to(snapshot)): file_hash(p)
+        for p in (snapshot / "benchmarks").rglob("*")
         if p.is_file()
     }
 

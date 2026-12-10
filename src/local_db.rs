@@ -248,6 +248,9 @@ fn command_in_path(command: &str) -> bool {
     })
 }
 
+/// How long `pg_ctl stop` waits for the shutdown checkpoint to finish.
+pub const POSTGRES_STOP_TIMEOUT_SECS: u64 = 600;
+
 pub fn stop_db(local: &LocalPostgresConfig) -> Result<()> {
     if !Path::new(&local.data_dir).exists() {
         eprintln!("postgres already stopped (data directory missing)");
@@ -258,10 +261,15 @@ pub fn stop_db(local: &LocalPostgresConfig) -> Result<()> {
         return Ok(());
     }
     eprintln!("stopping postgres");
+    // A fast shutdown still writes every dirty buffer. With large shared_buffers
+    // on a busy disk that exceeds pg_ctl's default 60 s wait, and interrupting it
+    // would only force crash recovery on the next start.
     let status = Command::new("pg_ctl")
         .arg("-D")
         .arg(&local.data_dir)
         .arg("stop")
+        .arg("--timeout")
+        .arg(POSTGRES_STOP_TIMEOUT_SECS.to_string())
         .stdout(Stdio::from(std::io::stderr()))
         .status()
         .context("failed to spawn pg_ctl stop")?;

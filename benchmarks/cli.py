@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""GammaBoard benchmarks: one command produces measurements, plots and a local report index."""
+"""GammaBoard benchmarks.
+
+`smoke` runs every kept harness at minimal size; `baseline` runs the full
+measurement once (see benchmarks/runner.py). The family commands run a single
+harness with its own options.
+"""
 
 import argparse
 from datetime import datetime, timezone
@@ -9,17 +14,18 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-import time
 import tomllib
 
-from .common import ROOT, physical_cpus, write_json
+from .common import ROOT, physical_cpus
 
 FAMILIES = ("frontier", "sampler-io", "evaluator-io", "protocol")
 
 
 def parser():
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("command", choices=("all", *FAMILIES, "amortization", "report", "plan"))
+    cli.add_argument(
+        "command", choices=("smoke", "baseline", *FAMILIES, "amortization", "report", "plan")
+    )
     cli.add_argument("--output", type=Path, default=None)
     target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
     cli.add_argument(
@@ -28,6 +34,19 @@ def parser():
         default=Path(os.environ.get("GAMMABOARD_BINARY", target / "dev-optim/gammaboard")),
     )
     cli.add_argument("--python", type=Path, default=Path(sys.executable))
+    cli.add_argument(
+        "--examples",
+        type=Path,
+        help="smoke/baseline: Cargo example executables (default: examples/ next to --binary)",
+    )
+    cli.add_argument(
+        "--gammaloop-state",
+        type=Path,
+        help="smoke/baseline: gg -> HHH state from prepare_gammaloop; GammaLoop harnesses are skipped without it",
+    )
+    cli.add_argument(
+        "--only", nargs="+", default=(), help="smoke/baseline: run only these harnesses"
+    )
     cli.add_argument(
         "--quick",
         action="store_true",
@@ -116,7 +135,11 @@ def parser():
         default=Path("/tmp"),
         help="parent directory for private databases; choose a filesystem to compare storage",
     )
-    cli.add_argument("--keep-instance",type=Path,help="Retain stopped deployments under this directory for dashboard inspection")
+    cli.add_argument(
+        "--keep-instance",
+        type=Path,
+        help="retain stopped deployments under this directory for dashboard inspection",
+    )
     cli.add_argument("--port-offset", type=int, default=150)
     return cli
 
@@ -194,9 +217,7 @@ def report(directory):
     elif kind == "process_api":
         from . import protocol as module
     else:
-        from .reporting import aggregate
-
-        return aggregate(directory, [directory / name for name in FAMILIES])
+        raise ValueError(f"no report for {kind} results")
     return module.report(directory)
 
 
@@ -204,7 +225,7 @@ def run_family(args):
     if args.command == "frontier":
         from . import frontier as module
 
-        args.effective_suite = frontier_suite(args)
+        args.effective_suite = getattr(args, "effective_suite", None) or frontier_suite(args)
     elif args.command == "amortization":
         from . import amortization as module
     elif args.command == "protocol":
@@ -215,7 +236,6 @@ def run_family(args):
     affinity = os.sched_getaffinity(0)
     environment = dict(os.environ)
     failure = None
-    existed = args.output.exists()
     try:
         module.execute(args)
     except BaseException as error:
@@ -225,7 +245,7 @@ def run_family(args):
         os.sched_setaffinity(0, affinity)
         os.environ.clear()
         os.environ.update(environment)
-        if not existed and (args.output / "manifest.json").exists():
+        if (args.output / "manifest.json").exists():
             try:
                 print(f"Report: {report(args.output)}", flush=True)
             except Exception as error:
@@ -234,8 +254,8 @@ def run_family(args):
                 print(f"Report generation failed: {error}", file=sys.stderr)
 
 
-def main(argv=None):
-    args = parser().parse_args(argv)
+def resolve(args):
+    """Defaults that depend on the command, shared by main and family()."""
     args.output = (
         args.output or ROOT / "results" / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     ).absolute()
@@ -248,8 +268,47 @@ def main(argv=None):
     args.repetitions = (
         args.repetitions
         if args.repetitions is not None
-        else (3 if args.command == "amortization" else (1 if args.quick else 2))
+        else (3 if args.command in ("amortization", "protocol") else (1 if args.quick else 2))
     )
+    return args
+
+
+def family(ctx, command, output, *flags):
+    """Arguments for one family run from a suite harness (see runner.Context)."""
+    return resolve(
+        parser().parse_args(
+            [
+                command,
+                "--output",
+                str(output),
+                "--binary",
+                str(ctx.binary),
+                "--python",
+                str(ctx.python),
+                "--port-offset",
+                str(ctx.port_offset),
+                *map(str, flags),
+            ]
+        )
+    )
+
+
+def check_tools(args):
+    """Fail before deploying if reporting or process dependencies are unavailable."""
+    os.environ.setdefault("MPLCONFIGDIR", str(args.output.parent / ".matplotlib"))
+    import matplotlib  # noqa: F401
+
+    if args.command in ("smoke", "baseline", "protocol"):
+        subprocess.run([str(args.python), "-c", "import numpy"], check=True, capture_output=True)
+    for executable in (
+        ["taskset"] if args.command == "protocol" else ["initdb", "pg_ctl", "psql", "taskset"]
+    ):
+        if not shutil.which(executable):
+            raise ValueError(f"missing {executable}; see docs/benchmarking.md")
+
+
+def main(argv=None):
+    args = resolve(parser().parse_args(argv))
     try:
         if args.budget is not None and args.budget < 120:
             raise ValueError("budget must allow at least 120s including setup/cleanup")
@@ -272,57 +331,24 @@ def main(argv=None):
         if args.cpu_limit is not None and args.cpu_limit < 3:
             raise ValueError("CPU limit must be at least three")
         args.binary = args.binary.resolve(strict=True)
-        # Fail before deploying if reporting or process dependencies are unavailable.
-        os.environ.setdefault("MPLCONFIGDIR", str(args.output.parent / ".matplotlib"))
-        import matplotlib
+        check_tools(args)
+        if args.command in ("smoke", "baseline"):
+            from . import runner
 
-        if args.command in ("all", "protocol"):
-            subprocess.run(
-                [str(args.python), "-c", "import numpy"], check=True, capture_output=True
-            )
-        for executable in (
-            ["taskset"] if args.command == "protocol" else ["initdb", "pg_ctl", "psql", "taskset"]
-        ):
-            if not shutil.which(executable):
-                raise ValueError(f"missing {executable}; see docs/benchmarking.md")
-        if args.command == "all":
-            from .reporting import aggregate
-
-            args.output.mkdir(parents=True, exist_ok=False)
-            root = args.output
-            started = time.monotonic()
-            children = []
-            manifest = dict(experiment="suite", status="running", elapsed_seconds=0)
-            write_json(root / "manifest.json", manifest)
-            try:
-                for name in FAMILIES:
-                    child = argparse.Namespace(**vars(args))
-                    child.command = name
-                    child.output = root / name
-                    children.append(child.output)
-                    run_family(child)
-                statuses = {
-                    child.name: json.loads((child / "manifest.json").read_text())["status"]
-                    for child in children
-                }
-                manifest["families"] = statuses
-                manifest["status"] = (
-                    "completed"
-                    if all(s == "completed" for s in statuses.values())
-                    else "completed_with_flags"
-                )
-            except BaseException:
-                manifest["status"] = "incomplete"
-                raise
-            finally:
-                manifest["elapsed_seconds"] = time.monotonic() - started
-                write_json(root / "manifest.json", manifest)
-                print(f"Suite report: {aggregate(root,children)}")
-        else:
-            run_family(args)
+            return 0 if runner.execute(
+                args.command,
+                args.output,
+                args.binary,
+                (args.examples or args.binary.parent / "examples").resolve(),
+                args.python,
+                cpu_limit=args.cpu_limit,
+                port_offset=args.port_offset,
+                gammaloop_state=args.gammaloop_state.resolve(strict=True) if args.gammaloop_state else None,
+                only=args.only,
+            ) else 1
+        run_family(args)
         manifest = json.loads((args.output / "manifest.json").read_text())
-        states = list(manifest.get("families", {}).values()) or [manifest["status"]]
-        if any(s not in ("completed", "completed_with_flags") for s in states):
+        if manifest["status"] not in ("completed", "completed_with_flags"):
             return 1
     except (
         ValueError,

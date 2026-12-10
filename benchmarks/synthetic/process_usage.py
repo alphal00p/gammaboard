@@ -1,6 +1,5 @@
 """Sample CPU use of owned benchmark workers and their subprocesses via /proc."""
 
-import argparse
 import json
 import os
 import time
@@ -129,50 +128,3 @@ def process(pid):
         + sum(c["tree_cpu_seconds"] for c in result["children"])
     )
     return result
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("output", type=Path)
-    parser.add_argument("--interval", type=float, default=1.0)
-    args = parser.parse_args()
-    root = args.output.resolve()
-    uid = os.getuid()
-    with (root / "process-usage.jsonl").open("a", buffering=1) as stream:
-        while not (root / "stop-process-usage").exists():
-            start = time.monotonic()
-            for path in Path("/proc").iterdir():
-                if not path.name.isdigit():
-                    continue
-                try:
-                    if path.stat().st_uid != uid:
-                        continue
-                    log = (path / "fd/1").resolve()
-                    if not log.is_relative_to(root) or not log.name.startswith(
-                        "bench-"
-                    ):
-                        continue
-                    # Worker subprocesses inherit stdout. Only count the node
-                    # process as a root; its children are counted recursively.
-                    argv = (path / "cmdline").read_bytes().split(b"\0")
-                    if (
-                        b"node" not in argv
-                        or b"run" not in argv
-                        or b"--name" not in argv
-                    ):
-                        continue
-                    record = process(int(path.name))
-                    record.update(
-                        observed_at=time.time(),
-                        monotonic=time.monotonic(),
-                        trial=str(log.parent.relative_to(root)),
-                        worker=log.stem,
-                    )
-                    stream.write(json.dumps(record) + "\n")
-                except (OSError, ValueError, IndexError):
-                    pass
-            time.sleep(max(0.01, args.interval - (time.monotonic() - start)))
-
-
-if __name__ == "__main__":
-    main()

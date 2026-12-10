@@ -10,13 +10,11 @@ import statistics
 import subprocess
 import sys
 import time
-from types import SimpleNamespace
 
 from benchmarks import common, campaign_scaling
 from benchmarks.hepkit.run import append, environment, equal, scientific, pair_cpus
 from benchmarks.hepkit.observe import pin_tree
 from benchmarks.hepkit.process import measured
-from benchmarks.hepkit.session import Session
 from benchmarks.synthetic.process_usage import process
 
 
@@ -127,12 +125,9 @@ def complete_headlines(root,cpus):
     common.write_json(root/'headline-complete.json',dict(conditions=len(cases),pairs_per_condition=6,additional_pairs=additional))
 
 
-class PrivateSession(Session):
+class PrivateSession(common.Session):
     def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        text = self.instance.read_text().replace('name="gammaboard_db"', 'name="dashboard_bench_hepkit"')
-        self.instance.write_text(text)
-        self.database = f"postgresql://postgres@127.0.0.1:{5400+self.offset}/dashboard_bench_hepkit"
+        super().__init__(*args, database_name="dashboard_bench_hepkit", **kwargs)
 
     def db_command(self, command):
         super().db_command(command)
@@ -148,7 +143,7 @@ class PrivateSession(Session):
         if getattr(self,'started_private_instance',False):
             import psycopg
             try:
-                with psycopg.connect(self.database,connect_timeout=5) as conn:
+                with psycopg.connect(self.database_url,connect_timeout=5) as conn:
                     conn.execute('DELETE FROM nodes')
             except psycopg.Error as error:
                 (self.output/'fixture-release-error.txt').write_text(str(error))
@@ -185,10 +180,10 @@ def database(root, cpus):
                                           prepared_result=str(prepared), merge_results=merge)
                             common.write_json(out / "config.json", config)
                             def counters():
-                                with psycopg.connect(session.database) as conn:
+                                with psycopg.connect(session.database_url) as conn:
                                     return conn.execute("SELECT pg_current_wal_lsn()::text,xact_commit,blks_read,blks_hit FROM pg_stat_database WHERE datname=current_database()").fetchone()
                             before = counters()
-                            command = [str(root / arm / "bin/hepkit_pipeline"), "--database", session.database, "--config", str(out / "config.json"), "--output", str(out / "measurement.json")]
+                            command = [str(root / arm / "bin/hepkit_pipeline"), "--database", session.database_url, "--config", str(out / "config.json"), "--output", str(out / "measurement.json")]
                             with (out / "measurement.log").open("w") as log:
                                 subprocess.run(common.pinned_command(cpus[:3+producers], command), stdout=log, stderr=log, check=True, timeout=240)
                             common.write_json(out / "db-counters.json", dict(before=before, after=counters()))
@@ -209,7 +204,7 @@ def storage(root,cpus):
             if (out/'measurements.json').exists():continue
             rows=[]
             with PrivateSession(root/arm/'bin/gammaboard',out,budget=600,offset=125,infrastructure_cpus=cpus[:2],shared_buffers='128MB') as session:
-                with psycopg.connect(session.database,autocommit=True) as conn:
+                with psycopg.connect(session.database_url,autocommit=True) as conn:
                     conn.execute('CREATE TABLE benchmark_encoded(id bigserial primary key,payload bytea NOT NULL)')
                     for case in ['nlo-values','nlo-full',*CONTROLS]:
                         path=root/arm/'encoded'/f'{case}.queue.bin' if case.startswith('nlo-') else root/arm/'synthetic'/f'{case}-full-b1024-r0.queue.bin'
@@ -341,7 +336,7 @@ def readout_counters(session):
     import psycopg
     pid=json.loads((session.directory/'control/status.json').read_text())['pid']
     service=process(pid)
-    with psycopg.connect(session.database) as conn:
+    with psycopg.connect(session.database_url) as conn:
         sql=conn.execute("""/* hepkit_readout_counters */ SELECT json_build_object(
             'calls',COALESCE(sum(calls),0),'exec_ms',COALESCE(sum(total_exec_time),0),
             'rows',COALESCE(sum(rows),0),'shared_blocks_read',COALESCE(sum(shared_blks_read),0),
@@ -367,23 +362,23 @@ def readout(root, cpus):
             proto = prototype(root, arm, fixture)
             common.write_json(out / "prototype.json", proto)
             with PrivateSession(root / arm / "bin/gammaboard", out, budget=1800, offset=125, infrastructure_cpus=cpus[:2], shared_buffers="128MB") as session:
-                with psycopg.connect(session.database) as conn:
+                with psycopg.connect(session.database_url) as conn:
                     conn.execute('CREATE EXTENSION IF NOT EXISTS pg_stat_statements')
                 publisher = root / arm / "bin/campaign_publish"
-                campaign_scaling.seed(SimpleNamespace(database=session.database, prototype=out / "prototype.json", output=out / "fixture", publisher=publisher,
-                                                     recorded_end="2026-12-06T20:00:00+00:00", cases=[(10,0),(10,4),(50,0),(50,4)]))
+                campaign_scaling.seed(session.database_url, out / "prototype.json", publisher, out / "fixture",
+                                      [(10,0),(10,4),(50,0),(50,4)], cpus[2:])
                 data = json.loads((out / "fixture/fixture.json").read_text())
-                publications=standalone_readout_runs(session.database,data)
+                publications=standalone_readout_runs(session.database_url,data)
                 common.write_json(out/'fixture/standalone.json',[case['regular'] for case in data['cases']])
                 # Zero active children is an observation, not a valid zero scheduler limit.
-                with psycopg.connect(session.database) as conn:
+                with psycopg.connect(session.database_url) as conn:
                     for case in data["cases"]:
                         if not case["active"]:
                             conn.execute("UPDATE run_tasks SET task=jsonb_set(task,'{allocation,max_active_runs}','1') WHERE id=%s", (case["task"],))
                 records = []
                 limited=set()
                 def cache_state():
-                    with psycopg.connect(session.database) as conn:
+                    with psycopg.connect(session.database_url) as conn:
                         dashboard=conn.execute("SELECT COALESCE(json_agg(json_build_object('run_id',run_id,'kind',kind,'variant',variant,'version',version,'revision',revision,'computed_at',computed_at::text,'bytes',pg_column_size(payload)) ORDER BY run_id,kind,variant),'[]'::json) FROM dashboard_resources").fetchone()[0]
                         heads=conn.execute("SELECT COALESCE(json_agg(row_to_json(t)),'[]'::json) FROM (SELECT * FROM campaign_resource_heads ORDER BY task_id,kind) t").fetchone()[0]
                         nodes=conn.execute("SELECT COALESCE(json_agg(row_to_json(t)),'[]'::json) FROM (SELECT task_id,kind,count(*) AS nodes,sum(pg_column_size(payload)) AS bytes FROM campaign_resource_nodes GROUP BY task_id,kind ORDER BY task_id,kind) t").fetchone()[0]
@@ -392,9 +387,9 @@ def readout(root, cpus):
                     return [('campaign',case['run'],case['task']),('regular',case['regular']['run'],case['regular']['task'])]
                 for phase in ["initial", "unchanged", "changed", "transition", "restart"]:
                     if phase == "changed":
-                        campaign_scaling.publish(session.database, publications, 1, publisher, out / "fixture/changed.jsonl")
+                        campaign_scaling.publish(session.database_url, publications, 1, publisher, out / "fixture/changed.jsonl", cpus[2:])
                     elif phase == "transition":
-                        with psycopg.connect(session.database) as conn:
+                        with psycopg.connect(session.database_url) as conn:
                             for case in publications["cases"]:
                                 for child in case["children"]:
                                     if child["live"]:
@@ -403,7 +398,7 @@ def readout(root, cpus):
                                         conn.execute("INSERT INTO run_stage_snapshots(run_id,task_id,name,sequence_nr,queue_empty,observable_state,evaluator,batch_transforms) VALUES(%s,%s,'infer',0,true,%s,%s,'[]')", (child["run"],child["task"],Jsonb(data["prototype"]["outputs"][1]["raw"]),Jsonb(proto["evaluator"])))
                     elif phase == "restart":
                         # Fixture nodes are simulated; release them before service stop.
-                        with psycopg.connect(session.database) as conn:
+                        with psycopg.connect(session.database_url) as conn:
                             conn.execute("DELETE FROM nodes")
                         session.db_command("stop"); session.db_command("start")
                     common.write_json(out/f'{phase}-cache-before-controller.json',cache_state())
@@ -417,7 +412,7 @@ def readout(root, cpus):
                                 common.write_json(out/f"{phase}-{case['total']}-{case['active']}-capacity-limit.json",limitations[key])
                                 continue
                             started=time.perf_counter()
-                            result=subprocess.run(common.pinned_command([cpus[2]],[str(root/arm/'bin/campaign_tick'),session.database,str(case['run']),str(case['task'])]),capture_output=True,text=True,timeout=300)
+                            result=subprocess.run(common.pinned_command([cpus[2]],[str(root/arm/'bin/campaign_tick'),session.database_url,str(case['run']),str(case['task'])]),capture_output=True,text=True,timeout=300)
                             log=out/f"{phase}-{case['total']}-{case['active']}-controller.log"
                             log.write_text(result.stdout+result.stderr)
                             if result.returncode and 'total size of jsonb array elements exceeds the maximum' in result.stderr:
@@ -452,7 +447,7 @@ def readout(root, cpus):
                                     append(root,"progress.jsonl",row)
                     common.write_json(out / "requests.json", records)
                     common.write_json(out/f'{phase}-cache-after.json',cache_state())
-                with psycopg.connect(session.database) as conn:
+                with psycopg.connect(session.database_url) as conn:
                     conn.execute("UPDATE nodes SET active_run_id=NULL,active_role=NULL")
             common.write_json(out / "complete.json", dict(requests=len(records),capacity_limited_campaigns=sorted(limited)))
     common.write_json(root / "readout-complete.json", dict(fixtures=2,capacity_failures=list(limitations.values())))

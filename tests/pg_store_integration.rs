@@ -2953,7 +2953,7 @@ async fn shutdown_deadline_includes_the_initial_database_update() {
         .await
         .unwrap();
     let result = tokio::time::timeout(
-        Duration::from_secs(3),
+        Duration::from_secs(10),
         gammaboard::api::nodes::stop_workers_for_restart(
             &store,
             gammaboard::api::nodes::GracefulNodeShutdownParams {
@@ -2965,7 +2965,8 @@ async fn shutdown_deadline_includes_the_initial_database_update() {
     )
     .await
     .expect("outer shutdown deadline must bound blocked SQL");
-    assert!(result.unwrap_err().to_string().contains("exceeded 1s"));
+    // Drain and stop deadlines plus the 5 s grace for the wait loop's last poll.
+    assert!(result.unwrap_err().to_string().contains("exceeded 6s"));
     writer.rollback().await.unwrap();
 }
 

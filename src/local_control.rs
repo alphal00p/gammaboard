@@ -56,6 +56,8 @@ pub async fn status(store: &PgStore) -> Result<Value> {
     value.insert("stop_id".into(), row["shutdown_id"].clone());
     value.insert("stop_result".into(), row["shutdown_result"].clone());
     value.insert("shutdown_request".into(), row["shutdown_request"].clone());
+    // True while admission is closed, including after a refused shutdown.
+    value.insert("draining".into(), row["draining"].clone());
     value.insert("cleanup_required".into(), row["cleanup_required"].clone());
     value.insert(
         "cleanup_acknowledged".into(),
@@ -92,6 +94,7 @@ pub async fn request_stop(
     component: Option<&str>,
     wait: bool,
     timeout_ms: Option<u64>,
+    evict_unresponsive: bool,
 ) -> Result<String> {
     let mut tx = store.pool().begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
@@ -142,14 +145,14 @@ pub async fn request_stop(
         sqlx::query("WITH canceled AS (UPDATE node_launch_requests SET state='canceled',error='instance shutdown before launch',updated_at=now() WHERE backend='local' AND state='pending' RETURNING id) UPDATE nodes SET resume_requested=false,shutdown_requested_at=now(),updated_at=now() WHERE launch_request_id IN (SELECT id FROM canceled)").execute(&mut *tx).await?;
     }
     let id = uuid::Uuid::new_v4().to_string();
-    let request = json!({"id":id,"component":component,"wait":wait,"runs":runs,"timeout_ms":timeout_ms,"requested_at":chrono::Utc::now()});
+    let request = json!({"id":id,"component":component,"wait":wait,"runs":runs,"timeout_ms":timeout_ms,"evict_unresponsive":evict_unresponsive,"requested_at":chrono::Utc::now()});
     sqlx::query("UPDATE gammaboard_instance_control SET shutdown_id=$1,shutdown_request=$2,shutdown_result=NULL,draining=$3,cleanup_required=false,cleanup_acknowledged=false WHERE singleton")
         .bind(&id).bind(request).bind(component.is_none() || component==Some("db")).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(id)
 }
 pub async fn finish_stop(store: &PgStore, id: &str, result: &Value) -> Result<()> {
-    sqlx::query("UPDATE gammaboard_instance_control SET shutdown_result=$2,draining=COALESCE($2->>'phase' IN ('closing_database','ready_to_exit','cleanup_timeout'),false),cleanup_required=COALESCE($2->>'phase'='cleanup_timeout',false) WHERE singleton AND shutdown_id=$1")
+    sqlx::query("UPDATE gammaboard_instance_control SET shutdown_result=$2,draining=COALESCE($2->>'phase' IN ('closing_database','ready_to_exit','cleanup_timeout','worker_timeout'),false),cleanup_required=COALESCE($2->>'phase'='cleanup_timeout',false) WHERE singleton AND shutdown_id=$1")
         .bind(id).bind(result).execute(store.pool()).await?;
     Ok(())
 }

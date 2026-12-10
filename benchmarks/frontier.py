@@ -18,6 +18,8 @@ from . import common as bench
 MODES = ("rng", "materialized", "training")
 TIMING_JITTER = dict(relative_sigma=0.1, seed=1234)
 SPARSE_BATCHES = {5: 65536, 200: 4096, 5000: 256}
+# Dense curves: one batch per delay, every worker count, every mode.
+DENSE_BATCHES = {0: 32768, 5: 32768, 200: 4096, 5000: 256}
 VALUE_COORDINATE = 0
 # Large fleets must drain more than 100 million samples even at zero delay.
 # This bounds warmup only; measurement duration and acceptance stay unchanged.
@@ -48,7 +50,13 @@ def validate(suite):
         "telemetry_interval_ms",
         "insert_concurrency",
     }
-    allowed = expected | {"sampler_db_pool_size", "sampler_io_threads", "database_shared_buffers"}
+    allowed = expected | {
+        "sampler_db_pool_size",
+        "sampler_io_threads",
+        "database_shared_buffers",
+        "evaluator_cores",
+        "repetitions",
+    }
     if expected - suite.keys() or suite.keys() - allowed:
         raise ValueError(
             f"suite keys missing={expected-suite.keys()}, unknown={suite.keys()-allowed}"
@@ -63,6 +71,10 @@ def validate(suite):
         or suite.get("sampler_io_threads", 1) < 1
     ):
         raise ValueError("sampler_io_threads must be a positive integer")
+    for name, high in [("evaluator_cores", 512), ("repetitions", 10)]:
+        value = suite.get(name, 1)
+        if type(value) is not int or not 1 <= value <= high:
+            raise ValueError(f"{name} must be an integer between 1 and {high}")
     buffers = suite.get("database_shared_buffers", "256MB")
     if not isinstance(buffers, str) or not re.fullmatch(r"[1-9][0-9]*(MB|GB)", buffers):
         raise ValueError("database_shared_buffers must be a positive size in MB or GB")
@@ -86,7 +98,7 @@ def validate(suite):
     ):
         raise ValueError("invalid modes")
     for name, low, high in [
-        ("budget_seconds", 120, 7200),
+        ("budget_seconds", 120, 21600),
         ("max_batch_size", 16, 16777216),
         ("max_generation_size", 16, 16777216),
         ("sample_memory_budget", 1024, 2147483648),
@@ -116,10 +128,11 @@ def validate(suite):
     return suite
 
 
-def worker_cpus(candidates, loads, workers, infrastructure_cores):
-    ordered = sorted(candidates, key=lambda c: (loads[c], c))
+def worker_cpus(candidates, loads, workers, infrastructure_cores, evaluator_cores=None):
+    ordered = bench.by_load(candidates, loads)
     infrastructure = ordered[:infrastructure_cores]
-    available = ordered[infrastructure_cores : infrastructure_cores + max(workers)]
+    cores = min(max(workers), evaluator_cores or max(workers))
+    available = ordered[infrastructure_cores : infrastructure_cores + cores]
     if not available:
         raise ValueError("need an evaluator core in addition to infrastructure cores")
     # Delayed workers need not reserve an otherwise idle physical core each.
@@ -172,6 +185,28 @@ def sparse_points(suite):
                 for n in sorted(counts)
             )
     return points
+
+
+def dense_points(suite):
+    """Every mode, delay and worker count at one batch per delay (paper Figure 6)."""
+    points = []
+    for cost in sorted(suite["eval_us"]):
+        if cost not in DENSE_BATCHES:
+            raise ValueError("dense curves support delays 0, 5, 200 and 5000 µs")
+        for mode in suite["modes"]:
+            points.extend(
+                Point(mode, cost, n, min(DENSE_BATCHES[cost], batch_limit(suite, cost / 1e6, n)))
+                for n in sorted(suite["workers"])
+            )
+    return points
+
+
+def repetition_order(points, repetition, repetitions):
+    """Rotate each repetition and reverse every other one, so slow drift and
+    position in the run do not line up with a single configuration."""
+    shift = repetition * len(points) // repetitions
+    rotated = points[shift:] + points[:shift]
+    return rotated[::-1] if repetition % 2 else rotated
 
 
 def validate_points(points, suite):
@@ -447,6 +482,9 @@ def summarize(records):
             dict(
                 point=group[0]["point"],
                 rate=statistics.median(values),
+                rate_min=min(values),
+                rate_max=max(values),
+                rates=values,
                 adequate=True,
                 trials=len(group),
                 settings=group[-1]["settings"],
@@ -593,7 +631,7 @@ class LiveRun:
             # Initialize the tiny Havana grid before attaching the full fleet;
             # otherwise hundreds of workers immediately cross a task boundary.
             initial_workers = 1 if self.mode == "rng" else self.workers
-            self.session.cli("run", "resume", self.run, "--max-evaluators", initial_workers)
+            self.session.cli("run", "start", self.run, "--max-evaluators", initial_workers)
             tasks = self.session.cli("run", "task", "list", self.run)
             self.task = next(str(t["id"]) for t in tasks if t["name"] == "measure")
             self.wait(
@@ -602,9 +640,20 @@ class LiveRun:
                 and len(active_evaluators(s)) >= 1
             )
             if self.workers > initial_workers:
-                self.session.cli(
-                    "run", "resume", self.run, "--max-evaluators", self.workers - initial_workers
-                )
+                # A started run keeps its fleet on a repeated start; add the rest explicitly.
+                idle = [
+                    w["node_name"]
+                    for w in self.session.cli("worker", "list")
+                    if w["state"] == "live"
+                    and w["node_name"].startswith("bench-e-")
+                    and w["pool_run_id"] is None
+                    and w["desired_run_id"] is None
+                    and w["current_run_id"] is None
+                ]
+                if len(idle) < self.workers - initial_workers:
+                    raise RuntimeError(f"only {len(idle)} idle evaluators for {self.workers} workers")
+                for name in idle[: self.workers - initial_workers]:
+                    self.session.cli("worker", "assign", "--role", "evaluator", name, self.run)
             tasks = self.session.cli("run", "task", "list", self.run)
             self.completed_offset = sum(
                 t["nr_completed_samples"] for t in tasks if str(t["id"]) != self.task
@@ -723,12 +772,17 @@ class Measurements:
             120, duration + 3 * point.batch * point.eval_us / 1e6 + 30
         )
 
-    def measure(self, live, point):
+    def measure(self, live, point, repeat=0):
         if not self.has_time(point):
             return None
         directory = self.output / f"point-{len(self.records):03d}"
         directory.mkdir()
-        row = dict(point=asdict(point), directory=directory.name, load_average=os.getloadavg())
+        row = dict(
+            point=asdict(point),
+            repeat=repeat,
+            directory=directory.name,
+            load_average=os.getloadavg(),
+        )
         bench.write_json(directory / "point.json", row)
         try:
             row.update(live.measure(point, directory))
@@ -751,12 +805,12 @@ class Measurements:
         )
         return row
 
-    def confirm(self, point):
+    def confirm(self, point, repeat=0):
         if not self.has_time(point):
             return None
         directory = self.output / f"confirm-{len(self.records):03d}"
         with LiveRun(self.session, directory, self.suite, point.mode, point.eval_us, point) as live:
-            return self.measure(live, point)
+            return self.measure(live, point, repeat)
 
 
 def execute(args):
@@ -766,19 +820,21 @@ def execute(args):
     if args.budget:
         suite["budget_seconds"] = args.budget
         validate(suite)
+    design = getattr(args, "design", None) or ("explicit" if args.points else "sparse")
     points = (
         [Point(**p) for p in json.loads(args.points.read_text())]
         if args.points
-        else sparse_points(suite)
+        else dense_points(suite) if design == "dense" else sparse_points(suite)
     )
     validate_points(points, suite)
+    repetitions = suite.get("repetitions", 1)
     candidates = bench.physical_cpus()
     if getattr(args, "cpu_limit", None):
         candidates = bench.idle_cpus(candidates, args.cpu_limit)
     loads = bench.core_loads(candidates)
     workers = sorted(suite["workers"])
     infrastructure, evaluator_cpus = worker_cpus(
-        candidates, loads, workers, suite["infrastructure_cores"]
+        candidates, loads, workers, suite["infrastructure_cores"], suite.get("evaluator_cores")
     )
     sampler_count = suite.get("sampler_io_threads", 1)
     if sampler_count >= len(infrastructure):
@@ -794,10 +850,8 @@ def execute(args):
         "TOKIO_WORKER_THREADS",
     ]:
         os.environ[key] = "1"
-    args.output.mkdir(parents=True, exist_ok=False)
-    output = args.output.resolve()
+    output = bench.fresh_directory(args.output)
     binary, hashes = bench.preserve_inputs(output, args.binary.resolve(strict=True))
-    design = "explicit" if args.points else "sparse"
     manifest = dict(
         experiment="frontier",
         schema_version=6,
@@ -806,6 +860,7 @@ def execute(args):
         value_coordinate=VALUE_COORDINATE,
         design=design,
         validation_points=[asdict(p) for p in points],
+        repetitions=repetitions,
         warmup_timeout_seconds=WARMUP_TIMEOUT_SECONDS,
         minimum_generation_windows=2,
         window_selection="completed_generations_when_observed",
@@ -856,15 +911,21 @@ def execute(args):
             session.single_run = len(points) == 1
             session.start_pinned_workers(evaluator_cpus, sampler_cpus)
             measurements = Measurements(session, output, suite, workers)
-            jobs = points
+            jobs = [
+                (repeat, point)
+                for repeat in range(repetitions)
+                for point in repetition_order(points, repeat, repetitions)
+            ]
             completed_jobs = []
-            for job in jobs:
+            for repeat, job in jobs:
                 if not measurements.has_time(job):
                     break
-                row = measurements.confirm(job)
+                row = measurements.confirm(job, repeat)
                 if row and row["valid"] and adequate(row):
-                    completed_jobs.append(job)
-        manifest["unmeasured_contexts"] = [asdict(j) for j in jobs if j not in completed_jobs]
+                    completed_jobs.append((repeat, job))
+        manifest["unmeasured_contexts"] = [
+            dict(asdict(j), repeat=r) for r, j in jobs if (r, j) not in completed_jobs
+        ]
         manifest["status"] = (
             "completed"
             if len(completed_jobs) == len(jobs)
@@ -885,3 +946,87 @@ def execute(args):
         )
         bench.write_json(output / "manifest.json", manifest)
     return output
+
+
+# Smoke: every mode through fresh runs, warmup and measurement, at toy size.
+SMOKE_SUITE = dict(
+    modes=["materialized", "training"],
+    eval_us=[5.0],
+    workers=[1, 2],
+    repetitions=1,
+    infrastructure_cores=3,
+    sampler_io_threads=1,
+    evaluator_cores=1,
+    max_batch_size=1024,
+    max_generation_size=8192,
+    measurement_seconds=6,
+    database_shared_buffers="256MB",
+    budget_seconds=900,
+)
+# Paper Figure 6: 4 sampler I/O and 4 database cores; evaluator processes share 16 cores.
+PAPER_SUITE = dict(
+    modes=["materialized", "training"],
+    eval_us=[0.0, 5.0, 200.0],
+    workers=[1, 4, 16, 64, 128],
+    repetitions=3,
+    infrastructure_cores=8,
+    sampler_io_threads=4,
+    evaluator_cores=16,
+    measurement_seconds=12,
+    budget_seconds=21600,
+)
+
+
+def markdown(summary):
+    rows = [r for r in summary["frontier"] if r]
+    counts = sorted({r["point"]["workers"] for r in rows})
+    lookup = {(r["point"]["mode"], r["point"]["eval_us"], r["point"]["workers"]): r for r in rows}
+    lines = [
+        "Million accepted samples/s against active evaluator processes; median (min–max) over repetitions.",
+        "",
+        "| Feedback | Delay | " + " | ".join(str(n) for n in counts) + " |",
+        "|:---|---:|" + "---:|" * len(counts),
+    ]
+    for mode, cost in sorted({(m, c) for m, c, _ in lookup}):
+        cells = []
+        for n in counts:
+            r = lookup.get((mode, cost, n))
+            cells.append(
+                f'{r["rate"] / 1e6:.3g} ({r["rate_min"] / 1e6:.3g}–{r["rate_max"] / 1e6:.3g})'
+                if r
+                else "—"
+            )
+        delay = "zero" if cost == 0 else f"{cost:g} µs"
+        lines.append(
+            f'| {"on" if mode == "training" else "off"} | {delay} | ' + " | ".join(cells) + " |"
+        )
+    return "\n".join(lines)
+
+
+def run(ctx):
+    from .cli import family, frontier_suite, run_family
+
+    args = family(ctx, "frontier", ctx.output)
+    suite = frontier_suite(args)
+    suite.update(SMOKE_SUITE if ctx.smoke else PAPER_SUITE)
+    args.effective_suite = validate(suite)
+    args.design = "dense"
+    run_family(args)
+    manifest = json.loads((ctx.output / "manifest.json").read_text())
+    summary = json.loads((ctx.output / "summary.json").read_text())
+    flags = []
+    if ctx.smoke:
+        # A slow runner may leave a toy window inadequate; only a dead pipeline fails.
+        if not any(summary["frontier"]):
+            flags.append("no valid frontier window")
+    elif manifest["status"] != "completed":
+        flags.append(
+            f'status {manifest["status"]}: {len(manifest.get("unmeasured_contexts", []))} of '
+            f'{len(manifest["validation_points"]) * manifest["repetitions"]} windows invalid or unmeasured'
+        )
+    return dict(
+        summary=dict(status=manifest["status"], frontier=summary["frontier"]),
+        markdown=markdown(summary),
+        files=["report.html", "frontier.png", "frontier.pdf", "summary.json"],
+        flags=flags,
+    )

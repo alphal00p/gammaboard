@@ -1495,7 +1495,7 @@ mod tests {
     }
 
     #[test]
-    fn campaign_layout_places_summary_after_sub_runs_and_observables() {
+    fn campaign_layout_puts_sub_runs_before_history_plots() {
         let task = RunTaskSpec::IntegrationCampaign {
             children: vec![],
             measurement: Default::default(),
@@ -1516,10 +1516,10 @@ mod tests {
             [
                 "Campaign Progress",
                 "Result",
+                "Campaign Sub-runs",
                 "Campaign component means",
                 "Campaign RSD",
                 "Campaign training ESS (sample-weighted)",
-                "Campaign Sub-runs",
                 "Combined Observables",
                 "Task Summary"
             ]

@@ -6,7 +6,8 @@ use crate::core::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use std::collections::HashSet;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 
 #[derive(Debug, Clone)]
 pub struct AssignedNode {
@@ -64,6 +65,30 @@ pub struct GracefulNodeShutdownResult {
     pub node_stop_timed_out: bool,
     pub active_samplers_remaining: usize,
     pub live_nodes_remaining: usize,
+    /// Workers still holding a live lease when the wait gave up; empty otherwise.
+    pub remaining_nodes: Vec<RemainingNode>,
+}
+
+/// A worker that kept its lease through the shutdown deadlines.
+#[derive(Debug, Clone, Serialize)]
+pub struct RemainingNode {
+    pub name: String,
+    pub uuid: String,
+    pub role: Option<WorkerRole>,
+    pub run_id: Option<i32>,
+    pub last_seen: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl From<&RegisteredNode> for RemainingNode {
+    fn from(node: &RegisteredNode) -> Self {
+        Self {
+            name: node.name.clone(),
+            uuid: node.uuid.clone(),
+            role: node.current_assignment.as_ref().map(|a| a.role),
+            run_id: node.current_assignment.as_ref().map(|a| a.run_id),
+            last_seen: node.last_seen,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -266,6 +291,12 @@ pub async fn stop_workers_for_restart(
     .await
 }
 
+/// The wait loop owns the drain and stop deadlines and reports a timeout itself.
+/// The outer bound only catches SQL that never returns, so it gives the loop's
+/// last poll room to finish; otherwise a sampler that never drains turns the
+/// loop's own timeout result into this error.
+const SHUTDOWN_GRACE_SECONDS: u64 = 5;
+
 async fn bounded_shutdown(
     params: GracefulNodeShutdownParams,
     shutdown: impl std::future::Future<Output = Result<GracefulNodeShutdownResult, ApiError>>,
@@ -273,7 +304,7 @@ async fn bounded_shutdown(
     let seconds = params
         .sampler_drain_timeout_seconds
         .saturating_add(params.node_stop_timeout_seconds)
-        .max(1);
+        .saturating_add(SHUTDOWN_GRACE_SECONDS);
     tokio::time::timeout(Duration::from_secs(seconds), shutdown)
         .await
         .map_err(|_| {
@@ -320,6 +351,7 @@ async fn wait_for_graceful_node_shutdown(
                 node_stop_timed_out: false,
                 active_samplers_remaining,
                 live_nodes_remaining,
+                remaining_nodes: Vec::new(),
             });
         }
 
@@ -331,6 +363,7 @@ async fn wait_for_graceful_node_shutdown(
                 node_stop_timed_out: true,
                 active_samplers_remaining,
                 live_nodes_remaining,
+                remaining_nodes: nodes.iter().map(RemainingNode::from).collect(),
             });
         }
 
@@ -619,6 +652,38 @@ mod tests {
             last_seen: None,
         }
     }
+    #[tokio::test(start_paused = true)]
+    async fn a_sampler_that_never_drains_ends_in_a_named_timeout() {
+        let mut stuck = worker("stuck-sampler", Default::default());
+        stuck.current_assignment = Some(crate::core::AssignmentTarget {
+            role: WorkerRole::SamplerAggregator,
+            run_id: 7,
+        });
+        let store = crate::test_support::RecordingStore {
+            nodes: Some(vec![stuck]),
+            ..Default::default()
+        };
+        // 700 ms polls land past both deadlines, which used to let the outer
+        // bound fire first and turn the timeout into an error.
+        let params = GracefulNodeShutdownParams {
+            sampler_drain_timeout_seconds: 60,
+            node_stop_timeout_seconds: 15,
+            poll_interval_ms: 700,
+        };
+        let result = bounded_shutdown(
+            params.clone(),
+            wait_for_graceful_node_shutdown(&store, params, 0, 0),
+        )
+        .await
+        .expect("the wait loop reports its own timeout");
+        assert!(result.sampler_drain_timed_out && result.node_stop_timed_out);
+        assert_eq!(result.remaining_nodes.len(), 1);
+        let remaining = &result.remaining_nodes[0];
+        assert_eq!(remaining.name, "stuck-sampler");
+        assert_eq!(remaining.role, Some(WorkerRole::SamplerAggregator));
+        assert_eq!(remaining.run_id, Some(7));
+    }
+
     #[test]
     fn campaign_auto_assignment_reserves_complete_bundles() {
         let requirements = CapabilityRequirements::new();

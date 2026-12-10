@@ -9,7 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from benchmarks import common
-from benchmarks.gammaloop_ab import inline
+from benchmarks.common import histograms, inline
 from benchmarks.synthetic import paired
 from benchmarks.synthetic.suite import Case, run_case
 
@@ -30,12 +30,12 @@ def check(bundle, case):
             state["sum_weighted_value"]
         ):
             raise ValueError("invalid replay estimate")
-    histograms = output.get("bundle", {}).get("histograms", {})
-    if (case.payload == "values") != (len(histograms) == 0):
+    observed = histograms(output)
+    if (case.payload == "values") != (len(observed) == 0):
         raise ValueError("wrong observable coverage")
-    if any(h["sample_count"] != case.samples for h in histograms.values()):
+    if any(h["sample_count"] != case.samples for h in observed.values()):
         raise ValueError("incomplete replay histograms")
-    return {"valid": True, "components": components, "histograms": len(histograms)}
+    return {"valid": True, "components": components, "histograms": len(observed)}
 
 
 def make_card(case, config, stream, python, script):

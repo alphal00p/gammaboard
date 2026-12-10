@@ -189,9 +189,7 @@ sampler settings and per-trial budgets stay fixed. Each candidate starts its own
 training and frozen-inference stages.
 
 The [process-worker tutorials](../process_api/examples/README.md) are separate from
-the dashboard catalog. The [stratification A/B benchmark](../benchmarks/stratification/README.md)
-uses the same one-dimensional tetrahedron curve and calls the components directly;
-it is not a distributed run or a dashboard preset.
+the dashboard catalog.
 
 For multiple instances, configure distinct paths and ports as described in
 [deployment](deployment.md#instance-configuration).

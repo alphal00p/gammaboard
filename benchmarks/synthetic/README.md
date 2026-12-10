@@ -48,19 +48,20 @@ and histogram contributions remain stable across packet boundaries and workers.
 
 [run-native.toml](run-native.toml) and [run-process.toml](run-process.toml) use the
 same workload, with a short synthetic training stage and an inference stage.
-Build the subprocess wrapper with:
+Build the subprocess wrapper with any profile, for example:
 
 ```bash
-cargo build --locked --profile dev-optim --example synthetic_evaluator
+cargo build --locked --release --example synthetic_evaluator
 ```
 
-The process card points to `target/dev-optim/examples/synthetic_evaluator` relative
-to the repository's resource folder. Adjust `command` for another build directory
-or remote worker installation. The wrapper uses the production evaluator contract
-and codecs. It defaults to binary transport; append `--format json` to its command
-for a JSON comparison. Use `fixed_batch_size = 16` under
-`[sampler_aggregator_runner_params.queue]` with the supplied JSON workload to stay
-below the protocol's 16 MiB JSON frame limit. It writes no sampler artifacts.
+It ends up in `target/<profile>/examples/` (under `$CARGO_TARGET_DIR` if you set
+one). The process card runs `synthetic_evaluator` from the workers' `PATH`, so put
+that directory on the `PATH` of whatever starts the workers, or replace `command`
+with an absolute path (also the way to go for remote workers). The wrapper uses the
+production evaluator contract and codecs. It defaults to binary transport; append
+`--format json` to its command for a JSON comparison. Use `fixed_batch_size = 16`
+under `[sampler_aggregator_runner_params.queue]` with the supplied JSON workload to
+stay below the protocol's 16 MiB JSON frame limit. It writes no sampler artifacts.
 
 For vector-only comparisons, replace each task's accumulator with
 `accumulator = { config = "scalar" }` in either card. For full observables, use
@@ -69,10 +70,11 @@ For vector-only comparisons, replace each task's accumulator with
 ## Check without a database
 
 ```bash
-target/dev-optim/examples/synthetic_evaluator --describe benchmarks/synthetic/args.json
-target/dev-optim/examples/synthetic_evaluator --check benchmarks/synthetic/args.json \
+examples=target/release/examples  # wherever your profile put it
+$examples/synthetic_evaluator --describe benchmarks/synthetic/args.json
+$examples/synthetic_evaluator --check benchmarks/synthetic/args.json \
   --samples 16 --repetitions 5 > synthetic-binary.json
-target/dev-optim/examples/synthetic_evaluator --check benchmarks/synthetic/args.json \
+$examples/synthetic_evaluator --check benchmarks/synthetic/args.json \
   --format json --samples 16 --repetitions 5 > synthetic-json.json
 ```
 
@@ -83,6 +85,31 @@ reduction and, for the process path, encoding/adapters. They exclude startup,
 sampler work, database submission and result serialization. Keep batch sizes small
 when using large histogram layouts, especially with JSON. This check is a local
 baseline, not an end-to-end throughput measurement.
+
+## Smoke test
+
+`python -m benchmarks smoke` runs this harness end to end at toy size
+([smoke.py](smoke.py)), alongside the other kept harnesses. It needs the
+`gammaboard` executable with `gb` next to it, the `synthetic_evaluator` example,
+PostgreSQL's `initdb`/`pg_ctl`/`psql` on `PATH` (`nix develop` has them),
+and a Python with NumPy and the `gammaboard_process` SDK for the process workers.
+It uses four CPUs (two for database/service, one sampler, one evaluator) and takes
+about half a minute.
+
+Four single trials, each on its own fresh private deployment via `suite.run_case`:
+
+- scalar inference with the native unit evaluator;
+- 8 × 64 sparse histograms with 1000-sample feedback windows, once natively and
+  once through the `synthetic_evaluator` process wrapper; `verify` checks that both
+  give identical moments;
+- a frozen stream replayed by `fixed_sampler.py` into `fixed_cost_evaluator.py`,
+  with a partial last window and pipeline tracing, checked by the consolidated
+  suite's `validate` (reference sum, feedback accounting, complete trace).
+
+Results go to `suite/` and `consolidated/` in the output directory. The timings only
+tell you the pipeline still works. The 11-core suite and the paired/consolidated
+comparisons below keep their own CPU and fixture requirements; the smoke run
+doesn't stand in for them.
 
 ## Isolating other costs
 
@@ -138,7 +165,9 @@ explicitly. The fixture manifest hashes states, streams and external scripts.
 
 Build each desired revision with identical release/features/compiler settings.
 `freeze_versions ROOT --version NAME REPOSITORY RELEASE_DIRECTORY` copies the
-executable, client, process evaluator, migrations and source archive. Repeat
+executable, client, process evaluator, migrations and source archive;
+`RELEASE_DIRECTORY` is the Cargo profile directory holding `gammaboard`, `gb` and
+`examples/synthetic_evaluator` (e.g. `target/release`). Repeat
 `--version` for `main`, `regular` and `automatic` (`regular` is just the name of the
 frozen pre-selector build). It rejects dirty tracked sources
 and executable revision mismatches. Set `GAMMABOARD_GIT_REVISION` to the verified
@@ -150,9 +179,12 @@ python -m benchmarks.synthetic.consolidated OUTPUT --plan-only
 python -m benchmarks.synthetic.consolidated OUTPUT --name comparison --repeats 3
 ```
 
-`--group core|regression|selector` and `--filter TEXT` select subsets. Use a fresh
-cohort name when inputs change. Three repetitions rotate version positions for
-each case. Forced-policy controls use
+`--group core|regression|selector` and `--filter TEXT` select subsets. `--smoke`
+swaps in six short cases (NLO full, gg → HHH, Symbolica, transition, partial draw,
+binary process evaluator) to try the frozen versions and fixtures before a full
+cohort; it still needs the prepared fixtures. Use a fresh cohort name when inputs
+change. Three repetitions rotate version positions for each case. Forced-policy
+controls use
 `--arms automatic:uniform,automatic:guided,automatic` on a selected subset; the part
 after the colon goes into the cards as `training_scheduling` (`auto`, `uniform` or
 `guided`), and only the `automatic` build takes one.
@@ -183,7 +215,7 @@ studies. Actual adaptive Havana/neural training is outside this suite.
 
 ## Earlier full-pipeline matrix
 
-Use the consolidated suite below for new scheduling comparisons. These older
+Use the consolidated suite above for new scheduling comparisons. These older
 entry points remain available to reproduce the preceding reports.
 
 ```bash
@@ -194,8 +226,10 @@ python -m benchmarks.synthetic.suite \
   --output /absolute/path/to/new-results
 ```
 
-The suite uses 11 physical cores: two for database/service work, one sampler and
-8 evaluators. It runs 52 cases twice, reversing case order for the second pass.
+`--binary` is the service executable and needs `gb` in the same directory; any
+profile works. The suite uses 11 physical cores: two for database/service work, one
+sampler and 8 evaluators. It runs 52 cases twice, reversing case order for the
+second pass.
 Each trial has a fresh private PostgreSQL instance and records cleanup. `--pilot
 --repetitions 1` checks three shorter cases before the full matrix. The default
 port offset is 450; use `--port-offset` if ports 4450/5850 are occupied.
@@ -233,9 +267,10 @@ After a paired run, `trace_report OUTPUT` validates instrumented timelines,
 creates static training/inference figures (NumPy/Matplotlib required). These are
 modules under `benchmarks.synthetic`.
 
-`process_usage OUTPUT` optionally samples owned worker/process-tree CPU use on
-Linux; stop it by creating `OUTPUT/stop-process-usage`. Process CPU includes work
-on asynchronous codec threads that the dashboard's compute timer may not count.
+Every trial also samples its own workers' process-tree CPU use from `/proc`
+(`process-usage.jsonl`, summarised as `process_cpu` in `measurement.json`). Process
+CPU includes work on asynchronous codec threads that the dashboard's compute timer
+may not count.
 
 `report_data OUTPUT` writes paired-only CSV and compact Markdown tables.
 `verify OUTPUT --allow-incomplete` checks finished trials while explicitly reporting

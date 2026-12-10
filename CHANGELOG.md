@@ -26,10 +26,11 @@
   are aggregated in SQL instead of downloading every node's latest metrics per report.
 - Database traffic adds a **Telemetry / monitoring** category for the worker's own
   report publication, so the counter tracks the connection load more closely: it now
-  accounts for 78–79% of the evaluator wire bytes (previously 24–25%). Leases, control
+  accounts for 73–79% of the evaluator wire bytes across runs (previously 24–25%). Leases, control
   polling and protocol framing remain excluded.
 - Dashboard: RSD and campaign mean/RSD/ESS histories draw uncertainty bands in each
   series' colour, like the estimate histories, instead of capped per-point error bars.
+  Campaign Result views show progress, Result and the Sub-runs table before the history plots.
   Performance overviews share one order: Activity, Activity breakdown, Database payload
   traffic, Current resources, Campaign/Task totals, Measurement window. A task overview's
   former "Task totals and latest recorded resources" panel is split into Current resources
@@ -97,6 +98,17 @@
   admit one `hostssl` worker role above the launcher's `samenet trust`), worker grants,
   Slurm log paths, `wckey`/Python requirements for state preparation and control-socket
   pitfalls. [Validation](docs/validation/2026-12-09-ubelix-gl638-hybrid.md).
+- `gb stop` and `gb local db stop` give PostgreSQL's shutdown checkpoint up to 10 minutes.
+  With large `shared_buffers` on a busy disk it outlasted pg_ctl's default 60 s, so the
+  stop failed and left the instance `closing` even though PostgreSQL finished soon after.
+- `gb stop` with a sampler that never drains now ends instead of retrying forever. The
+  outer worker-shutdown bound equalled the sum of the drain and stop deadlines, so it
+  fired before the wait loop's own timeout and the service re-ran the whole worker
+  stop every 75 s; it now leaves 5 s for the loop's last poll. Workers still
+  registered at the deadline end the request with phase `worker_timeout`, naming
+  them, and new work stays blocked (`draining` in `gb status`) until a later stop
+  succeeds. `gb stop --evict-unresponsive` expires those workers' leases after the
+  same deadlines and shuts down anyway, losing their in-flight work.
 - New baseline. [`docs/baseline.md`](docs/baseline.md) lists the reference numbers for
   this architecture, each marked as measured on this build or carried over from a named
   commit. Superseded benchmark reports, raw measurement data and validation records are
@@ -109,6 +121,30 @@
   counting proxies and compares them with the traffic meter. The consolidated
   scheduling suite's forced arm is `automatic:uniform`, and the pipeline trace logs
   `schedule_uniform` instead of `schedule_regular`.
+- Benchmarks have one entry point. `python -m benchmarks smoke` runs every kept harness
+  at toy size through its whole lifecycle; core CI runs it on every push and the physics
+  workflow runs the GammaLoop ones. `python -m benchmarks baseline` runs the full
+  measurement once from one input snapshot and writes `summary.md` for the baseline
+  page. Both replace `all`. Protocol, amortization and frontier draw the paper's
+  figures (medians, with the full range over three repetitions shaded); the frontier
+  gains `evaluator_cores` and `repetitions`, and protocol runs repeat. `db_traffic` and
+  `campaign_scaling` now use the shared private deployment (`run.sh`, `serve` and their
+  own PostgreSQL handling are gone), and the GammaLoop A/B writes Table 1 directly.
+  Removed: the stratification A/B harness (in git history up to `461cc6a6`; its
+  prefix validation record moved to `docs/validation/`), the synthetic `guided.py`
+  experiment and the standalone `process_usage` CLI.
+- Benchmark drift the smoke run caught. The protocol helper sent a stale `output` key
+  and looked up evaluator timings as `eval`; it had failed since protocol 5. The
+  synthetic checks, GammaLoop A/B and hepkit read histograms from protocol 5's
+  `observable_receiver`; before, histogram cases failed or the comparison was skipped
+  without a word. The hepkit observer no longer reads the dropped checkpoint
+  performance column. The A/B ignores the log files GammaLoop writes into its state and
+  fails on any native/process mismatch. `campaign_scaling compare` ignores wall-clock
+  resource metadata. The frontier starts runs with `run start` and adds RNG-mode
+  evaluators with `worker assign` (`run resume` is gone). The input snapshot includes
+  `gb`, and teardown waits for the service's database stop. Campaign benchmarks delete
+  their leased placeholder nodes first; otherwise `gb stop` waited 90 s and left the
+  service running.
 - Dashboard: dropped heatmap scale modes, the alternate x-axis modes, `LatexFormula`
   and `SvgPanel`, none of which the server could select. Image panels no longer carry
   `normalization_mode` or `metric_mode` (always `min_max`/none); the unused

@@ -54,8 +54,19 @@ async fn execute(state: &AppState, request: ManagementRequest) -> Result<Value> 
             };
             Ok(serde_json::to_value(state.origins.replace(&config)?)?)
         },
-        ManagementRequest::Stop { wait, timeout_ms } => {
-            let id = crate::local_control::request_stop(store, None, wait, timeout_ms).await?;
+        ManagementRequest::Stop {
+            wait,
+            timeout_ms,
+            evict_unresponsive,
+        } => {
+            let id = crate::local_control::request_stop(
+                store,
+                None,
+                wait,
+                timeout_ms,
+                evict_unresponsive,
+            )
+            .await?;
             Ok(json!({"stop_id":id}))
         }
         ManagementRequest::AcknowledgeCleanup { request_id } => {

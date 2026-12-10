@@ -24,16 +24,20 @@ class Observer(WorkerObserver):
         self.checkpoint_events=checkpoint_events
 
     def sql(self, query):
-        return subprocess.check_output(["psql", "-h", "127.0.0.1", "-p", str(5400+self.session.offset), "-U", "postgres", "-d", "gammaboard_db", "-At", "-v", "ON_ERROR_STOP=1", "-c", query],text=True)
+        return subprocess.check_output(["psql", "-d", self.session.database_url, "-At", "-v", "ON_ERROR_STOP=1", "-c", query],text=True)
 
     def db(self):
+        # Checkpoints no longer copy performance telemetry. Their footprint is the
+        # sampler checkpoint plus plot history, which stays shared with the live
+        # rows until a later publication copies it to task_plot_checkpoints.
         query = """SELECT json_build_object('wal_lsn',pg_current_wal_lsn()::text,
         'xact_commit',xact_commit,'xact_rollback',xact_rollback,'blocks_read',blks_read,
         'blocks_hit',blks_hit,'tuples_inserted',tup_inserted,'tuples_updated',tup_updated,
         'tuples_deleted',tup_deleted,'temp_bytes',temp_bytes,'read_ms',blk_read_time,
         'write_ms',blk_write_time,
         'checkpoints',(SELECT json_agg(json_build_object('run_id',r.id,'status',r.checkpoint_status,
-            'state_bytes',pg_column_size(c.sampler_checkpoint),'performance_bytes',pg_column_size(c.performance_snapshot)))
+            'state_bytes',pg_column_size(c.sampler_checkpoint),'plot_shared',c.plot_snapshot_shared,
+            'plot_copy_bytes',(SELECT COALESCE(sum(pg_column_size(p.*)),0) FROM task_plot_checkpoints p WHERE p.run_id=r.id)))
             FROM runs r LEFT JOIN run_sampler_checkpoints c ON c.run_id=r.id))
         FROM pg_stat_database WHERE datname=current_database()"""
         return json.loads(self.sql(query))

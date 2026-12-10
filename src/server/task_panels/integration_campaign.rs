@@ -87,6 +87,7 @@ fn projectors_with_workers(workers: Option<CampaignRuntime>) -> Vec<TaskPanelPro
             campaign_max_samples,
         ),
         summary_projector(),
+        children_projector(workers),
         sampling_history_projector("campaign_mean_history", "Campaign component means", 0),
         sampling_history_projector("campaign_rsd_history", "Campaign RSD", 1),
         sampling_history_projector(
@@ -94,7 +95,6 @@ fn projectors_with_workers(workers: Option<CampaignRuntime>) -> Vec<TaskPanelPro
             "Campaign training ESS (sample-weighted)",
             2,
         ),
-        children_projector(workers),
         histograms_projector(),
     ]
 }

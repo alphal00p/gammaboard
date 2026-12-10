@@ -78,8 +78,7 @@ def verify(root):
     for p in [p for phase in ['pipeline','followup','pilot-scaling']
               for p in root.glob(f'*/{phase}/trial-*/measurement.json')]:
         cleanup=json.loads((p.parent/'cleanup.json').read_text())
-        assert cleanup['clean'] and not cleanup['errors'],str(p)
-        assert not Path(cleanup['runtime_directory']).exists(),str(p)
+        assert cleanup['clean'] and not cleanup['errors'] and not cleanup['retained'],str(p)
         row=json.loads(p.read_text())
         fixture=row['fixture']
         if fixture not in input_hashes:input_hashes[fixture]=file_hash(root/'inputs'/f'{fixture}.json')
@@ -104,8 +103,7 @@ def verify(root):
                            ('readout','*/r*/complete.json')]:
         for p in root.glob(f'*/{phase}/{pattern}'):
             cleanup=json.loads((p.parent/'cleanup.json').read_text())
-            assert cleanup['clean'] and not cleanup['errors'],str(p)
-            assert not Path(cleanup['runtime_directory']).exists(),str(p)
+            assert cleanup['clean'] and not cleanup['errors'] and not cleanup['retained'],str(p)
             checks.append(str(p.relative_to(root))+' cleanup')
     output=dict(checks=len(checks),items=checks,relative_tolerance=2e-9,absolute_tolerance=1e-24,cpu_issues=cpu_issues)
     (root/'verification.json').write_text(json.dumps(output,indent=2)+'\n')

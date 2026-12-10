@@ -1,7 +1,6 @@
 """Alternate immutable main/current binaries on identical synthetic workloads."""
 
 import argparse
-import hashlib
 import json
 import os
 import shutil
@@ -73,14 +72,6 @@ def extended_cases():
     return plan
 
 
-def digest(path):
-    h = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
 def snapshot(root, binary, worker, directory):
     directory.mkdir(parents=True)
     for source, name in [
@@ -109,7 +100,7 @@ def snapshot(root, binary, worker, directory):
         ).strip(),
         "diff": subprocess.check_output(["git", "diff", "HEAD"], cwd=root, text=True),
         "files": {
-            str(p.relative_to(directory)): digest(p)
+            str(p.relative_to(directory)): common.file_hash(p)
             for p in directory.rglob("*")
             if p.is_file()
         },
@@ -232,7 +223,7 @@ def main():
             snapshot(repo, binary.resolve(), worker.resolve(), frozen)
         manifest = json.loads((frozen / "manifest.json").read_text())
         for name, expected in manifest["files"].items():
-            if digest(frozen / name) != expected:
+            if common.file_hash(frozen / name) != expected:
                 raise ValueError(f"frozen input changed: {branch}/{name}")
         (args.output / branch).mkdir(exist_ok=True)
     for repeat in range(args.repeats):

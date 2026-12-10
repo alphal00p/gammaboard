@@ -197,7 +197,8 @@ test("an explicit null cursor resets incremental history and discarded responses
   const { clearResourceCache, readResourceCache } = await import("../services/resourceCache");
   const requests = [];
   const fetchPanels = vi.fn((request) => new Promise((resolve) => requests.push({ request, resolve })));
-  const { result, rerender } = renderHook(({ refreshKey }) => usePanelSource({ fetchPanels, refreshKey, cacheKey: "cursor-reset" }),
+  // The source counts as already seeded, so the 1 ms seeded-values refresh cannot race the rerenders below.
+  const { result, rerender } = renderHook(({ refreshKey }) => usePanelSource({ fetchPanels, refreshKey, cacheKey: "cursor-reset", initialSourceId: "source" }),
     { initialProps: { refreshKey: 0 } });
   await act(async () => requests[0].resolve({ ...selectPanelResponse, cursor: "old" }));
   rerender({ refreshKey: 1 });

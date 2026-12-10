@@ -59,6 +59,7 @@ gb start --foreground
 gb restart
 gb stop
 gb stop --wait
+gb stop --evict-unresponsive
 ```
 
 - `start` provisions a managed database and starts the control/API service. It
@@ -78,6 +79,17 @@ gb stop --wait
 - `stop` checkpoints and stops workers, completes exports and coordinates deployment
   cleanup. `stop --wait` first waits for accepted runs to finish. New work is
   rejected during draining. `--timeout DURATION` bounds waiting.
+- A worker that stays registered past the drain and stop deadlines
+  (`[shutdown]` in the instance file, 60 s and 15 s by default) makes `stop` fail
+  with phase `worker_timeout`, naming the worker. The database stays up and new work
+  stays blocked (`draining: true` in `gb status`) until a later `stop` succeeds.
+  A worker that has crashed loses its 10 s lease on its own; one that is still
+  registered is alive but not acting on the request, often hung.
+- `stop --evict-unresponsive` waits the same deadlines, then expires the leases of
+  the workers still registered and shuts down anyway; `stop_result.evicted_workers`
+  lists them. Whatever those workers had in flight is lost; claimed evaluator
+  batches go back to the queue on the next start, as after a crash. Use it only for
+  workers you know are dead or hung.
 
 Shutdown errors retain the service for inspection. Application completion and
 process/allocation termination are separate: the local owner or Slurm helper

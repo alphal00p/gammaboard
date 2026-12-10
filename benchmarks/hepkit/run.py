@@ -13,7 +13,7 @@ import traceback
 from types import SimpleNamespace
 
 from benchmarks import common
-from benchmarks.gammaloop_ab import inline
+from benchmarks.common import histograms, inline
 from benchmarks.synthetic import suite
 from benchmarks.hepkit.setup import FIXTURES, BASE
 from benchmarks.hepkit.observe import Observer
@@ -107,7 +107,7 @@ def scientific(output):
     if estimate.get('projection',{}).get('state'):
         state=estimate['projection']['state']['state']
         result['projection']={k:state[k] for k in MOMENTS if k in state}
-    for name, histogram in output.get("bundle", {}).get("histograms", {}).items():
+    for name, histogram in histograms(output).items():
         result["histogram/" + name] = {k: histogram[k] for k in ["sample_count", "kind", "x_min", "x_max", "log_x_axis", "phase", "value_transform", "title"] if k in histogram}
         result["histogram/" + name]["bins"] = [
             {k: b[k] for k in ["bin_id", "label", "x_min", "x_max", "entry_count", "sum_weights", "sum_weights_squared"] if k in b}
@@ -233,7 +233,7 @@ def pair_cpus(root,key,count):
     return json.loads(affinity.read_text())['cpus']
 
 
-def task(root, cpus, arm, case, repeat, phase):
+def task(root, cpus, arm, case, repeat, phase, port_offset=None):
     environment(root, arm)
     output = root / arm / phase; output.mkdir(exist_ok=True)
     path = output / f"trial-{repeat:02d}-{case.key}" / "measurement.json"
@@ -243,18 +243,14 @@ def task(root, cpus, arm, case, repeat, phase):
         return row
     cpus=pair_cpus(root,f'{phase}-{repeat}-{case.key}',max(11,case.workers+3))
     args = SimpleNamespace(output=output, binary=root / arm / "bin/gammaboard", worker=root / arm / "bin/gammaloop_process",
-                           port_offset=117 if arm == "main" else 118, max_connections=128,
+                           port_offset=(117 if arm == "main" else 118) if port_offset is None else port_offset, max_connections=128,
                            card_factory=lambda c, _: card(root, arm, c), scientific_check=check)
-    from benchmarks.hepkit.session import Session
-    original_session = suite.common.Session
-    suite.common.Session = Session
     original = suite.WorkerObserver
     suite.WorkerObserver = lambda session, directory: Observer(session,directory,checkpoint_events=bool(case.checkpoint))
     try:
         return suite.run_case(args, case, repeat, cpus)
     finally:
         suite.WorkerObserver = original
-        suite.common.Session = original_session
 
 
 def pipeline(root, cpus):

@@ -30,9 +30,8 @@ and [hybrid](../ops/hybrid/README.md), with UBELIX examples.
 | Implement the process transport | [Wire protocol](../process_api/protocol.md) |
 | Implement an external worker launcher | [Launch contract](cluster-launches.md) |
 
-The [dashboard template catalog](../resources/templates/README.md),
-[GammaLoop preparation tool](../tools/prepare-gammaloop/README.md), and
-[stratification benchmark](../benchmarks/stratification/README.md) have their own
+The [dashboard template catalog](../resources/templates/README.md) and the
+[GammaLoop preparation tool](../tools/prepare-gammaloop/README.md) have their own
 references. Templates become database runs only when explicitly created.
 
 [The performance baseline](baseline.md) lists current reference numbers. The remaining

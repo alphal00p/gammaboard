@@ -9,6 +9,10 @@ pub enum Request {
     Stop {
         wait: bool,
         timeout_ms: Option<u64>,
+        /// Expire the leases of workers still registered after the shutdown
+        /// deadlines and finish anyway; their in-flight work is lost.
+        #[serde(default)]
+        evict_unresponsive: bool,
     },
     AcknowledgeCleanup {
         request_id: String,

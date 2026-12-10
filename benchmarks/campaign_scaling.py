@@ -1,15 +1,18 @@
 """Private campaign fixtures and controller/dashboard read measurements.
 
-`seed` fills a fresh, migrated loopback `dashboard_bench_*` database with
-campaigns of TOTAL children, ACTIVE of them still running. Run, task and lease
-rows are written directly; scientific results, finished stages and worker
-performance reports go through GammaBoard's own store paths (the
-`campaign_publish` example), so the tables look like a live deployment's.
-The scientific data come from the native unit evaluator (`campaign_fixture`).
-No evaluator or sampler processes run. `measure` times the controller tick and
-the dashboard reads; `compare` sets two measured builds side by side.
+`run` starts a private deployment (`common.Session`) and fills its migrated
+`dashboard_bench_campaign` database with campaigns of TOTAL children, ACTIVE of
+them still running. Run, task and lease rows are written directly; scientific
+results, finished stages and worker performance reports go through GammaBoard's
+own store paths (the `campaign_publish` example), so the tables look like a live
+deployment's. The scientific data come from the native unit evaluator
+(`campaign_fixture`). No evaluator or sampler processes run. It then times the
+controller tick (`campaign_tick`) and the dashboard reads against the
+deployment's API. `compare` sets two measured builds side by side; `summary`
+reprints one.
 
-Fixture writes need psycopg[binary]; `compare` uses only the standard library.
+Fixture writes need psycopg[binary]; `compare` and `summary` use only the
+standard library.
 """
 
 import argparse
@@ -19,8 +22,6 @@ import datetime as dt
 import json
 import math
 import os
-import signal
-import socket
 import statistics
 from pathlib import Path
 import subprocess
@@ -28,8 +29,22 @@ import time
 import urllib.request
 from urllib.parse import urlparse
 
+from benchmarks import common
+
 CASES = [(10, 2), (100, 2), (1000, 2), (100, 8), (1000, 8)]
 ROLES = ("evaluator", "sampler_aggregator")
+RESOURCES = [
+    "controller",
+    "overview_30",
+    "overview_300",
+    "overview_all",
+    "diagnostics",
+    "result_and_child_table",
+    "observables",
+    "child_catalog",
+]
+# A fixed end keeps wall-clock report age out of comparisons between builds.
+RECORDED_END = "2026-01-01T00:00:00+00:00"
 # Seconds of each evaluator counter per second of busy time.
 COSTS = dict(
     evaluate_seconds=0.7,
@@ -54,6 +69,21 @@ def stamp(t):
 
 def worker_name(run, role):
     return f"bench-{run}-{role}"
+
+
+def tool(cpus, *command, stdin=None):
+    """Run a fixture or controller executable next to the deployment."""
+    result = subprocess.run(
+        common.pinned_command(cpus, [str(c) for c in command]),
+        stdin=stdin,
+        capture_output=True,
+        text=True,
+        # The recorded baseline gave clients four runtime threads.
+        env=dict(os.environ, TOKIO_WORKER_THREADS="4"),
+    )
+    if result.returncode:
+        raise RuntimeError(result.stderr[-3000:])
+    return result.stdout
 
 
 def traffic(evaluator, samples, sequence):
@@ -138,41 +168,28 @@ def child_records(proto, run, task, live, end):
     return records
 
 
-def write_records(publisher, database, records, path):
+def write_records(publisher, database, records, path, cpus):
     with path.open("w") as out:
         for record in records:
             out.write(json.dumps(record) + "\n")
     with path.open() as stdin:
-        result = subprocess.run(
-            [str(Path(publisher).resolve()), database],
-            stdin=stdin,
-            capture_output=True,
-            text=True,
-        )
-    if result.returncode:
-        raise RuntimeError(result.stderr[-3000:])
-    return json.loads(result.stdout)
+        return json.loads(tool(cpus, publisher, database, stdin=stdin))
 
 
-def seed(args):
+def seed(database, prototype, publisher, output, cases, cpus):
     import psycopg
     from psycopg.types.json import Jsonb
 
-    private(args.database)
-    root = args.output.resolve()
-    root.mkdir(parents=True, exist_ok=True)
-    proto = json.loads(args.prototype.read_text())
-    end = (
-        dt.datetime.fromisoformat(args.recorded_end)
-        if args.recorded_end
-        else dt.datetime.now(dt.timezone.utc)
-    )
-    cases, records, finished = [], [], []
+    private(database)
+    output.mkdir(parents=True)
+    proto = json.loads(prototype.read_text())
+    end = dt.datetime.fromisoformat(RECORDED_END)
+    fixture, records, finished = [], [], []
     data = proto["outputs"][0]
-    with psycopg.connect(args.database) as conn:
+    with psycopg.connect(database) as conn:
         if conn.execute("SELECT count(*) FROM runs").fetchone()[0]:
             raise ValueError("seed database must be empty")
-        for total, active in args.cases:
+        for total, active in cases:
             label = f"{total}-{active}"
             definitions = [
                 dict(
@@ -241,7 +258,7 @@ def seed(args):
                         label=definition["name"],
                     )
                 )
-            cases.append(
+            fixture.append(
                 dict(
                     total=total,
                     active=active,
@@ -251,9 +268,9 @@ def seed(args):
                 )
             )
     published = write_records(
-        args.publisher, args.database, records, root / "seed-records.jsonl"
+        publisher, database, records, output / "seed-records.jsonl", cpus
     )
-    with psycopg.connect(args.database) as conn:
+    with psycopg.connect(database) as conn:
         # Finished children fold into the campaign's performance series here,
         # and their workers leave the live node catalog.
         for task, at in finished:
@@ -264,20 +281,27 @@ def seed(args):
         conn.execute(
             "DELETE FROM nodes n USING run_tasks t WHERE n.name LIKE 'bench-%%' AND t.run_id=n.active_run_id AND t.state='completed'"
         )
-    manifest = dict(cases=cases, recorded_end=end.isoformat(), prototype=proto)
-    (root / "fixture.json").write_text(json.dumps(manifest, indent=2) + "\n")
-    print(
-        json.dumps(
-            dict(
-                cases=len(cases),
-                children=sum(c["total"] for c in cases),
-                written=published,
-            )
-        )
+    manifest = dict(cases=fixture, recorded_end=end.isoformat(), prototype=proto)
+    (output / "fixture.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    return dict(
+        cases=len(fixture),
+        children=sum(c["total"] for c in fixture),
+        written=published,
     )
 
 
-def publish(database, fixture, index, publisher, path):
+def release(database):
+    """Drop the placeholder nodes. They hold day-long leases with no process
+    behind them, so the service's stop would wait out its worker deadlines and
+    end in `worker_timeout`."""
+    import psycopg
+
+    private(database)
+    with psycopg.connect(database, autocommit=True) as conn:
+        conn.execute("DELETE FROM nodes WHERE name LIKE 'bench-%%'")
+
+
+def publish(database, fixture, index, publisher, path, cpus):
     """A new result for every live child, and one more 4-second report per
     fixture worker."""
     import psycopg
@@ -331,7 +355,7 @@ def publish(database, fixture, index, publisher, path):
                             data["samples"],
                         )
                     )
-    return write_records(publisher, database, records, path)
+    return write_records(publisher, database, records, path, cpus)
 
 
 def request(url, body=None, *, timeout=180):
@@ -347,42 +371,38 @@ def request(url, body=None, *, timeout=180):
     return elapsed, len(raw), json.loads(raw)
 
 
-def measure(args):
-    private(args.database)
-    fixture = json.loads((args.fixture / "fixture.json").read_text())
-    if not 1 <= args.repeats < len(fixture["prototype"]["outputs"]):
+def measure(database, url, arm, fixture, output, publisher, controller, repeats, cpus):
+    private(database)
+    fixture = json.loads((fixture / "fixture.json").read_text())
+    if not 1 <= repeats < len(fixture["prototype"]["outputs"]):
         raise ValueError(
             "repeats must have a distinct scientific publication in the fixture"
         )
-    root = args.output.resolve()
-    root.mkdir(parents=True, exist_ok=True)
-    records = root / "requests.jsonl"
-    if records.exists():
-        raise ValueError("measurement output must be new")
+    output.mkdir(parents=True)
+    records = output / "requests.jsonl"
 
-    def keep(row, value=None):
+    def keep(row, value):
         with records.open("a") as out:
             out.write(json.dumps(row) + "\n")
-        print(json.dumps(row), flush=True)
-        if value is not None:
-            (
-                root
-                / f"{row['phase']}-{row['total']}-{row['active']}-{row['resource']}.json"
-            ).write_text(json.dumps(value))
+        (
+            output
+            / f"{row['phase']}-{row['total']}-{row['active']}-{row['resource']}.json"
+        ).write_text(json.dumps(value))
 
     for phase in ["cold", "warm", "changed"]:
-        repetitions = 1 if phase == "cold" else args.repeats
+        repetitions = 1 if phase == "cold" else repeats
         for repeat in range(repetitions):
             if phase == "changed":
                 start = time.perf_counter()
                 written = publish(
-                    args.database,
+                    database,
                     fixture,
                     repeat + 1,
-                    args.publisher,
-                    root / f"publication-{repeat}.jsonl",
+                    publisher,
+                    output / f"publication-{repeat}.jsonl",
+                    cpus,
                 )
-                (root / f"publication-{repeat}.json").write_text(
+                (output / f"publication-{repeat}.json").write_text(
                     json.dumps(
                         dict(
                             total_seconds=time.perf_counter() - start, written=written
@@ -391,30 +411,20 @@ def measure(args):
                     )
                 )
             for case in fixture["cases"]:
-                common = dict(
-                    arm=args.arm,
+                common_fields = dict(
+                    arm=arm,
                     phase=phase,
                     total=case["total"],
                     active=case["active"],
                     repeat=repeat,
                 )
                 start = time.perf_counter()
-                tick = subprocess.run(
-                    [
-                        str(args.controller.resolve()),
-                        args.database,
-                        str(case["run"]),
-                        str(case["task"]),
-                    ],
-                    capture_output=True,
-                    text=True,
+                value = json.loads(
+                    tool(cpus, controller, database, case["run"], case["task"])
                 )
-                if tick.returncode:
-                    raise RuntimeError(tick.stderr[-3000:])
-                value = json.loads(tick.stdout)
                 keep(
                     dict(
-                        common,
+                        common_fields,
                         resource="controller",
                         seconds=value["seconds"],
                         process_seconds=time.perf_counter() - start,
@@ -447,10 +457,10 @@ def measure(args):
                     ("child_catalog", base + "/campaign?section=settings", None),
                 ]
                 for resource, path, body in endpoints:
-                    seconds, size, value = request(args.url + path, body)
+                    seconds, size, value = request(url + path, body)
                     keep(
                         dict(
-                            common,
+                            common_fields,
                             resource=resource,
                             seconds=seconds,
                             bytes=size,
@@ -460,11 +470,12 @@ def measure(args):
                         ),
                         value,
                     )
-    (root / "complete.json").write_text(
+            print(f"campaign {arm}: {phase} round {repeat} measured", flush=True)
+    (output / "complete.json").write_text(
         json.dumps(
             dict(
                 cases=[(c["total"], c["active"]) for c in fixture["cases"]],
-                repeats=args.repeats,
+                repeats=repeats,
                 requests=len(records.read_text().splitlines()),
             ),
             indent=2,
@@ -473,19 +484,82 @@ def measure(args):
     )
 
 
-def compare(args):
-    root = args.root.resolve()
+def refreshes(rows):
+    """Diagnostics must rebuild every child when cold, nothing when unchanged
+    and exactly the live children after a change."""
+    errors = []
+    for r in rows:
+        if r["resource"] == "diagnostics":
+            expected = dict(cold=r["total"], warm=0, changed=r["active"])[r["phase"]]
+            if r["refreshed_children"] != expected:
+                errors.append(
+                    f"{r['total']}:{r['active']} {r['phase']} {r['repeat']}: "
+                    f"refreshed {r['refreshed_children']}, expected {expected}"
+                )
+    return errors
+
+
+def measure_build(
+    binary, examples, output, cases, repeats, arm, cpus, offset, budget=4 * 3600
+):
+    """Seed and measure one build in its own private deployment."""
+    import psycopg
+
+    publisher = examples / "campaign_publish"
+    controller = examples / "campaign_tick"
+    # API and PostgreSQL get four cores (four runtime threads); the fixture and
+    # controller clients the next four, or share when fewer were granted.
+    infrastructure = list(cpus[:4])
+    clients = list(cpus[4:8]) or infrastructure
+    output.mkdir(parents=True, exist_ok=True)
+    prototype = output / "prototype.json"
+    prototype.write_text(tool(clients, examples / "campaign_fixture"))
+    with common.Session(
+        binary,
+        output,
+        budget=budget,
+        offset=offset,
+        infrastructure_cpus=infrastructure,
+        database_name="dashboard_bench_campaign",
+    ) as session:
+        try:
+            started = time.monotonic()
+            seeded = seed(
+                session.database_url,
+                prototype,
+                publisher,
+                output / "fixture",
+                cases,
+                clients,
+            )
+            seeded["seconds"] = time.monotonic() - started
+            common.write_json(output / "seed.json", seeded)
+            print(
+                f"campaign {arm}: seeded {seeded['children']} children "
+                f"in {seeded['seconds']:.0f} s",
+                flush=True,
+            )
+            with psycopg.connect(session.database_url, autocommit=True) as conn:
+                conn.execute("ANALYZE")
+            measure(
+                session.database_url,
+                session.endpoint,
+                arm,
+                output / "fixture",
+                output / "http",
+                publisher,
+                controller,
+                repeats,
+                clients,
+            )
+        finally:
+            release(session.database_url)
+    return seeded
+
+
+def compare(root):
+    root = root.resolve()
     (root / "equivalence.json").unlink(missing_ok=True)
-    resources = [
-        "controller",
-        "overview_30",
-        "overview_300",
-        "overview_all",
-        "diagnostics",
-        "result_and_child_table",
-        "observables",
-        "child_catalog",
-    ]
     records = {
         arm: [
             json.loads(line)
@@ -496,10 +570,12 @@ def compare(args):
     cases = list(dict.fromkeys((r["total"], r["active"]) for r in records["baseline"]))
     if set(cases) != {(r["total"], r["active"]) for r in records["current"]}:
         raise ValueError("baseline and current case sets differ")
+    errors = refreshes(records["current"])
+    assert not errors, errors
     timings = []
     for phase in ["cold", "warm", "changed"]:
         for total, active in cases:
-            for resource in resources:
+            for resource in RESOURCES:
                 row = dict(phase=phase, total=total, active=active, resource=resource)
                 for arm in records:
                     values = [
@@ -542,15 +618,6 @@ def compare(args):
                             for r in values
                             if "refreshed_children" in r
                         ]
-                        if resource == "diagnostics":
-                            expected = (
-                                total
-                                if phase == "cold"
-                                else active if phase == "changed" else 0
-                            )
-                            assert row["refreshed_children"] == [expected] * len(
-                                values
-                            ), (row, expected)
                 row["speedup"] = row["baseline_ms"] / row["current_ms"]
                 timings.append(row)
     (root / "timings.json").write_text(json.dumps(timings, indent=2) + "\n")
@@ -583,13 +650,17 @@ def compare(args):
     checks = []
     for phase in ["cold", "warm", "changed"]:
         for total, active in cases:
-            for resource in resources[:-1]:
+            for resource in RESOURCES[:-1]:
                 filename = f"{phase}-{total}-{active}-{resource}.json"
                 a = json.loads((root / "baseline/http" / filename).read_text())
                 b = json.loads((root / "current/http" / filename).read_text())
                 if resource.startswith("overview") or resource == "diagnostics":
                     a = a["updates"]
                     b = b["updates"]
+                elif resource != "controller":
+                    # Resource metadata holds wall-clock recording times and revisions.
+                    a.pop("resource", None)
+                    b.pop("resource", None)
                 equal(a, b, filename)
                 checks.append(filename)
     (root / "equivalence.json").write_text(
@@ -621,11 +692,11 @@ def compare(args):
             )
 
 
-def summary(args):
-    """Median timings of one measured build, for a baseline without a second arm."""
+def summary(http):
+    """Median timings of one measured build, for a baseline without a second arm.
+    Writes summary.csv next to the requests and returns its rows."""
     rows = [
-        json.loads(line)
-        for line in (args.http / "requests.jsonl").read_text().splitlines()
+        json.loads(line) for line in (http / "requests.jsonl").read_text().splitlines()
     ]
     groups = {}
     for r in rows:
@@ -648,10 +719,14 @@ def summary(args):
             if (r["total"], r["active"], r["resource"]) == (total, active, resource)
         )
         table.append(row)
-    with (args.http / "summary.csv").open("w") as f:
+    with (http / "summary.csv").open("w") as f:
         w = csv.DictWriter(f, fieldnames=list(table[0]), lineterminator="\n")
         w.writeheader()
         w.writerows(table)
+    return table
+
+
+def print_summary(table):
     print("children/active resource            cold ms   warm ms changed ms     bytes")
     for r in table:
         cells = " ".join(
@@ -661,6 +736,102 @@ def summary(args):
         print(
             f"{r['total']:>5}/{r['active']:<5} {r['resource']:24} {cells} {r['bytes']:9.0f}"
         )
+
+
+def milliseconds(value):
+    if value is None:
+        return "—"
+    return f"{value:,.0f}" if value >= 10 else f"{value:.1f}"
+
+
+def size(value):
+    if value >= 1e6:
+        return f"{value / 1e6:.1f} MB"
+    return f"{value / 1e3:.0f} kB" if value >= 1e3 else f"{value:.0f} B"
+
+
+def markdown(table, seeded, repeats):
+    """The baseline's campaign table, one per case."""
+    labels = [
+        ("Controller tick", ["controller"]),
+        ("Overview 30 s / 300 s / all", ["overview_30", "overview_300", "overview_all"]),
+        ("Diagnostics", ["diagnostics"]),
+        ("Result and child table", ["result_and_child_table"]),
+        ("Observables", ["observables"]),
+        ("Child catalog", ["child_catalog"]),
+    ]
+    rows = {(r["total"], r["active"], r["resource"]): r for r in table}
+    lines = []
+    for total, active in dict.fromkeys((r["total"], r["active"]) for r in table):
+        lines += [
+            f"{total:,} children, {active} active (unchanged and changed: medians of "
+            f"{repeats}):",
+            "",
+            "| Resource | Cold (ms) | Unchanged (ms) | After a change (ms) | Response |",
+            "| --- | --- | --- | --- | --- |",
+        ]
+        for label, resources in labels:
+            measured = [rows[total, active, r] for r in resources]
+            cells = [
+                " / ".join(milliseconds(r[phase + "_ms"]) for r in measured)
+                for phase in ["cold", "warm", "changed"]
+            ]
+            sizes = list(dict.fromkeys(size(r["bytes"]) for r in measured))
+            response = "—" if resources == ["controller"] else " / ".join(sizes)
+            lines.append(f"| {label} | {' | '.join(cells)} | {response} |")
+        lines.append("")
+    seconds = seeded["seconds"]
+    took = f"{seconds / 60:.1f} min" if seconds >= 120 else f"{seconds:.0f} s"
+    lines.append(f"Seeding the fixture ({seeded['children']:,} children) took {took}.")
+    return "\n".join(lines) + "\n"
+
+
+def run(ctx):
+    """Smoke: one 2-child campaign, one repeat. Baseline: 1,000 children with 2
+    and with 8 active, three unchanged and three changed repeats."""
+    cases, repeats = ([(2, 1)], 1) if ctx.smoke else ([(1000, 2), (1000, 8)], 3)
+    for name in ["campaign_fixture", "campaign_publish", "campaign_tick"]:
+        ctx.example(name)
+    seeded = measure_build(
+        ctx.binary,
+        ctx.examples,
+        ctx.output,
+        cases,
+        repeats,
+        "current",
+        ctx.cpus,
+        ctx.port_offset,
+        budget=900 if ctx.smoke else 4 * 3600,
+    )
+    rows = [
+        json.loads(line)
+        for line in (ctx.output / "http/requests.jsonl").read_text().splitlines()
+    ]
+    errors = refreshes(rows)
+    if errors:
+        raise RuntimeError("campaign reduction cache: " + "; ".join(errors))
+    table = summary(ctx.output / "http")
+    cases_summary = {}
+    for r in table:
+        cases_summary.setdefault(f"{r['total']}:{r['active']}", {})[r["resource"]] = {
+            k: r[k] for k in ["cold_ms", "warm_ms", "changed_ms", "bytes"]
+        }
+    return dict(
+        summary=dict(
+            children=seeded["children"],
+            seed_seconds=seeded["seconds"],
+            repeats=repeats,
+            cases=cases_summary,
+        ),
+        markdown=markdown(table, seeded, repeats),
+        files=[
+            "seed.json",
+            "fixture/fixture.json",
+            "http/requests.jsonl",
+            "http/summary.csv",
+            "cleanup.json",
+        ],
+    )
 
 
 def child_counts(value):
@@ -675,134 +846,56 @@ def child_counts(value):
         ) from exc
 
 
-def serve(args):
-    """Run only an owned API process, with no real workers or controller loop."""
-    private(args.database)
-    root = args.output.resolve()
-    root.mkdir(parents=True, exist_ok=False)
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", args.port))
-        port = sock.getsockname()[1]
-    config = root / "instance.toml"
-    config.write_text(f"""name="campaign-benchmark"
-externally_managed=true
-[paths]
-state_dir="control"
-log_dir="logs"
-temp_dir="tmp"
-template_dir={json.dumps(str(Path("resources/templates").resolve()))}
-resource_roots=[]
-[database]
-mode="external"
-url={json.dumps(args.database)}
-[server]
-api_port={port}
-allow_local_node_spawn=false
-""")
-
-    def interrupted(_signal, _frame):
-        raise KeyboardInterrupt()
-
-    previous = signal.signal(signal.SIGTERM, interrupted)
-    proc = None
-    try:
-        with (root / "server.log").open("w") as log:
-            proc = subprocess.Popen(
-                [
-                    str(args.binary.resolve()),
-                    "--instance",
-                    str(config),
-                    "--allow-local-processes",
-                    "start",
-                    "server",
-                    "--foreground",
-                    "--api-only",
-                ],
-                env=dict(
-                    os.environ,
-                    TOKIO_WORKER_THREADS=os.environ.get("TOKIO_WORKER_THREADS", "4"),
-                ),
-                stdout=log,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-            )
-            info = dict(
-                pid=proc.pid, url=f"http://127.0.0.1:{port}", config=str(config)
-            )
-            for _ in range(300):
-                if proc.poll() is not None:
-                    raise RuntimeError(f"API exited; inspect {root / 'server.log'}")
-                try:
-                    with urllib.request.urlopen(
-                        info["url"] + "/api/health", timeout=1
-                    ) as response:
-                        if response.status == 200:
-                            break
-                except OSError:
-                    time.sleep(0.1)
-            else:
-                raise TimeoutError("API startup timed out")
-            (root / "server.json").write_text(json.dumps(info, indent=2) + "\n")
-            print(json.dumps(info), flush=True)
-            code = proc.wait()
-            if code:
-                raise RuntimeError(f"API exited with status {code}")
-    except KeyboardInterrupt:
-        pass
-    finally:
-        # Fixtures contain leased placeholder nodes, not processes that can drain.
-        # Reap this exact owned API; leave the external test database to its owner.
-        if proc is not None and proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=5)
-        signal.signal(signal.SIGTERM, previous)
-        (root / "cleanup.json").write_text(
-            json.dumps({"api_stopped": proc is None or proc.poll() is not None}) + "\n"
-        )
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
-    publisher = "campaign_publish executable (writes through the store paths)"
-    p = sub.add_parser("seed")
-    p.add_argument("--database", required=True)
-    p.add_argument("--prototype", type=Path, required=True)
-    p.add_argument("--publisher", type=Path, required=True, help=publisher)
-    p.add_argument("--output", type=Path, required=True)
-    p.add_argument("--recorded-end")
-    p.add_argument("--cases", nargs="+", type=child_counts, default=CASES)
-    p = sub.add_parser("measure")
-    p.add_argument("--database", required=True)
-    p.add_argument("--url", required=True)
-    p.add_argument("--arm", required=True)
-    p.add_argument("--fixture", type=Path, required=True)
-    p.add_argument("--output", type=Path, required=True)
-    p.add_argument("--publisher", type=Path, required=True, help=publisher)
+    p = sub.add_parser("run", help="seed and measure one build")
+    p.add_argument("--binary", type=Path, required=True, help="gammaboard; gb next to it")
     p.add_argument(
-        "--controller", type=Path, required=True, help="campaign_tick executable"
+        "--examples",
+        type=Path,
+        required=True,
+        help="directory with campaign_fixture, campaign_publish and campaign_tick",
     )
+    p.add_argument("--output", type=Path, required=True, help="new directory")
+    p.add_argument("--arm", default="current")
+    p.add_argument("--cases", nargs="+", type=child_counts, default=CASES)
     p.add_argument("--repeats", type=int, default=3)
+    p.add_argument(
+        "--cpus",
+        type=int,
+        nargs="+",
+        default=common.physical_cpus()[:8],
+        help="API/PostgreSQL get the first four, the clients the next four",
+    )
+    p.add_argument(
+        "--port-offset", type=int, default=170, help="API 4000+, PostgreSQL 5400+"
+    )
     p = sub.add_parser("compare")
     p.add_argument("--root", type=Path, required=True)
     p = sub.add_parser("summary")
     p.add_argument(
-        "--http", type=Path, required=True, help="a measure --output directory"
+        "--http", type=Path, required=True, help="a run's http directory"
     )
-    p = sub.add_parser("serve")
-    p.add_argument("--database", required=True)
-    p.add_argument("--binary", type=Path, required=True)
-    p.add_argument("--output", type=Path, required=True)
-    p.add_argument("--port", type=int, default=0)
     args = parser.parse_args()
-    commands = dict(
-        seed=seed, measure=measure, compare=compare, summary=summary, serve=serve
-    )
-    commands[args.command](args)
+    if args.command == "run":
+        if args.output.exists():
+            raise SystemExit(f"{args.output} exists; measure into a new directory")
+        measure_build(
+            args.binary.resolve(),
+            args.examples.resolve(),
+            args.output.resolve(),
+            args.cases,
+            args.repeats,
+            args.arm,
+            args.cpus,
+            args.port_offset,
+        )
+        print_summary(summary(args.output.resolve() / "http"))
+    elif args.command == "compare":
+        compare(args.root)
+    else:
+        print_summary(summary(args.http))
 
 
 if __name__ == "__main__":

@@ -146,8 +146,8 @@ async fn bounded_task_history_preserves_totals_windows_and_checkpoint_recovery()
             assert!(
                 (crate::performance::series::rate(&view.selected[1]).unwrap() - rate).abs() < 1e-9
             );
-            for role in 0..2 {
-                let busy = crate::performance::series::busy(&view.selected[role]);
+            for selected in &view.selected {
+                let busy = crate::performance::series::busy(selected);
                 assert!(
                     (busy[0].unwrap() - 50.).abs() < 1e-9 && (busy[1].unwrap() - 20.).abs() < 1e-9
                 );

@@ -437,6 +437,74 @@ fn independent_instances_and_additive_worker_launches() {
 }
 
 #[test]
+#[ignore = "owns a disposable service and PostgreSQL; registers a worker with no process behind it"]
+fn unresponsive_worker_blocks_stop_until_evicted() {
+    let instance = Instance::new();
+    let raw = fs::read_to_string(&instance.config).unwrap();
+    fs::write(
+        &instance.config,
+        raw.replace(
+            "sampler_drain_timeout_seconds = 20",
+            "sampler_drain_timeout_seconds = 2",
+        )
+        .replace(
+            "node_stop_timeout_seconds = 10",
+            "node_stop_timeout_seconds = 1",
+        ),
+    )
+    .unwrap();
+    instance.ok(&["--allow-local-processes", "start"]);
+    let created = instance.ok(&[
+        "run",
+        "create",
+        instance.card("stuck", 100).to_str().unwrap(),
+    ]);
+    let run = created["created"]["run_id"].as_i64().unwrap() as i32;
+    // A sampler that holds a live lease but never acts on shutdown.
+    let url = instance.receipt()["configuration"]["runtime"]["database"]["url"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let pool = sqlx::PgPool::connect(&url).await.unwrap();
+        sqlx::query("INSERT INTO nodes(name,uuid,lease_expires_at,active_run_id,active_role,capabilities) VALUES('stuck','stuck-uuid',now()+interval '1 day',$1,'sampler_aggregator','{}')")
+            .bind(run)
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+    });
+    let refused = instance.output(&["stop"]);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("stuck"));
+    let status = instance.ok(&["status"]);
+    assert_eq!(status["stop_result"]["phase"], "worker_timeout");
+    assert_eq!(
+        status["stop_result"]["unresponsive_workers"][0]["name"],
+        "stuck"
+    );
+    // Halfway through shutting down, the instance admits no new work.
+    assert_eq!(status["draining"], true);
+    assert!(
+        !instance
+            .output(&[
+                "run",
+                "create",
+                instance.card("fenced", 100).to_str().unwrap()
+            ])
+            .status
+            .success()
+    );
+    let stopped = instance.ok(&["stop", "--evict-unresponsive"]);
+    assert_eq!(stopped["stop_result"]["phase"], "ready_to_exit");
+    assert_eq!(
+        stopped["stop_result"]["evicted_workers"][0]["name"],
+        "stuck"
+    );
+    instance.wait_stopped();
+}
+
+#[test]
 #[ignore = "starts an externally managed service and simulates scheduler cleanup"]
 fn external_gate_and_cleanup_handshake() {
     let instance = Instance::new();

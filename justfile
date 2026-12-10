@@ -14,10 +14,6 @@ process-rust-evaluator-sif:
 prepare-gammaloop *args:
     cargo run --locked --example prepare_gammaloop -- "$@"
 
-# Separate 1D path experiment; the dashboard examples use a 2D surface.
-stratification-ab *args:
-    cargo run --locked --profile dev-optim --no-default-features --features symbolica --example stratification_ab -- {{args}}
-
 # One CLI: measure and immediately produce separate plots and local reports.
 benchmark *args:
     python3 -m benchmarks {{args}}

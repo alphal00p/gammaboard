@@ -12,9 +12,9 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from benchmarks import common
-from benchmarks.gammaloop_ab import inline
+from benchmarks.common import histograms, inline
 from benchmarks.synthetic import suite
-from benchmarks.synthetic.guided import describe_trace
+from benchmarks.synthetic.trace_report import describe_trace
 from benchmarks.synthetic.verify import layouts, MOMENTS, BIN_MOMENTS
 
 
@@ -25,7 +25,7 @@ def moments(bundle):
     for component in output.get("estimate", output)["components"]:
         for field in MOMENTS:
             result[f"component/{component['name']}/{field}"] = component["state"][field]
-    for name, histogram in output.get("bundle", {}).get("histograms", {}).items():
+    for name, histogram in histograms(output).items():
         result[f"histogram/{name}/count"] = histogram["sample_count"]
         bins = [(str(i), b) for i, b in enumerate(histogram["bins"])]
         bins += [
@@ -308,6 +308,27 @@ sampler = {{ config = {inline(sampler)} }}
     return text
 
 
+def annotate(row, directory, case, fixture):
+    """Add what `validate` and `report` read beyond `suite.run_case`'s measurement."""
+    if fixture:
+        row["stream_sha256"] = fixture["stream_sha256"]
+        row["reference"] = {
+            "sum": fixture["reference_sum"],
+            "source_samples": fixture["source_samples"],
+            "component": fixture["components"][0],
+        }
+    if case.trace:
+        row["allocation"] = describe_trace(directory, case)
+        policies = Counter()
+        for file in (directory / "trace").glob("*.jsonl"):
+            for line in file.read_text().splitlines():
+                e = json.loads(line)
+                if e.get("name", "").startswith("schedule_"):
+                    policies[e["name"]] += 1
+        row["policies"] = dict(policies)
+    return row
+
+
 def scientific_check(bundle, case):
     task = next(t for t in bundle["tasks"] if t["name"] == "measure")
     if task["state"] != "completed" or task["samples"] != case.samples:
@@ -319,12 +340,12 @@ def scientific_check(bundle, case):
             raise ValueError("component sample count differs")
     if not all(math.isfinite(v) for v in moments(bundle).values()):
         raise ValueError("non-finite scientific output")
-    histograms = output.get("bundle", {}).get("histograms", {})
-    if (case.payload == "values") != (not histograms):
+    observed = histograms(output)
+    if (case.payload == "values") != (not observed):
         raise ValueError("incorrect observable coverage")
-    if any(h["sample_count"] != case.samples for h in histograms.values()):
+    if any(h["sample_count"] != case.samples for h in observed.values()):
         raise ValueError("incomplete observable output")
-    return {"valid": True, "histograms": len(histograms)}
+    return {"valid": True, "histograms": len(observed)}
 
 
 def validate(output, allow_incomplete=False, cache=None):
@@ -354,7 +375,7 @@ def validate(output, allow_incomplete=False, cache=None):
             if (
                 not cleanup["clean"]
                 or cleanup["errors"]
-                or Path(cleanup["runtime_directory"]).exists()
+                or cleanup["retained"]
             ):
                 raise ValueError(f"unclean trial {path}")
             bundle = json.loads((path.parent / "results.json").read_text())
@@ -543,7 +564,6 @@ def main():
             for p in [
                 Path(common.__file__),
                 Path(suite.__file__),
-                Path(__file__).with_name("guided.py"),
                 Path(__file__).with_name("trace_report.py"),
                 Path(__file__).with_name("verify.py"),
                 Path(__file__).with_name("process_usage.py"),
@@ -587,13 +607,7 @@ def main():
             continue
         version_name, policy = arm_policy(arm)
         version = versions[version_name]
-        for key in [
-            "GAMMABOARD_BENCH_GUIDED_FACTOR",
-            "GAMMABOARD_BENCH_GUIDED_MIN_PERCENT",
-            "GAMMABOARD_BENCH_NO_TRAINING_PREFETCH",
-            "GAMMABOARD_PIPELINE_TRACE_DIR",
-        ]:
-            os.environ.pop(key, None)
+        os.environ.pop("GAMMABOARD_PIPELINE_TRACE_DIR", None)
         if case.trace:
             os.environ["GAMMABOARD_PIPELINE_TRACE_DIR"] = str(directory / "trace")
         os.environ["GAMMABOARD_MIGRATIONS_DIR"] = version["migrations"]
@@ -624,22 +638,7 @@ def main():
             binary_sha256=version["binary_sha256"],
             fixture=spec["fixture"],
         )
-        if fixture:
-            row["stream_sha256"] = fixture["stream_sha256"]
-            row["reference"] = {
-                "sum": fixture["reference_sum"],
-                "source_samples": fixture["source_samples"],
-                "component": fixture["components"][0],
-            }
-        if case.trace:
-            row["allocation"] = describe_trace(directory, case)
-            policies = Counter()
-            for file in (directory / "trace").glob("*.jsonl"):
-                for line in file.read_text().splitlines():
-                    e = json.loads(line)
-                    if e.get("name", "").startswith("schedule_"):
-                        policies[e["name"]] += 1
-            row["policies"] = dict(policies)
+        annotate(row, directory, case, fixture)
         row["finalized"] = True
         common.write_json(directory / "measurement.json", row)
         report(output)

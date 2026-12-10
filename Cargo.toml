@@ -10,7 +10,6 @@ autoexamples = false
 description = "Distributed numerical integration control plane and dashboard"
 license = "MIT"
 repository = "https://github.com/alphal00p/gammaboard"
-homepage = "https://github.com/alphal00p/gammaboard"
 readme = "README.md"
 keywords = ["integration", "monte-carlo", "distributed", "scientific"]
 categories = ["science", "command-line-utilities"]
@@ -26,7 +25,6 @@ include = [
     "/tools/launch.sh",
     "/tools/frontend.py",
     "/crates/gb/**",
-    "/benchmarks/stratification/main.rs",
     "/benchmarks/gammaloop_transport/**",
     "/benchmarks/hepkit/**",
     "/benchmarks/synthetic/**",
@@ -146,11 +144,6 @@ required-features = ["gammaloop"]
 [[example]]
 name = "hepkit_covariance"
 path = "benchmarks/hepkit/covariance.rs"
-required-features = ["symbolica"]
-
-[[example]]
-name = "stratification_ab"
-path = "benchmarks/stratification/main.rs"
 required-features = ["symbolica"]
 
 [[test]]
