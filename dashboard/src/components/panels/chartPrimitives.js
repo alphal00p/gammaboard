@@ -20,6 +20,58 @@ export const baseAxisLabel = {
   formatter: formatAxisValue,
 };
 
+export const BAND_FILL = "rgba(124,138,150,0.22)";
+
+/** A `#rrggbb` colour at `alpha`; other notations fall back to the neutral band. */
+export const translucent = (color, alpha) => {
+  const match = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(String(color || ""));
+  if (!match) return BAND_FILL;
+  const [r, g, b] = match.slice(1).map((hex) => parseInt(hex, 16));
+  return `rgba(${r},${g},${b},${alpha})`;
+};
+
+/**
+ * Quadrilaterals between consecutive points' [y_min, y_max]. Points without
+ * finite bounds, and `break_before` discontinuities, leave gaps in the band.
+ */
+export const buildBandSegments = (points) => {
+  const segments = [];
+  for (let index = 1; index < points.length; index += 1) {
+    const left = points[index - 1];
+    const right = points[index];
+    if (right?.break_before) continue;
+    if (left?.y_min == null || left?.y_max == null || right?.y_min == null || right?.y_max == null) continue;
+    const segment = [left.x, left.y_min, left.y_max, right.x, right.y_min, right.y_max].map(Number);
+    const [, yMin1, yMax1, , yMin2, yMax2] = segment;
+    if (!segment.every(Number.isFinite) || yMax1 < yMin1 || yMax2 < yMin2) continue;
+    segments.push(segment);
+  }
+  return segments;
+};
+
+export const buildBandSeries = ({ name, data, fill = BAND_FILL }) => ({
+  name,
+  type: "custom",
+  // A long-lived history can exceed ECharts' 3,000-item threshold.
+  // Draw the band with the line, rather than 400 segments/frame.
+  progressive: 0,
+  data,
+  clip: true,
+  silent: true,
+  z: 1,
+  tooltip: { show: false },
+  renderItem: (params, api) => {
+    const corners = [[0, 1], [0, 2], [3, 5], [3, 4]].map(([x, y]) =>
+      api.coord([Number(api.value(x)), Number(api.value(y))]));
+    if (corners.some((point) => !Number.isFinite(point?.[0]) || !Number.isFinite(point?.[1]))) return null;
+    return {
+      type: "polygon",
+      shape: { points: corners },
+      style: api.style({ fill, stroke: "none" }),
+    };
+  },
+});
+
 export const buildErrorBarSeries = ({ name = "error", data, color = "#7c8a96", capPx = 4 }) => ({
   type: "custom",
   name,

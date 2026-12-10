@@ -22,13 +22,14 @@ worker interpreter. `CARGO_TARGET_DIR` is honored. `just benchmark` is shorthand
 | Question | Entry point | Recorded comparison |
 | --- | --- | --- |
 | Training barriers, uniform/guided scheduling and transport costs | [Consolidated synthetic/physics suite](../benchmarks/synthetic/README.md#consolidated-fixed-work-comparison) | [Automatic scheduling](benchmarks/automatic-scheduling-20261205.md) |
-| Dashboard initial loads, unchanged reloads and new publications | [Dashboard fixture and campaign scaling guide](../benchmarks/dashboard/README.md) | [Task performance](task-performance-measurements.md), [campaign scaling](campaign-incremental-resources.md) |
+| Campaign controller and dashboard reads versus number of children | [Campaign dashboard reproduction](../benchmarks/dashboard/README.md) | [Baseline](baseline.md), [campaign scaling](campaign-incremental-resources.md) |
+| Worker database bytes and how much of them the traffic meter sees | [Database traffic proxies](../benchmarks/db_traffic/README.md) | [Baseline](baseline.md) |
 | Native/process evaluator correctness without a database | [Synthetic evaluator kit](../benchmarks/synthetic/README.md#check-without-a-database) | Tests run in CI |
-| GammaLoop metadata, FeynKit observables and result pipelines | [Migration suite](../benchmarks/hepkit/README.md) | [Design and measurement boundaries](benchmarks/hepkit-observables-plan.md) |
+| GammaLoop metadata, FeynKit observables and result pipelines | [Paired GammaLoop pipeline suite](../benchmarks/hepkit/README.md) | [Baseline](baseline.md) (protocol-3 figures, carried over) |
 
-The [benchmark index](benchmarks/README.md) distinguishes these from historical
-experiments. Recorded numbers are tied to their source/fixture hashes; they are
-not claims about whatever `main` happens to contain today.
+[The baseline](baseline.md) separates numbers measured on the current build from
+ones carried over from earlier commits. Recorded numbers are tied to their
+source/fixture hashes; they are not claims about whatever `main` contains today.
 
 ## Choose a measurement
 
@@ -135,9 +136,14 @@ transport cap and **262,144** generation cap, then remeasure the intended worklo
 Compare matching CPU allocations, batch/generation settings, and cache conditions;
 protocol or isolated I/O improvements alone do not establish end-to-end gains.
 
-[Saved measurements and plots](benchmarks/) retain their original settings and
-source provenance. Use current runs to assess current code. Benchmark definitions
-live in [benchmarks/](../benchmarks/) and [src/benchmark/](../src/benchmark/).
+[Saved measurements](benchmarks/README.md) keep their original settings and
+source provenance; use current runs to judge current code. The Python harnesses
+live in [benchmarks/](../benchmarks/). [src/benchmark/](../src/benchmark/) is the
+Rust side: the I/O, protocol and amortization measurements behind
+`gammaboard benchmark`, the GammaLoop pipeline kit that the
+[paired suite](../benchmarks/hepkit/README.md) builds on, and `record_performance`,
+which the campaign fixture uses to publish worker reports through the production
+path.
 
 Use `--keep-instance /absolute/path` to retain stopped benchmark deployments for
 later dashboard inspection. Each case writes `retained-instance.json` with its

@@ -1,4 +1,0 @@
-{
-  "reason": "Legacy unit snapshots omit empty flow-bin bounds; derive missing continuous flow limits from the already-compared enclosing histogram. Explicit boundaries, counts and moments remain checked. No tolerances changed.",
-  "time": 1796640953.365445
-}

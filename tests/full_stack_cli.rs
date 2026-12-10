@@ -53,6 +53,12 @@ mod search;
 #[path = "e2e/adapters.rs"]
 mod adapters;
 
+#[path = "e2e/python_workers.rs"]
+mod python_workers;
+
+#[path = "e2e/pdf_images.rs"]
+mod pdf_images;
+
 #[path = "e2e/contracts.rs"]
 mod contracts;
 

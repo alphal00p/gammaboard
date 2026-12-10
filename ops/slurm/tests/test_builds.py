@@ -11,10 +11,10 @@ import sys
 
 import pytest
 
-from test_ubelix import ROOT, FakeSlurm, configure, create_manifest, control
+from test_ubelix import ROOT, FakeSlurm, configure, create_manifest, control, write_helper
 import slurm as u
 from gbops import builds, settings
-from gbops.deployment import Deployments, toml_dump
+from gbops.deployment import Deployments
 from gbops.slurm import Job, SchedulerError
 
 
@@ -65,8 +65,9 @@ def checkout(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "OPS_ROOT", ops)
     monkeypatch.setattr(settings, "CONFIG_PATH", None)
     monkeypatch.delenv("GAMMABOARD_SLURM_CONFIG", raising=False)
+    workspace.mkdir()
     settings.config_path().parent.mkdir()
-    settings.config_path().write_text(toml_dump({"workspace_root": str(workspace)}))
+    write_helper(workspace)
     bindir = tmp_path / "bin"
     bindir.mkdir()
     (bindir / "python3").symlink_to(sys.executable)
@@ -224,7 +225,7 @@ def test_build_replaces_fixed_image_and_failed_smoke_preserves_it(checkout):
     assert set(info["prepared_images"]) == {"builder", "runtime"}
     assert (Path(info["build_directory"]) / "timings.tsv").is_file()
     # The normal deployment automatically uses the replacement.
-    assert Deployments(workspace, 0).image()["source_revision"] == revision
+    assert Deployments(workspace).image()["source_revision"] == revision
 
 
 def test_queued_build_is_independent_of_checkout_and_local_settings(checkout):
@@ -307,7 +308,7 @@ def test_dirty_source_rejected_before_submission(checkout, change):
     assert not scheduler.submissions
 
 
-def test_build_and_deployment_exclude_each_other_across_offsets(checkout, monkeypatch):
+def test_build_and_deployment_exclude_each_other(checkout, monkeypatch):
     _, workspace, env = checkout
     scheduler = FakeSlurm()
     record = submit(workspace, scheduler)
@@ -317,16 +318,16 @@ def test_build_and_deployment_exclude_each_other_across_offsets(checkout, monkey
         with pytest.raises(RuntimeError, match="queued/running build"):
             submit(workspace, scheduler)
         with pytest.raises(RuntimeError, match="queued/running build"):
-            u.up(u.parser().parse_args(["up", "--port-offset", "10"]), scheduler)
+            u.up(u.parser().parse_args(["up"]), scheduler)
     result, _ = execute(workspace, record, env, scheduler)
     assert result.returncode == 0, result.stderr
-    manifest = create_manifest(workspace, 10)
+    manifest = create_manifest(workspace)
     for state in ("PENDING", "RUNNING"):
         control(manifest, scheduler, state)
         with pytest.raises(RuntimeError, match="run down"):
             submit(workspace, scheduler)
     monkeypatch.setattr(u, "wait_ready", lambda *_: ("compute-a", None))
-    u.down(u.parser().parse_args(["down", "--force", "--port-offset", "10"]), scheduler)
+    u.down(u.parser().parse_args(["down", "--force"]), scheduler)
     assert submit(workspace, scheduler)["state"] == "submitted"
 
 
@@ -371,11 +372,11 @@ def test_generic_runtime_uses_frozen_definition_and_never_overwrites(checkout):
 
 def test_local_config_is_relative_to_helper_not_cwd_or_environment(checkout, monkeypatch, tmp_path):
     _, workspace, _ = checkout
-    configure(workspace_root="../state", cluster={"control": {"mem_per_cpu": "8G"}})
+    configure(workspace_root="../state", control={"mem_per_cpu": "8G"})
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("GAMMABOARD_WORKSPACE_ROOT", str(tmp_path / "ignored"))
     assert settings.workspace_root() == workspace
-    profile = Deployments(workspace, 0).configuration(False, 8080)["profiles"]["control"]
+    profile = Deployments(workspace).configuration()["profiles"]["control"]
     assert profile["mem_per_cpu"] == "8G" and "mem" not in profile
     settings.config_path().unlink()
     with pytest.raises(ValueError, match="--config"):
@@ -437,8 +438,6 @@ def test_compilation_cache_survives_revision_paths_and_cpu_changes(checkout, tmp
 def test_native_helpers_and_provider_dependencies_are_packaged_separately(tmp_path):
     definition = render_definition(ROOT, tmp_path / "board")
     assert "--example prepare_gammaloop" in definition
-    assert "--example prepare_gammaloop_custom" not in definition
-    assert "ln -s prepare-gammaloop /usr/local/bin/prepare-gammaloop-custom" in definition
     assert "python3-numpy" not in definition
     runtime = (tmp_path / "board/runtime-base.def").read_text()
     pin = json.loads((ROOT / "jobs/form.lock.json").read_text())
@@ -511,7 +510,6 @@ def test_real_cargo_reuses_dependencies_but_updates_revision(tmp_path):
         assert command([str(output / "gammaboard")]).stdout.strip() == revision + ":42"
         assert (output / "gb").is_file()
         assert (output / "prepare_gammaloop").is_file()
-        assert not (output / "prepare_gammaloop_custom").exists()
 
     build("a" * 40, "first")
     dependency = next((tmp_path / "compiled").glob("**/target/release/deps/libcache_dep-*.rlib"))

@@ -13,10 +13,9 @@ pub(super) async fn load(
         .await
         .map_err(crate::core::StoreError::from)?
         .ok_or_else(|| ApiError::NotFound("campaign task not found".into()))?;
-    let mirror =
-        super::super::resources::performance::campaign_mirror(store, &settings, range).await?;
-    let settings = &mirror.settings;
-    let recorded = &mirror.totals;
+    let view = super::super::resources::performance::campaign_view(store, task, range).await?;
+    let settings = &settings;
+    let recorded = &view.counters;
     // Current fleet work is bounded by assigned workers, not inactive children.
     let mut raw:Value=sqlx::query_scalar(r#"
         WITH fleet AS (
@@ -35,23 +34,19 @@ pub(super) async fn load(
             'rss',sum(rss_bytes) FILTER(WHERE matched AND created_at BETWEEN now()-interval '10 seconds' AND now() AND rss_bytes>=0),
             'memory_reports',count(*) FILTER(WHERE matched AND created_at BETWEEN now()-interval '10 seconds' AND now() AND rss_bytes>=0)) FROM fleet
     "#).bind(task).fetch_one(store.pool()).await.map_err(crate::core::StoreError::from)?;
-    raw["children_total"] = json!(recorded.children);
+    raw["children_total"] = recorded["children"].clone();
     raw["children_defined"] = json!(settings.defined_children);
-    raw["children_failed"] = json!(recorded.failed);
-    raw["children_completed"] = json!(recorded.completed);
-    raw["samples"] = json!(recorded.samples);
-    raw["publishing_samples"] = json!(recorded.publishing_samples);
-    raw["nonpublishing_samples"] = json!(recorded.nonpublishing_samples);
-    raw["core_hours"] = json!(recorded.cpu_seconds / 3600.);
-    raw["publishing_core_hours"] = json!(recorded.publishing_cpu_seconds / 3600.);
-    let m = &mirror.selected;
+    raw["children_failed"] = recorded["failed"].clone();
+    raw["children_completed"] = recorded["completed"].clone();
+    raw["samples"] = recorded["samples"].clone();
+    raw["publishing_samples"] = recorded["publishing_samples"].clone();
+    raw["nonpublishing_samples"] = recorded["nonpublishing_samples"].clone();
+    raw["core_hours"] = json!(recorded["cpu"].as_f64().unwrap_or(0.) / 3600.);
+    raw["publishing_core_hours"] = json!(recorded["publishing_cpu"].as_f64().unwrap_or(0.) / 3600.);
+    let m = &view.selected;
     let live = raw["evaluators"].as_i64().unwrap_or(0) + raw["samplers"].as_i64().unwrap_or(0);
-    let totals = recorded.measurement(
-        recorded
-            .first
-            .zip(recorded.last)
-            .map(|(a, b)| [a, b.max(a + 1)]),
-    );
+    let totals = &view.totals;
+    let children = recorded["children"].as_u64().unwrap_or(0);
     let total = raw["children_total"]
         .as_i64()
         .unwrap_or(0)
@@ -59,12 +54,12 @@ pub(super) async fn load(
     let active = raw["children_active"].as_i64().unwrap_or(0);
     let failed = raw["children_failed"].as_i64().unwrap_or(0);
     let completed = raw["children_completed"].as_i64().unwrap_or(0);
-    let end = recorded.last;
+    let end = view.bounds.map(|b| b[1]);
     let resource = json!({"kind":"performance","version":super::super::resources::VERSION,
         "scope":{"kind":"task","run_id":run,"task_id":task.to_string()},
-        "revision":super::super::resources::revision(&(&mirror.revision,range.window_seconds,range.start_ms,range.end_ms,&range.node_name,settings.defined_children,&settings.state,&raw)),
-        "recorded_until_ms":end,"sources":recorded.children,"published_sources":recorded.reporting_children,
-        "refreshed_children":mirror.refreshed,"resolution_ms":mirror.resolution,"selection":mirror.selection});
+        "revision":super::super::resources::revision(&(&view.revision,range.window_seconds,range.start_ms,range.end_ms,&range.node_name,settings.defined_children,&settings.state,&raw)),
+        "recorded_until_ms":end,"sources":children,"published_sources":recorded["reporting"],
+        "resolution_ms":view.resolution,"selection":view.selection});
     let poll_after_ms = (["active", "pending"].contains(&settings.state.as_str()) || live > 0)
         .then_some(super::super::resources::polling::PERFORMANCE_MS);
     if range.if_revision.as_deref() == resource["revision"].as_str() {
@@ -73,38 +68,6 @@ pub(super) async fn load(
     let mut result = response(
         format!("campaign:{run}:{task}:overview"),
         vec![
-            (
-                "Database payload traffic",
-                performance_panels::database_traffic_panel(&m["database_traffic"]),
-            ),
-            (
-                "Current resources",
-                key_value_panel(
-                    "performance_overview",
-                    vec![
-                        key_value(
-                            "live_workers",
-                            "Live evaluators / samplers",
-                            format!("{} / {}", raw["evaluators"], raw["samplers"]),
-                        ),
-                        key_value(
-                            "coverage",
-                            "Fresh reports / live workers",
-                            format!("{} / {live}", raw["fresh"]),
-                        ),
-                        key_value(
-                            "rss",
-                            "Current GammaBoard RSS (excludes Python/GPU)",
-                            raw["rss"].as_i64().map(format_bytes_human),
-                        ),
-                        key_value(
-                            "memory_coverage",
-                            "Memory reports / live workers",
-                            format!("{} / {live}", raw["memory_reports"]),
-                        ),
-                    ],
-                ),
-            ),
             (
                 "Activity — selected interval",
                 key_value_panel(
@@ -148,8 +111,40 @@ pub(super) async fn load(
                         ],
                     ],
                     Some(
-                        json!({"description":"Includes all child reports overlapping this common interval, including recently stopped children. Activity is weighted by reporting worker-time; missing measurements are unavailable, not zero."}),
+                        json!({"description":"Includes all child reports overlapping this common interval, including stopped children, whose series are folded into the campaign once they finish. Activity is weighted by reporting worker-time; missing measurements are unavailable, not zero."}),
                     ),
+                ),
+            ),
+            (
+                "Database payload traffic",
+                performance_panels::database_traffic_panel(&m["database_traffic"]),
+            ),
+            (
+                "Current resources",
+                key_value_panel(
+                    "performance_overview",
+                    vec![
+                        key_value(
+                            "live_workers",
+                            "Live evaluators / samplers",
+                            format!("{} / {}", raw["evaluators"], raw["samplers"]),
+                        ),
+                        key_value(
+                            "coverage",
+                            "Fresh reports / live workers",
+                            format!("{} / {live}", raw["fresh"]),
+                        ),
+                        key_value(
+                            "rss",
+                            "Current GammaBoard RSS (excludes Python/GPU)",
+                            raw["rss"].as_i64().map(format_bytes_human),
+                        ),
+                        key_value(
+                            "memory_coverage",
+                            "Memory reports / live workers",
+                            format!("{} / {live}", raw["memory_reports"]),
+                        ),
+                    ],
                 ),
             ),
             (
@@ -223,13 +218,13 @@ pub(super) async fn load(
                 key_value_panel(
                     "measurement_window",
                     vec![
-                        key_value("children", "Child runs", recorded.children),
+                        key_value("children", "Child runs", children),
                         key_value(
                             "reporting_children",
                             "Children reporting in selected interval",
                             m["reporting_children"]
                                 .as_u64()
-                                .map(|n| format!("{n} / {}", recorded.children)),
+                                .map(|n| format!("{n} / {children}")),
                         ),
                         key_value(
                             "recorded_until",

@@ -89,7 +89,7 @@ sample sectors; neither sums all sectors at every point:
   variable-length rows and offsets. The exact branch has zero coordinates.
 
 The mixed case therefore has row widths `[2,2,2]` in padded mode and `[1,2,0]` in
-explicit mode. The exact branch is retained even when zero for compatibility.
+explicit mode. The exact branch is retained even when its width is zero.
 All outer sampling weights, including sector probabilities, belong to GammaBoard.
 
 For an existing instance, use the generated run cards or configure:

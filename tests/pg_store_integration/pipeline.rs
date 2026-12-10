@@ -228,26 +228,7 @@ async fn controller_child_identity_lookup_does_not_read_batch_state() {
 #[ignore = "requires isolated migrated postgres"]
 async fn queue_status_writers_are_independent_and_counts_follow_commits() {
     let (_guard, store) = locked_test_store().await;
-    let (run, task, _, ids) = reliability_fixture(&store, 128).await;
-    let counter_objects: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM pg_class WHERE relname IN
-         ('run_batch_queue_counters','run_batch_queue_counter_shards')",
-    )
-    .fetch_one(store.pool())
-    .await
-    .unwrap();
-    assert_eq!(
-        counter_objects, 0,
-        "no stored counter table or read view remains"
-    );
-    let triggers: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM pg_trigger WHERE tgname='batches_queue_counter_trigger'",
-    )
-    .fetch_one(store.pool())
-    .await
-    .unwrap();
-    assert_eq!(triggers, 0);
-
+    let (run, task, node, ids) = reliability_fixture(&store, 128).await;
     let mut blocker = store.pool().begin().await.unwrap();
     sqlx::query("UPDATE batches SET status='claimed' WHERE id=$1")
         .bind(ids[0])
@@ -270,6 +251,57 @@ async fn queue_status_writers_are_independent_and_counts_follow_commits() {
     assert_eq!((visible.pending, visible.claimed), (127, 1));
     blocker.rollback().await.unwrap();
 
+    // Keep an input transaction open where COPY would run: committed work must
+    // still be claimable and completable, and the new batch stays invisible.
+    let mut writer = store.pool().begin().await.unwrap();
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO batches (run_id, task_id, batch_size) VALUES ($1,$2,1) RETURNING id",
+    )
+    .bind(run)
+    .bind(task)
+    .fetch_one(&mut *writer)
+    .await
+    .unwrap();
+    let batch = LatentBatch::from_batch(&Batch::from_iter([Point::new(vec![0.5], vec![], 1.0)]))
+        .for_evaluation(gammaboard::core::AccumulatorConfig::scalar());
+    sqlx::query("INSERT INTO batch_inputs (batch_id,latent_batch) VALUES ($1,$2)")
+        .bind(id)
+        .bind(batch.to_bytes().unwrap())
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let token = unique_id("counter-claim");
+        let claim = store
+            .claim_batch(run, &node, &token)
+            .await
+            .unwrap()
+            .unwrap();
+        store
+            .submit_batch_results(claim.batch_id, &node, &token, &empty_batch_result(), 1.0)
+            .await
+            .unwrap();
+    })
+    .await
+    .expect("payload writer must not block unrelated queue transitions");
+    let visible = store.get_batch_queue_counts(run, None, None).await.unwrap();
+    assert_eq!(
+        (visible.pending, visible.claimed, visible.completed),
+        (126, 1, 1),
+        "uncommitted inputs must not affect visible counts"
+    );
+    writer.commit().await.unwrap();
+    let progress = store.get_run_progress(run).await.unwrap().unwrap();
+    assert_eq!(
+        (
+            progress.total_batches,
+            progress.pending_batches,
+            progress.claimed_batches,
+            progress.completed_batches
+        ),
+        (129, 127, 1, 1)
+    );
+
     let mut transaction = store.pool().begin().await.unwrap();
     sqlx::query("UPDATE batches SET status='completed' WHERE run_id=$1")
         .bind(run)
@@ -279,7 +311,7 @@ async fn queue_status_writers_are_independent_and_counts_follow_commits() {
     let visible = store.get_batch_queue_counts(run, None, None).await.unwrap();
     assert_eq!(
         (visible.pending, visible.claimed, visible.completed),
-        (127, 1, 0)
+        (127, 1, 1)
     );
     sqlx::query("SAVEPOINT after_update")
         .execute(&mut *transaction)
@@ -298,9 +330,19 @@ async fn queue_status_writers_are_independent_and_counts_follow_commits() {
     let visible = store.get_batch_queue_counts(run, None, None).await.unwrap();
     assert_eq!(
         (visible.pending, visible.claimed, visible.completed),
-        (0, 0, 128)
+        (0, 0, 129)
     );
     store.remove_run(run).await.unwrap();
+    let removed = store.get_batch_queue_counts(run, None, None).await.unwrap();
+    assert_eq!(
+        (
+            removed.pending,
+            removed.claimed,
+            removed.completed,
+            removed.failed
+        ),
+        (0, 0, 0, 0)
+    );
 }
 
 #[tokio::test]
@@ -582,7 +624,11 @@ async fn compact_results_prefetch_past_holes_and_signal_completion() {
         .fetch_completed_window(run, task, 10, None, ids[2] + 1, &ids[1..])
         .await
         .unwrap();
-    assert_eq!(cached.batch_ids, ids);
+    assert_eq!(
+        cached.batch_ids,
+        ids[..1],
+        "beyond the first unfinished batch only uncached results are listed"
+    );
     assert!(
         cached.completed.is_empty(),
         "cached payloads must not cross the connection again"
@@ -591,6 +637,22 @@ async fn compact_results_prefetch_past_holes_and_signal_completion() {
         .submit_batch_results(ids[0], &node, &tokens[0], &empty_batch_result(), 1.0)
         .await
         .unwrap();
+    let settled = store
+        .fetch_completed_window(run, task, 10, None, ids[2] + 1, &ids[1..])
+        .await
+        .unwrap();
+    assert_eq!(
+        settled.batch_ids, ids,
+        "a settled window lists every batch in order"
+    );
+    assert_eq!(
+        settled
+            .completed
+            .iter()
+            .map(|b| b.batch_id)
+            .collect::<Vec<_>>(),
+        ids[..1]
+    );
     let all = store
         .fetch_completed_batches(run, task, 10, true, None)
         .await

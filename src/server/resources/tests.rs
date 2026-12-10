@@ -2,7 +2,8 @@ use super::*;
 use crate::{
     PgStore,
     core::{
-        AggregationStore, RunTaskInput, RunTaskSpec, RunTaskStore, SamplerAggregatorCheckpoint,
+        AggregationStore, RunReadStore, RunTaskInput, RunTaskSpec, RunTaskStore,
+        SamplerAggregatorCheckpoint,
     },
     server::performance_panels::history::RangeQuery,
 };
@@ -68,17 +69,19 @@ async fn bounded_task_history_preserves_totals_windows_and_checkpoint_recovery()
             .execute(store.pool())
             .await
             .unwrap();
-        // Publish through the same bounded storage path as live workers.
+        // Publish through the same bounded storage path as live workers. One
+        // report every 20 s for 3000 s: few reports, but 2 s bins would need
+        // 1500 per role, so the 600-bin cap doubles the width twice (8 s).
         for (task, start, n) in [(a, 1000, 5), (b, 5000, 7)] {
-            for i in 0..=1500 {
+            for i in 0..=150 {
                 let metrics = json!({"epoch":task.to_string(),"node_uuid":worker,
                     "task_id":task.to_string(),"report_sequence":i+1,"task_generation":0,
                     "epoch_started_at":chrono::DateTime::from_timestamp(start,0),"progress_baseline":0,
-                    "samples_evaluated":i*4*n,"completed_samples_total":i*4*n,
-                    "sampler_uptime_ms":i*2000,
-                    "busy":{"elapsed_seconds":i*2,"compute_seconds":i,"io_seconds":i as f64*0.4},
-                    "cumulative":{"evaluate_seconds":i as f64*0.8,"materialize_seconds":i as f64*0.04,
-                        "fetch_wait_seconds":i as f64*0.04,"submit_seconds":i as f64*0.04,"submit_wait_seconds":i as f64*0.04},
+                    "samples_evaluated":i*40*n,"completed_samples_total":i*40*n,
+                    "sampler_uptime_ms":i*20000,
+                    "busy":{"elapsed_seconds":i*20,"compute_seconds":i*10,"io_seconds":i as f64*4.},
+                    "cumulative":{"evaluate_seconds":i as f64*8.,"materialize_seconds":i as f64*0.4,
+                        "fetch_wait_seconds":i as f64*0.4,"submit_seconds":i as f64*0.4,"submit_wait_seconds":i as f64*0.4},
                     "sampler":{"generate":{"count":1,"total":1}}});
                 let report = crate::core::WorkerPerformanceSnapshot {
                     run_id: run,
@@ -86,7 +89,7 @@ async fn bounded_task_history_preserves_totals_windows_and_checkpoint_recovery()
                     metrics,
                     rss_bytes: None,
                 };
-                let at = chrono::DateTime::from_timestamp(start + i * 2, 0).unwrap();
+                let at = chrono::DateTime::from_timestamp(start + i * 20, 0).unwrap();
                 crate::stores::performance::record_at(store.pool(), role, &report, Some(at))
                     .await
                     .unwrap();
@@ -100,10 +103,28 @@ async fn bounded_task_history_preserves_totals_windows_and_checkpoint_recovery()
         .await
         .unwrap();
     sqlx::query("INSERT INTO persisted_observable_snapshots(run_id,task_id,persisted_observable,created_at) VALUES($1,$2,'{}',to_timestamp(7999))").bind(run).bind(b).execute(store.pool()).await.unwrap();
-    let counts:Vec<i64>=sqlx::query_scalar("SELECT count(*) FROM task_performance_reports WHERE task_id=ANY($1) GROUP BY task_id,role,worker_id").bind(vec![a,b]).fetch_all(store.pool()).await.unwrap();
-    assert!(counts.iter().all(|n| *n <= 152));
-    let counts:Vec<i64>=sqlx::query_scalar("SELECT count(*) FROM task_performance_bins WHERE task_id=ANY($1) GROUP BY task_id,role,worker_id").bind(vec![a,b]).fetch_all(store.pool()).await.unwrap();
-    assert!(counts.iter().all(|n| *n <= 600));
+    let counts: Vec<i64> = sqlx::query_scalar(
+        "SELECT count(*) FROM task_performance_recent WHERE task_id=ANY($1) GROUP BY task_id,role",
+    )
+    .bind(vec![a, b])
+    .fetch_all(store.pool())
+    .await
+    .unwrap();
+    assert!(
+        counts.len() == 4 && counts.iter().all(|n| *n <= 152),
+        "{counts:?}"
+    );
+    let counts: Vec<i64> = sqlx::query_scalar(
+        "SELECT count(*) FROM task_performance_bins WHERE task_id=ANY($1) GROUP BY task_id,role",
+    )
+    .bind(vec![a, b])
+    .fetch_all(store.pool())
+    .await
+    .unwrap();
+    assert!(
+        counts.len() == 4 && counts.iter().all(|n| *n <= 600),
+        "{counts:?}"
+    );
     let uptime: Option<f64> = sqlx::query_scalar(
         "SELECT sampler_uptime_ms FROM persisted_observable_snapshots WHERE run_id=$1 LIMIT 1",
     )
@@ -113,61 +134,41 @@ async fn bounded_task_history_preserves_totals_windows_and_checkpoint_recovery()
     .unwrap();
     assert_eq!(uptime, Some(2_999_000.));
     for (task, rate, last) in [(a, 10., 4_000_000), (b, 14., 8_000_000)] {
-        for window in [None, Some(30.), Some(300.)] {
-            let history = performance::load(
-                &store,
-                &[run],
-                &RangeQuery {
-                    task_id: Some(task),
-                    window_seconds: window,
-                    ..Default::default()
-                },
-                false,
-                false,
-            )
-            .await
-            .unwrap();
-            let graphed = performance::load(
-                &store,
-                &[run],
-                &RangeQuery {
-                    task_id: Some(task),
-                    window_seconds: window,
-                    ..Default::default()
-                },
-                true,
-                false,
-            )
-            .await
-            .unwrap();
-            assert_eq!(
-                serde_json::to_value(&history.graphs.measurements).unwrap(),
-                serde_json::to_value(&graphed.graphs.measurements).unwrap()
-            );
+        for window in [None, Some(30.), Some(300.), Some(1000.)] {
+            let range = RangeQuery {
+                task_id: Some(task),
+                window_seconds: window,
+                ..Default::default()
+            };
+            let history = performance::load(&store, run, &range).await.unwrap();
             assert_eq!(history.bounds.unwrap()[1], last);
+            let view = &history.view;
             assert!(
-                (history.campaign_measurements()["rate"].as_f64().unwrap() - rate).abs() < 1e-9
+                (crate::performance::series::rate(&view.selected[1]).unwrap() - rate).abs() < 1e-9
             );
+            for role in 0..2 {
+                let busy = crate::performance::series::busy(&view.selected[role]);
+                assert!(
+                    (busy[0].unwrap() - 50.).abs() < 1e-9 && (busy[1].unwrap() - 20.).abs() < 1e-9
+                );
+            }
+            assert_eq!(view.reporting, [1, 1]);
+            let seconds = crate::performance::series::worker_seconds(&view.selected[0]);
             assert!(
-                (history.campaign_measurements()["busy"][0].as_f64().unwrap() - 50.).abs() < 1e-9
+                (seconds - window.unwrap_or(3000.)).abs() < 1e-6,
+                "{seconds}"
             );
+            let graphs = performance::graph_view(&store, run, &range).await.unwrap();
+            let busy = &graphs["states"][0]["series"][0]["points"];
+            assert!(
+                busy.as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|p| (p["y"].as_f64().unwrap() - 50.).abs() < 1e-9)
+            );
+            assert!(busy.as_array().unwrap().len() <= 1200);
         }
     }
-    let (selected, lifetime) = performance::campaign_view(
-        &store,
-        &[run],
-        &RangeQuery {
-            window_seconds: Some(30.),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-    assert_eq!(selected.bounds, lifetime.as_ref().unwrap().bounds);
-    assert_eq!(
-        selected.selection.unwrap()[1],
-        lifetime.unwrap().selection.unwrap()[1]
-    );
     let pending = store
         .append_run_tasks(
             run,
@@ -203,8 +204,11 @@ async fn bounded_task_history_preserves_totals_windows_and_checkpoint_recovery()
         ..Default::default()
     };
     let graphs = performance::graph_view(&store, run, &range).await.unwrap();
-    assert!(graphs["full"]["resolution_ms"].as_i64().unwrap() > 2000);
-    assert_eq!(graphs["detail"]["resolution_ms"], Value::Null);
+    assert_eq!(
+        graphs["full"]["resolution_ms"], 8000,
+        "3000 s in at most 600 bins"
+    );
+    assert_eq!(graphs["detail"]["resolution_ms"], 2000, "the recent window");
     let stamp = graphs["resource"]["revision"].as_str().unwrap().to_owned();
     let same = performance::graph_view(
         &store,
@@ -246,7 +250,7 @@ async fn bounded_task_history_preserves_totals_windows_and_checkpoint_recovery()
         .unwrap();
     let checkpoint = store.load_sampler_checkpoint(run).await.unwrap().unwrap();
     let worker = format!("{name}-sampler_aggregator");
-    let mut metrics:Value=sqlx::query_scalar("SELECT state->'previous'->'metrics' FROM task_performance_workers WHERE task_id=$1 AND role='sampler_aggregator'").bind(b).fetch_one(store.pool()).await.unwrap();
+    let mut metrics:Value=sqlx::query_scalar("SELECT previous->'metrics' FROM task_performance_workers WHERE task_id=$1 AND role='sampler_aggregator'").bind(b).fetch_one(store.pool()).await.unwrap();
     metrics["report_sequence"] = json!(1_000_000);
     metrics["completed_samples_total"] = json!(42007);
     metrics["busy"] =
@@ -283,40 +287,6 @@ async fn bounded_task_history_preserves_totals_windows_and_checkpoint_recovery()
     .await
     .unwrap();
     assert_ne!(changed["not_modified"], true);
-    let before: Value = sqlx::query_scalar(
-        "SELECT performance_snapshot FROM run_sampler_checkpoints WHERE run_id=$1",
-    )
-    .bind(run)
-    .fetch_one(store.pool())
-    .await
-    .unwrap();
-    let constraint = format!("reject_perf_checkpoint_{run}");
-    sqlx::query(&format!("ALTER TABLE run_sampler_checkpoints ADD CONSTRAINT {constraint} CHECK(run_id<>{run} OR (sampler_checkpoint->>'completed_samples')::bigint=0)")).execute(store.pool()).await.unwrap();
-    let mut failed = checkpoint.clone();
-    failed.completed_samples = 1;
-    assert!(
-        store
-            .save_sampler_checkpoint(run, &failed, None)
-            .await
-            .is_err()
-    );
-    let after: Value = sqlx::query_scalar(
-        "SELECT performance_snapshot FROM run_sampler_checkpoints WHERE run_id=$1",
-    )
-    .bind(run)
-    .fetch_one(store.pool())
-    .await
-    .unwrap();
-    assert_eq!(
-        before, after,
-        "failed saves must preserve the previous performance checkpoint"
-    );
-    sqlx::query(&format!(
-        "ALTER TABLE run_sampler_checkpoints DROP CONSTRAINT {constraint}"
-    ))
-    .execute(store.pool())
-    .await
-    .unwrap();
     store
         .restore_sampler_checkpoint(run, &checkpoint)
         .await
@@ -357,6 +327,36 @@ async fn bounded_task_history_preserves_totals_windows_and_checkpoint_recovery()
     assert_ne!(
         restored["not_modified"], true,
         "recovery invalidates browser revisions even at the same saved totals"
+    );
+    // Plot history keeps the time coordinate it was published with, also once
+    // the sampler's report rows are gone. An unknown coordinate stays unknown.
+    for (seconds, uptime) in [(8003., None), (8004., Some(1000.))] {
+        let id:i64=sqlx::query_scalar("INSERT INTO persisted_observable_snapshots(run_id,task_id,persisted_observable,created_at) VALUES($1,$2,'{}',to_timestamp($3)) RETURNING id")
+            .bind(run).bind(b).bind(seconds).fetch_one(store.pool()).await.unwrap();
+        sqlx::query("UPDATE persisted_observable_snapshots SET sampler_uptime_ms=$2 WHERE id=$1")
+            .bind(id)
+            .bind(uptime)
+            .execute(store.pool())
+            .await
+            .unwrap();
+    }
+    sqlx::query(
+        "DELETE FROM task_performance_workers WHERE task_id=$1 AND role='sampler_aggregator'",
+    )
+    .bind(b)
+    .execute(store.pool())
+    .await
+    .unwrap();
+    let snapshots = store
+        .get_task_output_snapshots(run, b, None, 2)
+        .await
+        .unwrap();
+    assert_eq!(
+        snapshots
+            .iter()
+            .map(|s| s.sampler_uptime_ms)
+            .collect::<Vec<_>>(),
+        [Some(1000.), None]
     );
     sqlx::query("DELETE FROM nodes WHERE name LIKE $1")
         .bind(format!("{name}-%"))

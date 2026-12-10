@@ -36,7 +36,7 @@ def _histogram_snapshot(xs: np.ndarray, weights: np.ndarray, mask: np.ndarray) -
     ]
     underflow = {
         "x_min": None,
-        "x_max": None,
+        "x_max": X_MIN,
         "bin_id": None,
         "label": None,
         "entry_count": 0,
@@ -44,7 +44,7 @@ def _histogram_snapshot(xs: np.ndarray, weights: np.ndarray, mask: np.ndarray) -
         "sum_weights_squared": 0.0,
         "mitigated_fill_count": 0,
     }
-    overflow = {**underflow}
+    overflow = {**underflow, "x_min": X_MAX, "x_max": None}
     in_range = 0
     for x, w, matched in zip(xs.tolist(), weights.tolist(), mask.tolist()):
         if not matched:

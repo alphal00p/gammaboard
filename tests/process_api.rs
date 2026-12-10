@@ -66,14 +66,14 @@ fn process_sampler_checkpoint_notifications_roundtrip() -> Result {
     drop(sampler);
 
     let command = definition["command"].as_array_mut().unwrap();
-    *command.last_mut().unwrap() = json!("legacy_sampler");
-    let legacy_log = directory.path().join("legacy.jsonl");
-    definition["args"]["checkpoint_log_path"] = json!(legacy_log);
+    *command.last_mut().unwrap() = json!("unadvertised_sampler");
+    let unadvertised_log = directory.path().join("unadvertised.jsonl");
+    definition["args"]["checkpoint_log_path"] = json!(unadvertised_log);
     let config: SamplingConfig = serde_json::from_value(definition)?;
     let mut sampler = config.create(domain, None, json!({}))?;
     sampler.checkpoint_committed(&json!({"artifact_id":"ignored"}))?;
     assert!(
-        !legacy_log.exists(),
+        !unadvertised_log.exists(),
         "unadvertised optional RPCs must not be sent"
     );
     assert_eq!(sampler.generate(1)?.into_batch()?.nr_samples, 1);

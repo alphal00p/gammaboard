@@ -158,8 +158,9 @@ name = "full_stack_cli"
 required-features = ["symbolica"]
 
 [[example]]
-name = "task_performance"
-path = "benchmarks/task_performance.rs"
+name = "campaign_publish"
+path = "benchmarks/campaign_publish.rs"
+required-features = ["symbolica"]
 
 [[example]]
 name = "campaign_tick"

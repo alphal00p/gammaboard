@@ -264,9 +264,12 @@ gb build-info --server
 gb completion bash
 ```
 
-`run performance --duration` measures current run activity. Historical report export
-with `--since` includes the retained five-minute tails of its tasks, not unlimited
-raw history. The dashboard offers task lifetime totals and compact full-task graphs.
+`run performance --duration` measures current run activity. History export with
+`--since` (schema 3) returns the stored bins of the run's tasks that overlap the
+interval, with named additive counters per bin; individual reports are not kept.
+Each row's `tier` is `recent` (2-second bins of a task's last five minutes) or
+`history` (the task's all-time bins). The tiers overlap, so add bins within one
+tier only. The dashboard offers task lifetime totals and full-task graphs.
 
 `--json` emits one document for finite commands. Streaming logs use `--jsonl`.
 `build-info` inspects the client offline; `--server` queries the service.

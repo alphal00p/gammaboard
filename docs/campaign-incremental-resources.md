@@ -29,16 +29,14 @@ The same rule applies to an active child that has not published anything new.
 | --- | --- | --- |
 | Result / Observables | Independent component estimates and compatible histograms | Scientific publication, publishing-task change, coefficient/measurement edit, membership change |
 | Evaluation diagnostics | Compatible-group totals, timing statistics, bounded extreme points | Accumulator/stage publication, task/configuration/membership change |
-| Performance Overview | Lifetime totals, CPU/sample accounting, exact recent interval integrals | Worker report, task state, CPU accounting, membership or checkpoint recovery |
 
 The contributions form a sixteen-way replacement tree. Replacing or deleting a
 child recomputes its ancestor path instead of resumming the entire campaign.
 This also handles checkpoint rollback and noninvertible statistics such as maxima.
-A coefficient-only edit invalidates only the affected scientific contributions;
-performance accounting is independent of coefficients.
+A coefficient-only edit invalidates only the affected scientific contributions.
 
-Workers continue publishing their own task-bound performance records. Database
-triggers mark independent publisher revisions; workers do not update a shared
+Workers continue publishing their own task-bound results. Database triggers mark
+independent publisher revisions; workers do not update a shared
 campaign total. The next reader combines those revisions. A consistent database
 snapshot prevents mixing old and new contributions. Acknowledgement happens after
 cache commit and removes only the consumed revisions, so concurrent publications
@@ -46,13 +44,12 @@ remain pending. A crash in that gap causes an idempotent replay. Scientific publ
 content/provenance hash, so a telemetry-only refresh does not create a duplicate
 result snapshot.
 
-Performance's 30-second and 300-second views use a common end at the campaign's
-latest recorded report. Recently stopped children continue contributing until their
-work ages out of that recorded interval. The parent stores additive interval
-integrals, not rounded percentages. Full task graph bins remain in their existing
-task tables; custom historical ranges read them on demand. Copying those bins into
-Overview's mirror was tested and removed because it made cold loads unnecessarily
-expensive. Graphs and worker diagnostics still use the selected child/task.
+Campaign Performance no longer uses these caches. Finished children are added
+once to a frozen campaign series of additive bins, and a view adds the series of
+children still running (see [Dashboard resources](dashboard-resources.md#campaigns)).
+The Performance Overview timings below measured the earlier mirror, which this
+replaced; they are kept as a record. Graphs and worker diagnostics still use the
+selected child/task.
 
 Overview and aggregate Diagnostics no longer include the complete child catalog.
 Selectors and editing controls request it separately. Browser polling, refresh
@@ -195,32 +192,29 @@ millisecond differences should not be treated as precise universal speedups.
 Publication timing is reported separately because the new invalidation triggers
 add work to the write path.
 
-Compact evidence is checked in under
-[`docs/benchmarks/2026-12-06/campaign-resources`](benchmarks/2026-12-06/campaign-resources/README.md).
-The [dashboard reproduction guide](../benchmarks/dashboard/README.md) covers fresh
-fixtures, baseline builds, API startup, measurements and comparison. Larger local
-artifacts and rejected prototypes remain under `artifacts/benchmarks/campaign-scaling-20261206/`.
+The headline numbers are in [the baseline](baseline.md); the per-request data is
+in git history up to `07ee365c`. The [dashboard reproduction guide](../benchmarks/dashboard/README.md)
+covers fresh fixtures, API startup, measurements and comparison.
 
 ## Validation and implementation references
 
 All 105 saved response comparisons match numerically. Changed-source counts were
 checked in every measured Overview/Diagnostics response. A backend restart reused
 the persisted cache, and telemetry-only invalidation left the scientific snapshot
-count unchanged. The [current CI record](validation/2026-12-06-branch-consolidation.md)
-lists correctness, recovery, migration and frontend checks separately from timings.
+count unchanged.
 
 - [Migration and invalidation triggers](../migrations/202612060001_initial_schema.sql).
 - [Reduction tree and publication acknowledgement](../src/stores/campaign_resources/mod.rs).
 - [Scientific contribution selection](../src/stores/campaign_resources/source.rs),
   [result combination](../src/stores/campaign_resources/results.rs), and
   [controller integration](../src/runners/integration_campaign.rs).
-- [Performance mirror](../src/stores/campaign_resources/performance.rs),
-  [recent interval integrals](../src/stores/campaign_resources/recent.rs), and
-  [historical request path](../src/server/resources/performance.rs).
+- Campaign performance: `campaign_performance_fold` in the
+  [schema](../migrations/202612060001_initial_schema.sql) and the
+  [request path](../src/server/resources/performance.rs).
 - [Diagnostic reduction](../src/stores/campaign_resources/diagnostics.rs).
 - [Fixture generator](../benchmarks/campaign_fixture.rs),
   [HTTP/publication harness](../benchmarks/campaign_scaling.py), and
   [controller timer](../benchmarks/campaign_tick.rs).
 
-Campaign caches build lazily from scientific results and task performance.
-The current fresh schema is model 15; see [compatibility](compatibility.md).
+Campaign caches build lazily from scientific results.
+The current fresh schema is model 22; see [compatibility](compatibility.md).

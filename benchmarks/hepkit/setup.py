@@ -61,11 +61,9 @@ def setup(out):
         manifest["arms"][name]["patch_sha256"] = common.file_hash(arm/'source.patch')
         manifest["arms"][name]["label"] = revision[:8] + (' + retained receivers' if name == 'candidate' else '')
         shutil.copy2(repo/'Cargo.lock',arm/'Cargo.lock')
-        for helper in ['campaign_tick','task_performance','campaign_fixture']:
+        # Campaign readout helpers, built in each arm's own checkout.
+        for helper in ['campaign_tick','campaign_publish','campaign_fixture']:
             src = repo/'target/release/examples'/helper
-            if name == 'main':
-                # These frozen helpers are from exactly the prepared main revision.
-                src = ROOT/'artifacts/benchmarks/hepkit-pipeline-20261206/main/bin'/helper
             shutil.copy2(src,arm/'bin'/helper)
             manifest['arms'][name]['binaries'][helper] = common.file_hash(arm/'bin'/helper)
         for fixture in FIXTURES:
@@ -94,7 +92,6 @@ def setup(out):
         manifest["inputs"][label] = dict(sha256=common.file_hash(target), leaves=len(choices), samples=len(samples))
     shutil.copy2(VALIDATION / "resource-installation.json", out / "inputs/states.json")
     shutil.copytree(ROOT/'benchmarks/hepkit',out/'inputs/harness-initial',ignore=shutil.ignore_patterns('__pycache__'))
-    shutil.copy2(ROOT/'docs/benchmarks/hepkit-observables-followup.md',out/'observables-crate-wishlist.md')
     common.write_json(out / "manifest.json", manifest)
     return manifest
 

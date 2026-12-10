@@ -2,13 +2,20 @@ import { describe, expect, test } from "vitest";
 import { rebinHistogramBins, alignComparisonBins, alignCumulativeBins } from "./histogramRebin";
 import { parseUploadedHistogramBundle, buildCdfBins, writeHistogramBundlePanelValue, histogramSupportsComparison, normalizeHistogramSelectionState } from "./histogramUtils";
 
-test("imports derived campaign moments as the aggregate without mixing optional child observables", () => {
-  const bundle = parseUploadedHistogramBundle({ statistics_kind: "derived_moments", histograms: {
+test("imports a campaign export's aggregate without mixing optional child observables", () => {
+  const bundle = parseUploadedHistogramBundle({ estimator: "independent_sum", statistics_kind: "independent_estimates", histograms: {
+    energy: { title: "Energy", bins: [{ start: 0, stop: 1, x_min: 0, x_max: 1, value: 5, error: 0.5 }] },
+  }, children: [{ name: "left", coefficient: 1, bundle: { histograms: { unrelated: { bins: [] } } } }] });
+  expect(Object.keys(bundle.histograms)).toEqual(["energy"]);
+  expect(bundle.histograms.energy.bins[0]).toMatchObject({ value: 5, error: 0.5 });
+});
+
+test("derives snapshot bin errors from centered moments", () => {
+  const bundle = parseUploadedHistogramBundle({ histograms: {
     energy: { title: "Energy", sample_count: 4, bins: [
       { x_min: 0, x_max: 1, sum_weights: 20, sum_weights_squared: 124, centered: {count: 4, mean_left: 5, mean_right: 5, co_moment: 24}, entry_count: 4 },
     ] },
-  }, children: [{ bundle: { histograms: { unrelated: { bins: [] } } } }] });
-  expect(Object.keys(bundle.histograms)).toEqual(["energy"]);
+  } });
   expect(bundle.histograms.energy.bins[0].value).toBe(5);
   expect(bundle.histograms.energy.bins[0].error).toBeCloseTo(Math.sqrt(2), 12);
 });

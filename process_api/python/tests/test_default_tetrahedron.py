@@ -50,10 +50,8 @@ def test_native_comparison_changes_only_partition_and_estimator():
 
     stratified = card("tetrahedron-native")
     ordinary = card("tetrahedron-unstratified")
+    # Budgets and sharpness are tuning, not contract; only the pairing matters here.
     assert stratified["evaluator"]["args"] == ["t"]
-    assert stratified["replacements"]["sharpness"] == 8
-    assert stratified["replacements"]["train_samples"] == 1048576
-    assert stratified["replacements"]["sample_samples"] == 131072
     partition = stratified["task_queue"][0]["sampler"]["config"].pop("stratification")
     assert list(partition["centers"].values()) == [[1, 1, 1], [1, -1, -1], [-1, 1, -1], [-1, -1, 1]]
     assert stratified["task_queue"][1]["estimator"] == "stratified"

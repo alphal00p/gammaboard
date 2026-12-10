@@ -148,7 +148,7 @@ describe("App Component", () => {
     expect(window.location.hash).toContain("run=1");
   });
 
-  test.each(["integration", "integration_campaign", "parameter_scan", "hyperparameter_tuning"])("only integrations expose queue controls: %s", async (kind) => {
+  test.each(["integration", "parameter_scan"])("only integrations expose queue controls: %s", async (kind) => {
     api.fetchSession.mockResolvedValue({ authenticated: true });
     api.fetchRuns.mockResolvedValue({ items: [{ run_id: 1, run_name: "example", kind }], nextOffset: null });
     api.fetchRunTasks.mockResolvedValue([{ id: "1", name: "execution", task_kind: kind, state: "active" }]);

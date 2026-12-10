@@ -3,9 +3,8 @@ use super::controller_output::measurement_results;
 use super::{TaskPanelContext, TaskPanelProjector, panel_projector};
 use crate::core::{MeasurementResult, ParameterScanPointOutput};
 use crate::server::panels::{
-    ImageColorMode, ImageNormalizationMode, PanelHistoryMode, PanelKind, PanelState, PanelWidth,
-    PlotPoint, PlotSeries, multi_timeseries_panel, sized_panel_spec,
-    table_panel_with_payload_and_options,
+    ImageColorMode, PanelHistoryMode, PanelKind, PanelState, PanelWidth, PlotPoint, PlotSeries,
+    multi_timeseries_panel, sized_panel_spec, table_panel_with_payload_and_options,
 };
 use serde_json::{Map, Value as JsonValue, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -236,9 +235,7 @@ fn scan_measurement_heatmap_panel(
         x_range: [x_values.first()?.0, x_values.last()?.0],
         y_range: [y_values.first()?.0, y_values.last()?.0],
         color_mode: ImageColorMode::ScalarHeatmap,
-        normalization_mode: ImageNormalizationMode::MinMax,
         metric_label: Some(measurement_result_label(selected)),
-        metric_mode: None,
         x_label: Some(x_name.clone()),
         y_label: Some(y_name.clone()),
     })

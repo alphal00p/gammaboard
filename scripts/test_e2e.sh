@@ -32,6 +32,7 @@ run_tests() {
         -- --ignored --nocapture --test-threads="${GAMMABOARD_E2E_TEST_THREADS:-2}" "${exclusions[@]}"
 }
 exclusions=()
+# --skip matches substrings, so no other e2e module name may end in "adapters".
 case "$mode" in
     core) exclusions=(--skip adapters::); run_tests ;;
     recovery) run_tests recovery::recovery_state_machine ;;

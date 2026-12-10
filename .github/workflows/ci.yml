@@ -61,7 +61,7 @@ jobs:
           cargo test --locked --lib server::task_panels::sample::tests::vector_publication_history_decodes_shared_and_explicit_outputs -- --ignored --exact
           cargo test --locked --lib server::resources::tests::bounded_task_history_preserves_totals_windows_and_checkpoint_recovery -- --ignored --exact
           cargo test --locked --lib server::resources::observables_tests -- --ignored --test-threads=1
-          cargo test --locked --lib server::resources::retention_tests -- --ignored --test-threads=1
+          cargo test --locked --lib server::resources::retention_tests -- --ignored
           cargo test --locked --lib stores::plot_history::tests::compact_history_covers_both_ends_and_resets_after_recovery -- --ignored --exact
           cargo test --locked --lib server::campaign::tests::campaign_views_read_existing_live_and_saved_children_without_new_snapshots -- --ignored --exact
           cargo test --locked --lib stores::campaign_resources::tests::publications_during_cold_reduction_survive_acknowledgement -- --ignored --exact
@@ -95,10 +95,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.features }}
+      # Plain python3 for the JSON fixture workers in the lib tests. The SDK-backed
+      # process_api tests run once, in the rust job's `scripts/test_e2e.sh core`.
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-      - run: python -m pip install ./process_api/python
       - name: Check optional backend configuration
         env:
           BUILD_FEATURES: ${{ matrix.features }}
@@ -108,19 +109,17 @@ jobs:
             flags+=(--features symbolica)
             dependencies=$(cargo tree "${flags[@]}" --edges normal --prefix none)
             rg '^feynkit-observables v' <<< "$dependencies"
-            ! rg '^(gammalooprs|gammaloop-api) v' <<< "$dependencies"
+            if rg '^(gammalooprs|gammaloop-api) v' <<< "$dependencies"; then exit 1; fi
           else
             dependencies=$(cargo tree "${flags[@]}" --prefix none)
-            ! rg '^(symbolica|feynkit-observables) v' <<< "$dependencies"
+            if rg '^(symbolica|feynkit-observables) v' <<< "$dependencies"; then exit 1; fi
           fi
-          python3 scripts/check_cli_docs.py
           cargo clippy "${flags[@]}" --all-targets -- -D warnings
           client_dependencies=$(cargo tree -p gammaboard-client --edges normal --prefix none)
-          ! rg '^(gammaboard v|sqlx|symbolica|gammaloop)' <<< "$client_dependencies"
+          if rg '^(gammaboard v|sqlx|symbolica|gammaloop)' <<< "$client_dependencies"; then exit 1; fi
           cargo clippy -p gammaboard-client --all-targets -- -D warnings
           cargo build --workspace "${flags[@]}" --bins
           cargo test --workspace "${flags[@]}"
-          cargo test "${flags[@]}" --test process_api -- --ignored
           cargo build "${flags[@]}" --example synthetic_evaluator
           target/debug/examples/synthetic_evaluator --check benchmarks/synthetic/values.json --samples 16 --repetitions 1
 
@@ -156,7 +155,7 @@ jobs:
         run: |
           python -m venv /tmp/gammaboard-process-wheel
           /tmp/gammaboard-process-wheel/bin/pip install process_api/python/dist/*.whl
-          /tmp/gammaboard-process-wheel/bin/python -c 'from gammaboard_process import Batch, Domain, Feedback, GenerationStatus, ObservableBatch; from gammaboard_process.protocol import PROTOCOL; assert PROTOCOL == "gammaboard-jsonrpc-v10"'
+          /tmp/gammaboard-process-wheel/bin/python -c 'from gammaboard_process import Batch, Domain, Feedback, GenerationStatus, EvaluationBatch; from gammaboard_process.protocol import PROTOCOL; assert PROTOCOL == "gammaboard-jsonrpc-v10"'
       - run: python -m pip install process_api/python/dist/*.whl
       - run: python -m pip check
       - run: python -m pytest -q process_api/python/tests
@@ -166,10 +165,6 @@ jobs:
         run: python -m unittest discover -s benchmarks/tests
       - name: Test FastSecDec reproduction helper and rendered card
         run: python -m unittest discover -s process_api/examples/fastsecdec -p 'test_*.py'
-      - name: Reject retired CLI and protocol spellings
-        run: |
-          ! git grep -n -E '(run add|run task add|node auto-run|deploy run|gammaboard-jsonrpc-v1\b)' -- \
-            README.md docs integrations ops resources process_api justfile
       - name: Validate tracked TOML
         run: |
           python - <<'PY'

@@ -642,7 +642,7 @@ fn shell_word(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
 
-/// Unlike the legacy best-effort stop helper, instance shutdown must confirm exit.
+/// Unlike the best-effort [`stop_db`], instance shutdown must confirm exit.
 pub fn stop_instance_database(local: &LocalPostgresConfig) -> Result<()> {
     stop_db(local)?;
     anyhow::ensure!(

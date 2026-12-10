@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { expect, test, vi } from "vitest";
 import PdfColorbar from "./PdfColorbar";
 
@@ -28,13 +28,11 @@ test("logarithmic range slider and density-unit fields update each other", () =>
   expect(onLimits.mock.calls[0][0].max).toBeCloseTo(10 ** 2.001);
 });
 
-test("linear range selection uses arithmetic spacing", () => {
+test("linear sliders use arithmetic spacing and asymmetric mismatch ranges map each side of zero", () => {
   open({ ...density, log: false, limits: { min: 1, max: 101 } });
   fireEvent.change(screen.getByRole("slider", { name: "Min color limit" }), { target: { value: 500 } });
   expect(screen.getByRole("textbox", { name: "Min" })).toHaveValue("51");
-});
-
-test("asymmetric mismatch ranges share the two-sided zero-centered mapping", () => {
+  cleanup();
   const onLimits = open({ kind: "mismatch", metric: "log_ratio", limits: { min: -1, max: 10 } });
   fireEvent.change(screen.getByRole("slider", { name: "Min color limit" }), { target: { value: 250 } });
   fireEvent.change(screen.getByRole("slider", { name: "Max color limit" }), { target: { value: 750 } });

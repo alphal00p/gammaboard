@@ -72,7 +72,8 @@ training, Voronoi stratification, training ESS and campaign allocation/stopping 
 `gammaloop` accumulator, and the synthetic `value` of scalar tasks; the cross-section
 estimate does not depend on it. Choose `real`, `imag`, `abs` or `abs_sq` of the complex
 integrand, or `{ component = "<name>" }` to train on one of the evaluator's observable
-components.
+components. `vector` tasks ignore it and set their own; see
+[`gammaloop` and `vector` tasks](#gammaloop-and-vector-tasks).
 
 Observable components are extra real outputs beside `real` and `imag`, each a weighted
 combination of one configured observable's bins:
@@ -80,15 +81,19 @@ combination of one configured observable's bins:
 ```toml
 [evaluator]
 kind = "gammaloop"
+# Only used by `gammaloop` accumulator tasks and the `value` of scalar tasks;
+# vector tasks set their own training_projection.
 training_projection = { component = "afb" }
 
 [evaluator.observable_components]
-# F − B of a two-bin CosTheta histogram named "b_hemispheres".
-afb = { observable = "b_hemispheres", bins = [[0, -1.0], [1, 1.0]] }
+# F − B of the two-bin CosTheta histogram "b_hemispheres". `projection = "real"` is the default.
+afb = { observable = "b_hemispheres", bins = [[0, -1.0], [1, 1.0]], projection = "real" }
 # A labelled discrete histogram can name its bins instead (or mix both forms).
 channel_asymmetry = { observable = "channel", bins = [["forward", 1.0], ["backward", -1.0]] }
 # The same combination squared, as a nonnegative training target.
 afb_sq = { observable = "b_hemispheres", bins = [[0, -1.0], [1, 1.0]], projection = "abs_sq" }
+# One bin as the training target (by label or index), e.g. `training_projection = { component = "signed" }`.
+signed = { observable = "afb_electron", bins = [["signed", 1.0]] }
 ```
 
 Per draw, a component is `c = Σ λᵢ hᵢ / w`, where `hᵢ` is the draw's weighted contribution
@@ -112,22 +117,42 @@ written, so the dashboard shows the labels; evaluator workers bind them to canon
 when they load the state. `reference_gaussian` forbids native observables and so cannot
 use them.
 
-Request a component like any other: a draw prepares its events for it, but histograms
-are only accumulated and transferred when a task uses `accumulator = { config = "gammaloop" }`.
-A training phase that should not move observable data uses a vector or scalar accumulator:
+#### `gammaloop` and `vector` tasks
+
+A component is requested like `real` or `imag`. GammaLoop evaluates the full integrand
+for every draw either way; the task's accumulator decides which outputs workers send back
+and what gets estimated. A typical pair with the evaluator above:
 
 ```toml
-# Train and stop on F − B; workers return component moments, not histograms.
-accumulator = { config = { kind = "vector", components = ["afb"], training_projection = { kind = "component", name = "afb" } } }
-# Equivalently, a scalar task's `value` is the evaluator's training component.
-accumulator = { config = "scalar" }
+# Training phase: workers send no histograms. "real", "imag" and "afb" each get their
+# own scalar estimate; the sampler trains on "afb", one value per draw.
+[[task_queue]]
+kind = "sample"
+accumulator = { config = { kind = "vector", components = ["real", "imag", "afb"], training_projection = { kind = "component", name = "afb" } } }
+
+# Inference phase: workers also accumulate and send the histograms. Estimates are "real",
+# "imag" and the histograms; "afb", the evaluator's training_projection, is the per-draw
+# value and keeps its own mean and error.
+[[task_queue]]
+kind = "sample"
+accumulator = { config = "gammaloop" }
 ```
 
-Vector accumulators also estimate a component per stratum in stratified
-(frozen-probability) phases. Under the `gammaloop` accumulator, strata estimate `real` and
-`imag` only, so stop conditions and scans on the training-projection mean, error or RSD
-report a component projection as unavailable there; per-stratum training ESS remains
-available.
+| | `accumulator = { config = "gammaloop" }` | `kind = "vector"` |
+| --- | --- | --- |
+| Per-draw outputs | `real`, `imag`, plus the evaluator's training component if it names one | exactly the listed `components`; anything unlisted is not sent or estimated |
+| Histograms | accumulated by workers and sent | none |
+| Estimates | `real` and `imag`, plus separate statistics for an `abs_sq` or component training projection | one independent scalar estimate per listed component |
+| Per-draw training value | the evaluator's `training_projection` | the task's `training_projection`: a listed component (reuses its estimate) or `{ kind = "norm" }`; defaults to the first component |
+| Per-stratum estimates (stratified phases) | `real` and `imag` only | every listed component |
+
+With `components = ["afb"]` alone, a vector task trains and stops on F − B but keeps no
+cross-section estimate. `accumulator = { config = "scalar" }` is the one-component form:
+its `value` is the evaluator's training projection.
+
+Because `gammaloop` strata only estimate `real` and `imag`, stop conditions and scans on
+the training projection's mean, error or RSD report a component projection as
+unavailable per stratum there; per-stratum training ESS remains available.
 
 For a precompiled Symbolica evaluator, provide a shared library and its exported
 function name. Fixed bindings are separate from sampled arguments:
@@ -340,7 +365,7 @@ max_generation_size = 262144
 
 | Setting | Effect |
 | --- | --- |
-| `training_scheduling` | Training-window batch policy: `auto`, `uniform`, or `guided`; `regular` remains an alias for `uniform` |
+| `training_scheduling` | Training-window batch policy: `auto`, `uniform`, or `guided` |
 | `min_training_batch_eval_ms` | Estimated useful-work floor for training batches, in ms; defaults to 2, zero disables it |
 | `target_batch_eval_ms` | Adaptive evaluator batch duration; larger values amortize overhead |
 | `max_batch_size` | Transport batch cap; larger batches can increase memory/database cost |

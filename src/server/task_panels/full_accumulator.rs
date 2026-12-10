@@ -6,9 +6,9 @@ use crate::core::{
 use crate::evaluation::{AccumulatorState, FullAccumulatorProgress};
 use crate::sampling::sampler_aggregator::{coprime_stride, permuted_raster_index};
 use crate::server::panels::{
-    ImageColorMode, ImageNormalizationMode, PanelHistoryMode, PanelKind, PanelSpec, PanelState,
-    PanelWidth, PlotPoint, PlotSeries, multi_timeseries_panel, panel_spec, progress_panel,
-    scalar_timeseries_panel, select_state_spec, sized_panel_spec, state_option,
+    ImageColorMode, PanelHistoryMode, PanelKind, PanelSpec, PanelState, PanelWidth, PlotPoint,
+    PlotSeries, multi_timeseries_panel, panel_spec, progress_panel, scalar_timeseries_panel,
+    select_state_spec, sized_panel_spec, state_option,
 };
 use serde_json::Value as JsonValue;
 
@@ -268,9 +268,7 @@ fn image_view_panel(
                 x_range: [geometry.u_linspace.start, geometry.u_linspace.stop],
                 y_range: [geometry.v_linspace.start, geometry.v_linspace.stop],
                 color_mode,
-                normalization_mode: ImageNormalizationMode::MinMax,
                 metric_label: Some(label),
-                metric_mode: None,
                 x_label: None,
                 y_label: None,
             })

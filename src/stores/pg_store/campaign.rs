@@ -257,8 +257,8 @@ fn validate_patch(patch: &Value) -> Result<Value, StoreError> {
     let tuning: SamplerQueueTuning = serde_json::from_value(patch.clone())
         .map_err(|e| StoreError::invalid_input(e.to_string()))?;
     tuning.validate().map_err(StoreError::invalid_input)?;
-    // Persist canonical aliases while preserving the edited subset. Otherwise
-    // a legacy "regular" rule would differ from the saved "uniform" task forever.
+    // Persist canonical values for the edited subset, so a saved rule compares
+    // equal to the tuning of the tasks it was applied to.
     let canonical = serde_json::to_value(tuning)?;
     Ok(Value::Object(
         fields

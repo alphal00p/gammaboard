@@ -650,7 +650,7 @@ where
 
     pub(crate) fn begin_training_draw(&mut self, samples: usize, remaining: Option<usize>) -> bool {
         let mode = if self.config.fixed_batch_size.is_some() {
-            super::TrainingScheduling::Regular
+            super::TrainingScheduling::Uniform
         } else {
             self.config.training_scheduling
         };

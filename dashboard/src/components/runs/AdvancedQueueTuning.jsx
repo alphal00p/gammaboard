@@ -1,12 +1,12 @@
 import { Alert, Box, MenuItem, Stack, TextField, Typography } from "@mui/material";
 import DisclosureField from "../common/DisclosureField";
-import { ADVANCED_QUEUE_DEFAULTS, normalizeTrainingScheduling, TRAINING_SCHEDULING_OPTIONS } from "../../utils/queueTuning";
+import { ADVANCED_QUEUE_DEFAULTS, TRAINING_SCHEDULING_OPTIONS } from "../../utils/queueTuning";
 
 export default function AdvancedQueueTuning({ values, defaults = {}, onChange, disabled = false, fixed = "none", bulk = false, previews = {} }) {
-  const defaultMode = normalizeTrainingScheduling(defaults?.training_scheduling ?? ADVANCED_QUEUE_DEFAULTS.training_scheduling);
+  const defaultMode = defaults?.training_scheduling ?? ADVANCED_QUEUE_DEFAULTS.training_scheduling;
   const defaultLabel = TRAINING_SCHEDULING_OPTIONS.find(({ value }) => value === defaultMode)?.label ?? defaultMode;
   const defaultFloor = defaults?.min_training_batch_eval_ms ?? ADVANCED_QUEUE_DEFAULTS.min_training_batch_eval_ms;
-  const mode = normalizeTrainingScheduling(values.training_scheduling ?? (bulk ? "unchanged" : ""));
+  const mode = values.training_scheduling ?? (bulk ? "unchanged" : "");
   const effectiveMode = mode || (bulk ? null : defaultMode);
   const explanation = TRAINING_SCHEDULING_OPTIONS.find(({ value }) => value === effectiveMode)?.help;
   const controlsDisabled = disabled || fixed === "all";

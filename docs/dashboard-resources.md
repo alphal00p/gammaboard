@@ -12,14 +12,14 @@ separate from a task's recorded performance.
 | Estimates and observables | Latest and committed-checkpoint publications; one additional campaign source reference per child task | Publication, child membership and coefficients |
 | Sampling plots | Compact plot snapshots and incremental history cursor | Publication; cursor reset after recovery or a long gap |
 | Campaign reductions | Replaceable child contributions and parent totals in `campaign_resource_*` | Independent publication notices, configuration, membership and recovery |
-| Task performance | Durable totals, recent reports and compact history | Worker publication and checkpoint recovery |
+| Task performance | Additive bins (2 s for the last 300 s; at most 600 per role for all time) and fixed-size per-worker sums | Worker publication; recovery advances the report generation |
 | Node management and controls | Latest reports, assignments, leases and task state | Current database state |
 
 `dashboard_resources` is an expendable, versioned cache. The separate
-`task_performance_*` tables are authoritative after old reports are pruned; a
+`task_performance_*` and `campaign_performance_*` tables are authoritative; a
 cache-version change must not discard them. The [resource contract](../src/server/resources/mod.rs)
-rejects merging kinds such as configuration and scheduling. Performance combines
-weighted measurements and counts, not rounded displayed percentages. Scientific
+rejects merging kinds such as configuration and scheduling. Performance adds
+counters and divides the sums, never rounded displayed percentages. Scientific
 campaign reducers retain their coefficient, uncertainty and compatibility rules.
 
 ## Result publication lifetime
@@ -69,46 +69,17 @@ response. Composite unsectioned requests, empty unsupported sections, exports an
 rebin requests do not create additional cache slots. Switching back to another
 view can require reformatting, while the underlying scientific result is reused.
 
-The ignored `server::resources::retention_tests` test exercises the real HTTP
-router with native unit-evaluator publications, repeated/conditional requests,
-changed inputs, completed tasks, lagging/active campaign children, all task-output
-phases, performance ranges/worker selections, exports and rebinning. It crosses
-multiple coarsening thresholds, restores checkpoint history, and deliberately
-bypasses collection to verify the database rejects an over-budget transaction.
-Run it alone against a fresh test database:
+The generation limits are database constraints, so they hold whatever the request mix.
+The ignored `server::resources::retention_tests` cover the parts that are easy to break
+from the server side: raster outputs keep no publication or plot history across
+generations, the database rejects a publication transaction over its generation budget,
+and export/rebin requests for a collected publication return 404 asking for a refresh.
+Run them against a fresh test database:
 
 ```sh
 GAMMABOARD_TEST_DATABASE_URL=postgresql://postgres@127.0.0.1:6217/gammaboard_db \
-  cargo test --locked --lib server::resources::retention_tests -- --ignored --test-threads=1
+  cargo test --locked --lib server::resources::retention_tests -- --ignored
 ```
-
-It writes `target/retention-audit.json` (override with `GAMMABOARD_RETENTION_REPORT`).
-Timestamps are controlled for the retention soak; recorded HTTP timings are local
-measurements on small synthetic histograms, not production performance forecasts.
-
-The 2026-12-08 run completed 6,441 HTTP requests: 6,439 successful responses and
-two expected refresh-required responses for expired export/rebin sources. It
-published 2,433 successive evaluator results for the primary task, including
-concurrent reads/writes, with no unexpected request errors.
-
-| Check | Observed retention |
-| --- | --- |
-| Standalone scientific results | At most 2 generations; 1 after the final checkpoint |
-| Child whose parent has not refreshed | 3 generations; 2 after final checkpoint; 1 after parent refresh |
-| Dashboard prebuilts | 1 per task/section despite 20 observable/limit variants |
-| Sampling history | Maximum 601 points; 302 at each of the 600/1,200/2,400-publication milestones |
-| Performance at two-second cadence | 152 recent reports per worker; compact history remained below 600 bins |
-| Completed campaign | No inactive baseline, 1 complete observable publication |
-
-The test also verified exact checkpoint-history restoration, 12 browser-history
-reset responses after compaction, and rejection of an over-budget publication
-transaction. These are API/storage checks, not browser rendering or a live scheduler
-performance benchmark.
-The associated validation passed 512 library tests, 12 ignored database tests,
-three additional repetitions of the campaign publication/read race, and the
-checkpoint recovery E2E with seed 17. Formatting and all-target/all-feature Clippy
-checks passed. The private test database was removed; the live deployment was not
-changed.
 
 The generation limits do not mean two database rows for every subsystem:
 
@@ -133,34 +104,41 @@ older than latest; terminal status alone does not prove those states are equal.
 ## Task performance
 
 Every worker report identifies its task, execution epoch, publication sequence and
-recovery generation. [Publication](../src/stores/performance.rs) updates three
-bounded structures for that task and worker:
+recovery generation. [Publication](../src/stores/performance.rs) turns the change
+since the previous report of the same stream into one additive vector: busy-meter,
+compute and I/O seconds, samples and their reporting seconds, payload traffic,
+operation costs and the sampler's timing observations. One statement,
+`record_task_performance`, adds that vector to three places:
 
-- Exact lifetime numerical totals, including weighted activity, sample counts,
-  operation counts and timing moments. `All` reads these accumulators.
-- The latest 300 seconds of reports plus one predecessor for interval clipping.
-  A worker's final five minutes remain available after it stops.
-- At most 600 compact graph bins, starting at two-second resolution and coarsening
-  by powers of two. Bins retain weighted values, extrema and coverage. The display
-  combines them into at most 600 bins across the selected task.
+- **Recent bins**: 2-second bins aligned to wall time, covering the task's last
+  300 seconds (`task_performance_recent`).
+- **All-time bins**: at most 600 per role (`task_performance_bins`). They start at
+  2 seconds and double in width by merging exact pairs as the task runs.
+- **Per-worker sums** (`task_performance_workers`): a lifetime total and a
+  recent-weighted sum. At each report the recent-weighted sum decays by
+  e^(−Δt / 60 s) before the new vector is added.
 
-The storage cap is **per worker/task**, rather than one shared task accumulator.
-This keeps report writers independent and avoids a hot row shared by evaluators.
-Storage scales with participating workers and tasks, not the number of two-second
-reports produced over a task's lifetime. Node retirement does not delete history.
-The current node-management tables still retain each publisher's latest report.
+A reporting interval that spans several bins is shared among them by covered time.
+Because every value is a sum, a selection is the sum of its bins. A displayed
+number is a ratio of two sums, for example compute seconds / busy-meter seconds,
+or bytes / reporting seconds. A selection edge inside a bin takes a uniform share
+of that bin. Storage per task is bounded by the bin caps, whatever the number of
+reports or workers; the per-worker rows have a fixed size.
 
-Publication is transactional. Duplicate sequences are ignored; a new epoch begins
-with explicit counter baselines. Reports from old node identities or recovery
-generations are rejected. Brief database failures retry the same report. Sampler
-operation measurements remain pending until their publication succeeds.
+The statement runs under a shared per-task lock. It checks the recovery generation,
+the worker's lease and node identity, and the expected previous report (epoch,
+generation and sequence). A mismatch returns the stored previous report, so the
+worker retries with the right baseline. Duplicate and out-of-order reports are
+ignored. A new epoch starts from its explicit counter baseline. Publications of one
+task serialize briefly on its series row; different tasks do not contend. Brief
+database failures retry the same report, and sampler operation measurements remain
+pending until their publication succeeds.
 
-The [reader](../src/server/resources/performance.rs) uses a repeatable-read snapshot
-and indexed bounded queries. Recent reports and compact bins are fetched in batches,
-rather than one database round trip per worker. Numerical panels do not allocate or
-build plot series. There is no raw full-history scan or deferred history
-construction on the request path. Graph validators include task, source revisions,
-recovery generation and time selection. Context and detail can share one request.
+The [reader](../src/server/resources/performance.rs) uses a repeatable-read
+snapshot. A selection that starts within the task's last five minutes reads the
+2-second bins; other selections read the all-time bins. Graph steps are those bins
+clipped to the viewport. Panels read per-role sums and the per-worker rows, never
+individual reports.
 
 ### Retention and interpretation
 
@@ -169,35 +147,35 @@ historical task displays its own counters and recorded worker resources, not the
 currently running task's workers. Recent windows end at the selected task's last
 report, so an inactive task retains meaningful 30-second and five-minute views.
 
-`All` numerical statistics remain exact reductions of recorded intervals. Recent
-windows use retained reports. Older graph ranges are approximate at their disclosed
-resolution; fine-grained operation diagnostics cannot be reconstructed outside the
-retained window. Missing coverage is not replaced by invented measurements. Legacy
-reports lacking an initial baseline cannot recover work before their first report.
+Lifetime (`All`) sums are exact up to rounding; other selections are exact at the
+disclosed bin width. A bin without a busy measurement is a gap, not zero, and
+missing coverage is never replaced by invented measurements.
 
-Result progression keeps sampler uptime on each scientific snapshot. Pruning
-performance reports therefore does not remove or shift the Result plot's time axis.
-Allocated core-hours remain in the independent task CPU accounting tables.
+Per-worker tables show lifetime totals and recent-weighted values, independent of
+the selected interval. In the recent-weighted values the last minute carries about
+63% of the weight and the last three minutes about 95%. They change only when the
+worker reports, so a stopped worker keeps its last values: read them together with
+its report age. The dashboard explains this in the evaluator tables and in the
+column help.
+
+Result progression keeps sampler uptime on each scientific snapshot, independent of
+performance bins. Allocated core-hours remain in the independent task CPU
+accounting tables.
 
 ## Checkpoints and recovery
 
-A sampler checkpoint atomically replaces its performance recovery copy in the same
-database transaction. Shared task locks permit concurrent worker publications;
-checkpoint capture and restore briefly take an exclusive task lock. A failed
-checkpoint transaction changes neither copy. A stale sampler cannot overwrite a
-checkpoint after recovery has advanced the task generation.
-
-Restore replaces task performance with the saved copy and advances the generation,
-rejecting later reports from the abandoned execution. Real allocated core-hours do
-not roll back. There is one working performance set per task and at most the latest
-checkpoint copy for that task, not a separate copy for every historical checkpoint.
-Completed tasks release the telemetry recovery copy; their task-bound totals,
-recent reports and compact history remain available for browsing.
+Telemetry describes what the workers did, so recovery does not roll it back.
+Restore advances the task's performance generation, which rejects later reports
+from the abandoned execution, and removes that generation's latest-report rows.
+New intervals start from fresh baselines. Bins, per-worker sums and database
+traffic remain. A checkpoint does not copy telemetry: it only reads the generation
+under a shared row lock on the task, so a stale sampler cannot save one after
+recovery has advanced the generation. Real allocated core-hours do not roll back.
 
 ## Campaigns
 
-Campaign scalar Result aggregation, evaluation diagnostics and Performance
-Overview use persisted reductions in `campaign_resource_*`. The first request
+Campaign scalar Result aggregation and evaluation diagnostics use persisted
+reductions in `campaign_resource_*`. The first request
 builds contributions for existing children. Later requests replace only children
 with a changed publication, task state, definition, membership or recovery
 generation. Inactive and failed children retain their last valid contribution.
@@ -223,18 +201,18 @@ Warm requests still inspect small metadata for all children, but avoid loading
 the unchanged inactive histogram payloads. This is a bound on expensive source
 retrieval and combination, not a claim of strictly active-child-only request work.
 
-Performance mirrors lifetime totals and exact recent interval
-integrals at the parent. Recent windows use one common end: the latest recorded
-report anywhere in the campaign. Recently stopped children contribute until their
-recorded work falls outside that interval. The standard 30/300-second views read
-the parent mirror; custom past selections can read indexed worker tails or compact
-bins. Current worker assignments and freshness are still queried separately.
+Campaign Performance does not use those reductions. Each child task's series records
+its campaign. When a child task completes or fails, its bins are added once to the
+campaign's frozen series (`campaign_performance_*`). A later report of that child,
+such as an evaluator's final flush, adds the same parts to both series. Reopening a
+child, deleting it or moving it to another campaign subtracts it again. A campaign
+view is the frozen series plus the series of children that have not finished, so
+its cost grows with active children rather than with finished ones. Subtraction is
+floating-point, so a reopened or deleted child can leave rounding residue.
 
-Worker reports write independent invalidation records, not a shared parent total.
-A reader refreshes the mirror in a consistent database snapshot and acknowledges
-only the revisions it consumed after committing. Reports published during that
-refresh survive for the next request. Restarting the backend preserves the cache;
-a cache calculation-version change rebuilds it from authoritative child data.
+Campaign counters (children, completed and failed children, samples and CPU time)
+are aggregated in SQL on each request. Current worker assignments and freshness are
+queried separately.
 Scientific publication compares a hash of numerical content and provenance, so telemetry-only refreshes do not create
 duplicate result snapshots.
 
@@ -347,18 +325,17 @@ repeated reads do not append parent history. Checkpoint recovery passed with see
 
 ## Deployment and validation
 
-Database model 20 contains task telemetry, bounded publications/history and
-rebuildable campaign reductions. Install matching backend, workers and dashboard; see
+Database model 22 contains additive task and campaign telemetry, bounded
+publications/history and rebuildable campaign reductions. Install matching backend, workers and dashboard; see
 [compatibility](compatibility.md).
 
-The database regression covers two tasks, exact lifetime/recent measurements,
-bounded storage, checkpoint atomicity/restore, stale generation rejection and Result
-plot timestamps. Worker tests check retry accounting and distinguish run progress
-from task performance counters. See [the measurements](task-performance-measurements.md)
-for the new-only HTTP rerun and retained main comparison.
+The database regression covers two tasks, exact lifetime and windowed sums, the
+600-bin cap, recovery keeping telemetry, stale generation rejection and Result plot
+timestamps. The campaign regression covers folding finished children, a late report
+of a folded child, reopening and deleting children. Worker tests check retry accounting and distinguish run progress
+from task performance counters.
 
-Current checks and reproduction commands are recorded in the
-[branch validation report](validation/2026-12-06-branch-consolidation.md) and the
+Measured numbers are in [the baseline](baseline.md); reproduction commands are in the
 [dashboard benchmark guide](../benchmarks/dashboard/README.md).
 
 ## Database payload traffic
@@ -370,8 +347,8 @@ the user select workers and a payload category. For a hybrid estimate, explicitl
 select remote workers; names do not determine placement. Do not automatically add
 both roles: include only the database legs crossing the network boundary of interest.
 If both roles are remote from the database, both legs are real transfers. Campaign
-Overview sums child accounting by role through the
-existing campaign performance reduction; inspect a child for individual workers.
+Overview sums child accounting by role from the campaign's frozen and active child
+series; inspect a child for individual workers.
 
 | Category | Counted payloads |
 | --- | --- |
@@ -379,6 +356,7 @@ existing campaign performance reduction; inspect a child for individual workers.
 | Results / feedback | Compressed accumulator results and encoded feedback |
 | Definitions / configuration | Transmitted observable definitions, run/task configuration and task TOML |
 | Publications / checkpoints | Scientific publications, checkpoint/stage payloads and their retrieval |
+| Telemetry / monitoring | The worker's own performance reports, their additive contributions and the server's reply |
 
 Binary measurements reuse the input `payload_bytes` calculation and existing result
 buffers. JSON is measured in SQLx's existing encode/decode buffers, excluding its
@@ -386,36 +364,42 @@ JSONB version byte. Measurement never serializes scientific objects a second tim
 Definition cache hits and server-side publication reuse add no payload bytes; actual
 repeat reads and retries do. An outgoing payload is counted when its operation is
 issued, so failed or cancelled operations can overestimate delivered bytes.
-Operation counts cover the instrumented queue, configuration and publication SQL
-statements, including empty polls and retries, plus COPY. They are not row counts
-or network-round-trip counts. Transaction framing, connection setup, heartbeats,
-performance-report storage and unrelated management statements are not included.
+Operation counts cover the instrumented queue, configuration, publication and
+report-publication SQL statements, including empty polls and retries, plus COPY.
+They are not row counts or network-round-trip counts. Transaction framing,
+connection setup, heartbeats, leases and unrelated management statements are not
+included. A report's own publication appears in the next report.
 
 Counters belong to a worker assignment, with separate task totals shared only by
-its own asynchronous store clones. Performance publication deduplicates report
-sequences; traffic additionally retains its assignment-epoch high-water mark.
-Resource usage survives scientific checkpoint rollback. Counters not reported
-before abrupt worker loss cannot be recovered. The denominator of bytes/sample
-is that role's processed samples in the selected interval, including work reported
-before rollback; zero samples give no ratio. Lifetime totals remain visible when a
-worker has no recent activity. Rates use recorded wall time, not summed worker time.
-`All` traffic uses the resource ledger’s full time span. The 30s/300s windows end at
-the last recorded resource report; custom selections use the chosen recorded interval.
-Rates interpolate cumulative counters between reports. Lifetime totals include
-transfers beyond a restored scientific checkpoint.
+its own asynchronous store clones. Each report adds the meter's change since the
+previous report of the same meter epoch, spread uniformly over that interval; a new
+epoch starts from zero. Resource usage survives scientific checkpoint rollback.
+Counters not reported before abrupt worker loss cannot be recovered. Usage is part
+of the same additive vectors as the other performance metrics, so there is no
+separate ledger, per-transfer row or publication slot, and requesting metrics does
+not append history.
 
-The ledger lives in the existing task-performance worker row, compressed to avoid
-rewriting a large JSON histogram at each report. It retains at most 600 recent
-intervals and approximately 600 coarsened full-task bins; unusually frequent forced
-reports coalesce the oldest recent intervals. Checkpoints omit this independent
-ledger; recovery preserves the live copy. No per-transfer rows or new publication
-slots are created. Requesting metrics does not append history.
+`All` role rows divide the selected interval's bytes by its wall time, not by
+summed worker time. Bytes/sample uses that role's processed samples in the same
+interval, including work reported before a rollback; zero samples give no ratio.
+Worker rows show lifetime totals and recent-weighted rates (bytes, operations,
+samples and covered seconds all decay with τ = 60 s), so they ignore the selected
+interval. Choosing workers adds their own rates. Lifetime totals include transfers
+beyond a restored scientific checkpoint.
 
-The estimate excludes SQL/row/protocol framing, SSH/TLS overhead, TCP
-retransmissions, local subprocess pipes, dashboard HTTP, and external artifact or
-state-file transfers. Small-batch workloads can have substantial additional
-communication overhead. Database-operation counts help reveal that cost even when
-the scientific payload is small. No OS/socket instrumentation is involved.
+The estimate excludes SQL/row/protocol framing, lease and control polling, SSH/TLS
+overhead, TCP retransmissions, local subprocess pipes, dashboard HTTP, and external
+artifact or state-file transfers. Small-batch workloads can have substantial
+additional communication overhead. Database-operation counts help reveal that cost
+even when the scientific payload is small. No OS/socket instrumentation is involved.
+
+Measured against a byte-counting PostgreSQL proxy (16 synthetic evaluators and
+one sampler, 20-sample batches, about 430 samples/s), the evaluator connections
+carried 110 KiB/s up and 58 KiB/s down while the five categories reported 86 and
+45 KiB/s. Each category agrees with the wire bytes of its own statements to within
+5%; the remainder is protocol framing, leases and control polling, a share that
+shrinks with larger batches. Performance reports are 20 KiB/s of that upload: about
+3 KB per report, with a reply of about 120 bytes.
 
 Focused regression commands (use an isolated database initialized with the current
 schema, never a deployment database):

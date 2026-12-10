@@ -73,8 +73,8 @@ const PerformanceGraphs = ({ runId, taskId = null, selection = null, onSelection
         {selection ? (selection.follow || selection.seconds != null ? "Following latest recorded data" : "Selected interval") : "All recorded history"}
       </Typography>
       <PanelInfo title="Performance graphs" notes={[
-        "Drag the time slider handles to zoom; drag its selection to pan. Overview, Diagnostics and Graphs share the range. Select the right edge to follow new data. The last five minutes retain report detail. Older history uses bounded, progressively coarser bins.",
-        "Lines are interval averages across reporting workers. No smoothing is applied; gaps are unavailable. Bins spanning unresolved gaps are omitted.",
+        "Drag the time slider handles to zoom; drag its selection to pan. Overview, Diagnostics and Graphs share the range. Select the right edge to follow new data. Selections within the last five minutes use 2 s bins. Older history uses at most 600 bins per role, doubling in width as the task runs.",
+        "Each step is one stored bin: counters of every reporting interval overlapping it, shared by covered time, then divided (for example compute seconds / busy-meter seconds). No smoothing is applied; gaps are unavailable.",
       ]} />
     </Stack>
     <LoadingStatus loading={loading} label="Loading performance history…" />
@@ -82,8 +82,8 @@ const PerformanceGraphs = ({ runId, taskId = null, selection = null, onSelection
     {full?.bounds ? <>
       <PanelCollection panelSpecs={full.panels} panelStates={states} panelValues={values} onPanelValueChange={changeView} />
       <Typography variant="body2" color="text.secondary">
-        {measured.resolution_ms != null && <>Stored historical resolution: {seconds(measured.resolution_ms / 1000)}. </>}
-        Display bins: {seconds(measured.bin_seconds)}. Observed report spacing: {measured.cadence.map((cadence, index) =>
+        {measured.bin_seconds != null && <>Bin width: {seconds(measured.bin_seconds)}. </>}
+        Observed report spacing: {measured.cadence.map((cadence, index) =>
           `${index === 0 ? "evaluators" : "sampler"} ${cadence.intervals ? `${seconds(cadence.total_seconds / cadence.intervals)} average` : "unavailable"}`,
         ).join("; ")}.
       </Typography>

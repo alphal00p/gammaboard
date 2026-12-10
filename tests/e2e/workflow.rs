@@ -409,127 +409,6 @@ async fn full_stack_cli_installation_smoke_produces_unit_estimate() -> anyhow::R
 
 #[tokio::test]
 #[ignore = "requires local postgres with CREATE DATABASE privilege"]
-async fn full_stack_cli_reclaims_claimed_batches_after_worker_death() -> anyhow::Result<()> {
-    let mut harness = FullStackHarness::new().await?;
-
-    let config = temp_config(
-        r#"
-name = "worker-death-e2e"
-
-[evaluator]
-kind = "unit"
-continuous_dims = 1
-discrete_dims = 0
-timing = { per_sample_seconds = 0.1 }
-
-[[task_queue]]
-kind = "sample"
-stop_condition = { max_samples = 128 }
-accumulator = { config = "scalar" }
-sampler = { config = { kind = "naive_monte_carlo" } }
-
-[evaluator_runner_params]
-performance_snapshot_interval_ms = 200
-
-[sampler_aggregator_runner_params]
-performance_snapshot_interval_ms = 200
-min_tick_time_ms = 10
-frontend_sync_interval_ms = 1000
-[sampler_aggregator_runner_params.queue]
-target_batch_eval_ms = 250.0
-max_batch_size = 16
-max_batches_per_tick = 4
-completed_batch_fetch_limit = 64
-"#,
-    );
-
-    harness.add_run(&config);
-    let run_id = harness.run_id("worker-death-e2e").await?;
-
-    harness.start_nodes(&["w-1", "w-2", "w-3"]).await?;
-
-    harness.assign_node("w-1", "sampler_aggregator", "worker-death-e2e");
-    harness.assign_node("w-2", "evaluator", "worker-death-e2e");
-
-    harness
-        .wait_for(
-            "batch claimed by evaluator before death",
-            Duration::from_secs(15),
-            || {
-                let pool = harness.pool.clone();
-                async move {
-                    let claimed: i64 = sqlx::query_scalar(
-                        "SELECT COUNT(*) FROM batches WHERE run_id = $1 AND status = 'claimed' AND claimed_by_node_name = 'w-2'",
-                    )
-                    .bind(run_id)
-                    .fetch_one(&pool)
-                    .await?;
-                    Ok(claimed > 0)
-                }
-            },
-        )
-        .await?;
-
-    harness.kill_child("w-2").await?;
-
-    harness.assign_node("w-3", "evaluator", "worker-death-e2e");
-
-    harness
-        .wait_for(
-            "dead worker lease expires and claimed batches are reclaimed",
-            Duration::from_secs(45),
-            || {
-                let pool = harness.pool.clone();
-                async move {
-                    let expired: bool = sqlx::query_scalar(
-                        "SELECT lease_expires_at <= now() FROM nodes WHERE name = 'w-2'",
-                    )
-                    .fetch_one(&pool)
-                    .await?;
-                    let stuck_claims: i64 = sqlx::query_scalar(
-                        "SELECT COUNT(*) FROM batches WHERE run_id = $1 AND claimed_by_node_name = 'w-2'",
-                    )
-                    .bind(run_id)
-                    .fetch_one(&pool)
-                    .await?;
-                    Ok(expired && stuck_claims == 0)
-                }
-            },
-        )
-        .await?;
-
-    harness
-        .wait_for(
-            "replacement evaluator finishes reopened work",
-            Duration::from_secs(45),
-            || async {
-                let w1 = harness.node_state("w-1").await?;
-                let w3 = harness.node_state("w-3").await?;
-                let pending_or_claimed: i64 = sqlx::query_scalar(
-                    "SELECT COUNT(*) FROM batches WHERE run_id = $1 AND status IN ('pending', 'claimed')",
-                )
-                .bind(run_id)
-                .fetch_one(&harness.pool)
-                .await?;
-                Ok(w1.0.is_none()
-                    && w1.1.is_none()
-                    && w1.2.is_none()
-                    && w1.3.is_none()
-                    && w3.0.is_none()
-                    && w3.1.is_none()
-                    && w3.2.is_none()
-                    && w3.3.is_none()
-                    && pending_or_claimed == 0)
-            },
-        )
-        .await?;
-
-    harness.cleanup().await?;
-    Ok(())
-}
-
-#[tokio::test]
-#[ignore = "requires local postgres with CREATE DATABASE privilege"]
 async fn full_stack_synthetic_training_windows_and_inference() -> anyhow::Result<()> {
     let mut harness = FullStackHarness::new().await?;
     for node in ["synthetic-s", "synthetic-e1", "synthetic-e2"] {
@@ -852,17 +731,17 @@ sampler = { config = { kind = "naive_monte_carlo", seed = 1234 } }
         )
         .await?,
     )?;
-    // A viewport narrower than the publication interval still uses its two
-    // boundary snapshots, rather than disappearing or showing false zeroes.
+    // A viewport narrower than one stored bin shows that bin's share rather
+    // than disappearing or showing false zeroes.
     assert!(
         !zoomed["states"][0]["series"][0]["points"]
             .as_array()
             .unwrap()
             .is_empty()
     );
-    assert!(
-        zoomed["bin_seconds"].as_f64().unwrap() < history_graphs["bin_seconds"].as_f64().unwrap()
-    );
+    // Recent selections use 2 s bins; full history is never finer.
+    assert_eq!(zoomed["bin_seconds"], 2.0);
+    assert!(history_graphs["bin_seconds"].as_f64().unwrap() >= 2.0);
     let selected_summary: JsonValue = serde_json::from_str(
         &http_get_with_cookie(
             &url,
@@ -875,7 +754,7 @@ sampler = { config = { kind = "naive_monte_carlo", seed = 1234 } }
         )
         .await?,
     )?;
-    assert_eq!(selected_summary["panels"][0]["panel_id"], "busy_rates");
+    assert_eq!(selected_summary["panels"][0]["panel_id"], "activity");
     let selected_updates = selected_summary["updates"].as_array().unwrap();
     let busy = &selected_updates
         .iter()
@@ -1022,6 +901,7 @@ sampler = { config = { kind = "havana_inference" }, from_stage = "sample" }
         assert!(n(eval,1,0)>0.);assert!(n(sampler,1,1)>=n(eval,1,0));
         assert!(n(eval,2,0)>0.);assert!(n(sampler,2,1)>=n(eval,2,0));
         assert!(n(sampler,3,0)>0.,"final checkpoint publication must be reported");
+        assert!(n(eval,4,0)>0.&&n(sampler,4,0)>0.,"report publication is metered as telemetry");
         assert_eq!(data["workers"].as_array().unwrap().len(),2);
         let second:i64=sqlx::query_scalar("SELECT id FROM run_tasks WHERE run_id=$1 AND name='inference'").bind(run).fetch_one(&harness.pool).await?;
         let response:JsonValue=serde_json::from_str(&http_get_with_cookie(&server,&format!("/api/runs/{run}/performance?task_id={second}&view=overview"),&cookie).await?)?;

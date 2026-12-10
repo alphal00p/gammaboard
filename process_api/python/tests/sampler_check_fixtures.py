@@ -293,7 +293,7 @@ class OpaqueArgsSampler(UniformSampler):
             "save_path": None,
             "private": {"setting": [1, 2]},
         }
-        assert init_args in ({}, {"private": {"destination": True}})
+        assert init_args == {"private": {"destination": True}}
         return cls(domain=domain, evaluator_metadata=evaluator_metadata, **init_args)
 
 
@@ -412,14 +412,6 @@ class HungSampler(UniformSampler):
         time.sleep(60)
 
 
-class OnlyContinuous(UniformSampler):
-    def __init__(self, **kwargs):
-        domain = kwargs["domain"]
-        if not isinstance(domain, RectangularDomain) or domain.discrete_cardinalities:
-            raise ValueError("only supports a continuous domain")
-        super().__init__(**kwargs)
-
-
 class BrokenStage(UniformSampler):
     @classmethod
     def from_stage(cls, **kwargs):
@@ -436,26 +428,26 @@ def main():
 
     parser = argparse.ArgumentParser()
     parser.add_argument("sampler")
-    parser.add_argument("--legacy", action="store_true")
+    parser.add_argument("--without-notifications", action="store_true")
     options = parser.parse_args()
     assert os.environ["GAMMABOARD_PROCESS_RUNTIME"] == "command"
     assert os.environ["GAMMABOARD_PROCESS_WORKER"] == "sampler"
     target = globals()[options.sampler]
-    if not options.legacy:
+    if not options.without_notifications:
         run_sampler(target)
         return
 
-    class LegacyWorker(_SamplerWorker):
+    class UnadvertisedWorker(_SamplerWorker):
         def handle(self, method, params, req_binary=b""):
             if method == "checkpoint_committed":
-                raise ValueError("legacy worker received an unadvertised notification")
+                raise ValueError("worker received an unadvertised notification")
             result = super().handle(method, params, req_binary)
             if method == "initialize":
                 result.pop("checkpoint_committed", None)
             return result
 
     install_print_redirect()
-    LegacyWorker(target).run()
+    UnadvertisedWorker(target).run()
 
 
 if __name__ == "__main__":

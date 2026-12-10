@@ -279,8 +279,8 @@ Values and training feedback still receive their outer weight in the host.
 
 Python providers implement `descriptor()` and `evaluate(..., request)`, returning
 `EvaluationBatch`. `request.weights` supplies the outer weights for sparse
-`ObservableContribution` objects. Legacy per-draw snapshot bundles remain
-unweighted and receive their weights in the host. Do not return both representations.
+`ObservableContribution` objects. Per-draw snapshot bundles are unweighted and
+receive their weights in the host. Do not return both representations.
 The descriptor declares components, optional channels and an optional observable
 definition. Rust providers use the same `Evaluator`/`SampleOutput` boundary.
 

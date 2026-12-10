@@ -140,10 +140,10 @@ async fn live_fixed_batch_override_preserves_other_defaults() {
 }
 
 #[tokio::test]
-async fn training_tuning_inherits_defaults_and_round_trips_legacy_policy() {
+async fn training_tuning_inherits_defaults_and_round_trips_policy() {
     let base = recording_queue(RecordingStore::default()).config().clone();
     let tuning: SamplerQueueTuning = serde_json::from_value(serde_json::json!({
-        "training_scheduling": "regular", "min_training_batch_eval_ms": 0.0
+        "training_scheduling": "uniform", "min_training_batch_eval_ms": 0.0
     }))
     .unwrap();
     tuning.validate().unwrap();
@@ -155,7 +155,7 @@ async fn training_tuning_inherits_defaults_and_round_trips_legacy_policy() {
     config.apply_tuning(&tuning);
     assert_eq!(
         config.training_scheduling,
-        super::super::TrainingScheduling::Regular
+        super::super::TrainingScheduling::Uniform
     );
     assert_eq!(config.min_training_batch_eval_ms, 0.0);
     assert_eq!(config.target_batch_eval_ms, base.target_batch_eval_ms);
@@ -163,15 +163,20 @@ async fn training_tuning_inherits_defaults_and_round_trips_legacy_policy() {
     restored.apply_tuning(&SamplerQueueTuning::default());
     assert_eq!(restored, base);
 
-    let mut old = serde_json::to_value(&base).unwrap();
-    old.as_object_mut()
+    // Both keys are optional in a queue configuration.
+    let mut omitted = serde_json::to_value(&base).unwrap();
+    omitted
+        .as_object_mut()
         .unwrap()
         .remove("min_training_batch_eval_ms");
-    old.as_object_mut().unwrap().remove("training_scheduling");
-    let old: SamplerQueueConfig = serde_json::from_value(old).unwrap();
-    assert_eq!(old.min_training_batch_eval_ms, 2.0);
+    omitted
+        .as_object_mut()
+        .unwrap()
+        .remove("training_scheduling");
+    let omitted: SamplerQueueConfig = serde_json::from_value(omitted).unwrap();
+    assert_eq!(omitted.min_training_batch_eval_ms, 2.0);
     assert_eq!(
-        old.training_scheduling,
+        omitted.training_scheduling,
         super::super::TrainingScheduling::Auto
     );
     let encoded = toml::to_string(&tuning).unwrap();
@@ -190,7 +195,7 @@ async fn training_tuning_inherits_defaults_and_round_trips_legacy_policy() {
     for bad in ["nan", "inf", "-0.1"] {
         let encoded = format!(
             "{}\nmin_training_batch_eval_ms = {bad}\n",
-            toml::to_string(&old)
+            toml::to_string(&base)
                 .unwrap()
                 .lines()
                 .filter(|line| !line.starts_with("min_training_batch_eval_ms"))
@@ -204,7 +209,7 @@ async fn training_tuning_inherits_defaults_and_round_trips_legacy_policy() {
 #[tokio::test]
 async fn configurable_useful_floor_applies_to_both_training_policies_only() {
     for mode in [
-        super::super::TrainingScheduling::Regular,
+        super::super::TrainingScheduling::Uniform,
         super::super::TrainingScheduling::Guided,
     ] {
         let mut queue = recording_queue(RecordingStore::default());

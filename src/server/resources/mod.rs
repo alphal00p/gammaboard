@@ -62,13 +62,8 @@ pub(super) fn revision(value: &impl Serialize) -> String {
     )
 }
 
-pub(crate) use crate::performance::Combine;
-
 pub(super) fn encode(value: &impl Serialize) -> Result<Value, ApiError> {
     serde_json::to_value(value).map_err(|error| ApiError::Internal(error.to_string()))
-}
-pub(super) fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, ApiError> {
-    serde_json::from_value(value).map_err(|error| ApiError::Internal(error.to_string()))
 }
 
 #[cfg(test)]

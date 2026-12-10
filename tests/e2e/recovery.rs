@@ -300,7 +300,47 @@ args = {{ training = {training}, window = 8191, offset = {offset} }}
                 self.harness.start_node("s").await?;
             }
             Action::KillEvaluator => {
-                self.replace(if rng.random() { "e0" } else { "e1" }).await?;
+                // Kill an evaluator while it holds claimed work. Once its lease
+                // is gone the claims reopen and the survivor picks them up.
+                let node = if rng.random() { "e0" } else { "e1" };
+                let claimed = "SELECT count(*) FROM batches WHERE run_id=$1 AND status='claimed' AND claimed_by_node_name=$2";
+                self.harness
+                    .wait_for(
+                        format!("{node} owns work before it dies"),
+                        Duration::from_secs(10),
+                        || async {
+                            Ok(sqlx::query_scalar::<_, i64>(claimed)
+                                .bind(self.run)
+                                .bind(node)
+                                .fetch_one(&self.harness.pool)
+                                .await?
+                                > 0)
+                        },
+                    )
+                    .await?;
+                self.harness.kill_child(node).await?;
+                let stranded: i64 = sqlx::query_scalar(claimed)
+                    .bind(self.run)
+                    .bind(node)
+                    .fetch_one(&self.harness.pool)
+                    .await?;
+                self.event(json!({"killed":node,"stranded_claims":stranded}))?;
+                self.harness.expire_node(node).await?;
+                self.harness
+                    .wait_for(
+                        "dead worker claims are reclaimed",
+                        Duration::from_secs(45),
+                        || async {
+                            Ok(sqlx::query_scalar::<_, i64>(claimed)
+                                .bind(self.run)
+                                .bind(node)
+                                .fetch_one(&self.harness.pool)
+                                .await?
+                                == 0)
+                        },
+                    )
+                    .await?;
+                self.harness.start_node(node).await?;
             }
             Action::RestartFleet => {
                 // No orderly checkpoint: all new processes recover using the existing DB.

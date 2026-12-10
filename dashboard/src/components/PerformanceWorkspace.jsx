@@ -17,7 +17,9 @@ import { updateRunTaskQueueTuning } from "../services/api";
 import { asArray } from "../utils/collections";
 import { compareNodesByName, nodeNameOf } from "../utils/nodes";
 
-const OVERVIEW_PANELS = new Set(["performance_overview", "busy_rates", "measurement_window", "database_payload_traffic"]);
+const OVERVIEW_PANELS = new Set(["activity", "busy_rates", "database_payload_traffic", "performance_overview", "task_totals", "measurement_window"]);
+// Per-worker tables that follow the evaluator filter.
+const EVALUATOR_TABLES = new Set(["evaluator_diagnostics", "evaluator_lifetime"]);
 const ACTIVITY_HELP = {
   title: "How activity is measured",
   text: "Time-weighted average across reporting workers in each role: 100 × sum(active seconds) / sum(observed worker seconds). Longer reporting spans carry more weight; allocated CPU cores are not part of the denominator.\n\n" +
@@ -111,11 +113,11 @@ const PerformanceWorkspaceContent = (props) => {
   const visibleSpecs = asArray(panelSpecs).filter((spec) => visible(spec.panel_id));
   const ids = new Set(visibleSpecs.map((spec) => spec.panel_id));
   const visibleStates = asArray(panelStates).filter((state) => ids.has(state.panel_id)).map((state) =>
-    state.panel_id === "evaluator_diagnostics" && evaluatorNodeName
+    EVALUATOR_TABLES.has(state.panel_id) && evaluatorNodeName
       ? { ...state, rows: asArray(state.rows).filter((row) => row[0] === evaluatorNodeName) } : state);
   const evaluatorNames = [...new Set([
     ...evaluators.map(nodeNameOf),
-    ...asArray(panelStates).filter((state) => state.panel_id === "evaluator_diagnostics").flatMap((state) => asArray(state.rows).map((row) => row[0])),
+    ...asArray(panelStates).filter((state) => EVALUATOR_TABLES.has(state.panel_id)).flatMap((state) => asArray(state.rows).map((row) => row[0])),
     ...(selectedNode ? [selectedNode] : []),
   ])].sort();
   const unavailable = error || !isConnected;

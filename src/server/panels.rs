@@ -10,30 +10,19 @@ pub enum PanelKind {
     ScalarTimeseries,
     MultiTimeseries,
     TickBreakdown,
-    Svg,
     Image2d,
     Progress,
     KeyValue,
     Table,
-    Histogram,
     Text,
 }
 
+/// Scalar images are always coloured from their own min to max.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ImageColorMode {
     ScalarHeatmap,
-    VectorMagnitude,
     ComplexPhase,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ImageNormalizationMode {
-    MinMax,
-    Symmetric,
-    ZeroCentered,
-    Linear,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -136,8 +125,6 @@ pub struct PlotPoint {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub break_before: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub x_sampler_uptime_ms: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub x_completed_samples_total: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub y_min: Option<f64>,
@@ -199,14 +186,6 @@ pub struct KeyValueEntry {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HistogramBin {
-    pub start: f64,
-    pub stop: f64,
-    pub value: f64,
-    pub error: f64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TickBreakdownSegment {
     pub key: String,
     pub label: String,
@@ -263,13 +242,6 @@ pub enum PanelState {
         total_ms: f64,
         segments: Vec<TickBreakdownSegment>,
     },
-    Svg {
-        panel_id: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        svg: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        message: Option<String>,
-    },
     Image2d {
         panel_id: String,
         width: usize,
@@ -282,11 +254,8 @@ pub enum PanelState {
         x_range: [f64; 2],
         y_range: [f64; 2],
         color_mode: ImageColorMode,
-        normalization_mode: ImageNormalizationMode,
         #[serde(skip_serializing_if = "Option::is_none")]
         metric_label: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        metric_mode: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         x_label: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -314,16 +283,6 @@ pub enum PanelState {
         row_keys: Option<Vec<String>>,
         #[serde(skip_serializing_if = "Option::is_none")]
         payload: Option<JsonValue>,
-    },
-    Histogram {
-        panel_id: String,
-        bins: Vec<HistogramBin>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        controls: Option<JsonValue>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        overlay_alignment: Option<String>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        overlay_histograms: Vec<JsonValue>,
     },
     Text {
         panel_id: String,
@@ -622,12 +581,10 @@ impl PanelState {
             | Self::ScalarTimeseries { panel_id, .. }
             | Self::MultiTimeseries { panel_id, .. }
             | Self::TickBreakdown { panel_id, .. }
-            | Self::Svg { panel_id, .. }
             | Self::Image2d { panel_id, .. }
             | Self::Progress { panel_id, .. }
             | Self::KeyValue { panel_id, .. }
             | Self::Table { panel_id, .. }
-            | Self::Histogram { panel_id, .. }
             | Self::Text { panel_id, .. } => panel_id,
         }
     }

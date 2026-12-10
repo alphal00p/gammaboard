@@ -262,22 +262,29 @@ def _check_draw_correlations(histogram):
 
 
 def _check_draw_geometry(histogram):
-    """Continuous snapshots must publish FeynKit's edges; the host rejects other grids."""
+    """Snapshots must publish FeynKit's edges and flow bins; the host rejects other layouts."""
     upper = histogram.get("include_upper_edge")
     if type(upper) is not bool:
         raise ValueError("observable snapshots require a boolean include_upper_edge")
     if histogram["kind"] != "continuous":
         if upper:
             raise ValueError("discrete histograms cannot include an upper edge")
-        return
-    x_min, x_max, bins = _float(histogram["x_min"]), _float(histogram["x_max"]), histogram["bins"]
-    for index, b in enumerate(bins):
-        if (b["x_min"] != continuous_edge(x_min, x_max, len(bins), index)
-                or b["x_max"] != continuous_edge(x_min, x_max, len(bins), index + 1)):
-            raise ValueError(
-                f"bin {index} edges differ from (x_max - x_min) * (i / n_bins) + x_min; "
-                "use continuous_edge"
-            )
+        flows = (None, None), (None, None)
+    else:
+        x_min, x_max, bins = _float(histogram["x_min"]), _float(histogram["x_max"]), histogram["bins"]
+        for index, b in enumerate(bins):
+            if (b["x_min"] != continuous_edge(x_min, x_max, len(bins), index)
+                    or b["x_max"] != continuous_edge(x_min, x_max, len(bins), index + 1)):
+                raise ValueError(
+                    f"bin {index} edges differ from (x_max - x_min) * (i / n_bins) + x_min; "
+                    "use continuous_edge"
+                )
+        flows = (None, x_min), (x_max, None)
+    # Continuous underflow ends at x_min and overflow starts at x_max; discrete flows have no edges.
+    for name, (low, high) in zip(("underflow_bin", "overflow_bin"), flows):
+        b = histogram[name]
+        if (b["x_min"], b["x_max"], b["bin_id"]) != (low, high, None):
+            raise ValueError(f"{name} must span x_min={low}, x_max={high} without a bin_id")
 
 
 def _check_cross_moment(moment):

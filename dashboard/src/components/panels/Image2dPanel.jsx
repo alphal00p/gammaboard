@@ -1,16 +1,14 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Box, Button, Card, CardContent, MenuItem, TextField, Typography, useTheme } from "@mui/material";
-import { PanelHeader, ControlBar } from "../common/PanelChrome";
+import { Box, Card, CardContent, Typography, useTheme } from "@mui/material";
+import { PanelHeader } from "../common/PanelChrome";
 import { asArray } from "../../utils/collections";
 import { formatScientific } from "../../utils/formatters";
 import { EmptyPlotPanel } from "./BasicPanels";
 import FigureExportActions from "./FigureExportActions";
-import HeatmapColorLimitControl from "./HeatmapColorLimitControl";
 import ComplexPhaseLegend from "./ComplexPhaseLegend";
 import { complexPhaseColorForValue } from "./complexColors";
 import { FULL_ZOOM, normalizeZoomRange, readYZoomFromPanelValue, readZoomFromPanelValue, writeZoomPanelValue } from "./panelView";
-import { buildScalarHeatmapScale, heatmapColorForValue, heatmapLegendGradient, isZeroCenteredScale,
-  readHeatmapColorLimits, resetHeatmapColorLimits, writeHeatmapColorLimit } from "./heatmapColors";
+import { buildScalarHeatmapScale, heatmapColorForValue, heatmapLegendGradient } from "./heatmapColors";
 
 const HEATMAP_LEGEND_WIDTH = 116;
 const HEATMAP_LEGEND_GAP = 12;
@@ -69,28 +67,13 @@ const visiblePlotRect = (canvasWidth, canvasHeight, margins) => ({
   height: Math.max(1, canvasHeight - margins.top - margins.bottom),
 });
 
-const heatmapMetricLabel = (panelId, metricLabel = null) => {
-  if (typeof metricLabel === "string" && metricLabel.trim()) return metricLabel.trim();
-  if (typeof panelId !== "string") return "value";
-  if (panelId.includes("oversampling")) return "PDF / |integrand| - 1";
-  if (panelId.includes("log_pdf")) return "log10(normalized PDF)";
-  if (panelId.includes("log_integrand")) return "log10(normalized integrand)";
-  return "value";
-};
+const heatmapMetricLabel = (metricLabel) =>
+  typeof metricLabel === "string" && metricLabel.trim() ? metricLabel.trim() : "value";
 
-const heatmapTooltipValueLines = (panelId, value, metricLabel = null, metricMode = null) => {
+const heatmapTooltipValueLines = (value, metricLabel) => {
   const numeric = Number(value);
   if (!Number.isFinite(numeric)) return ["value: n/a"];
-  const label = heatmapMetricLabel(panelId, metricLabel);
-  const lines = [`${label}: ${formatScientific(numeric, 6)}`];
-  if (typeof panelId === "string" && panelId.includes("oversampling")) {
-    const ratio = metricMode === "log10_ratio" ? 10 ** numeric : numeric + 1;
-    if (Number.isFinite(ratio)) lines.push(`PDF / |integrand|: ${formatScientific(ratio, 6)}`);
-  } else if (typeof panelId === "string" && panelId.startsWith("pdf_adaptation_")) {
-    const factor = 10 ** numeric;
-    if (Number.isFinite(factor)) lines.push(`linear factor: ${formatScientific(factor, 6)}`);
-  }
-  return lines;
+  return [`${heatmapMetricLabel(metricLabel)}: ${formatScientific(numeric, 6)}`];
 };
 
 const complexTooltipValueLines = (re, im, metricLabel = null) => {
@@ -106,11 +89,10 @@ const complexTooltipValueLines = (re, im, metricLabel = null) => {
   ];
 };
 
-const HeatmapScaleLegend = ({ zmin, zmax, normalizationMode, panelId, metricLabel = null }) => {
+const HeatmapScaleLegend = ({ zmin, zmax, metricLabel = null }) => {
   const max = Number(zmax);
   const min = Number(zmin);
-  const showMidpoint = isZeroCenteredScale(normalizationMode) && min < 0 && max > 0;
-  const label = heatmapMetricLabel(panelId, metricLabel);
+  const label = heatmapMetricLabel(metricLabel);
   return (
     <Box sx={{ display: "grid", gap: 0.75 }}>
       <Typography variant="caption" color="text.secondary" sx={{ lineHeight: 1.15 }}>
@@ -123,7 +105,7 @@ const HeatmapScaleLegend = ({ zmin, zmax, normalizationMode, panelId, metricLabe
             height: "100%",
             borderRadius: 0.75,
             border: "1px solid", borderColor: "divider",
-            background: heatmapLegendGradient(min, max, normalizationMode),
+            background: heatmapLegendGradient,
           }}
         />
         <Box sx={{ position: "relative", minWidth: 0 }}>
@@ -133,22 +115,6 @@ const HeatmapScaleLegend = ({ zmin, zmax, normalizationMode, panelId, metricLabe
           >
             {formatScientific(max, 3)}
           </Typography>
-          {showMidpoint ? (
-            <Typography
-              variant="caption"
-              sx={{
-                position: "absolute",
-                top: "50%",
-                left: 0,
-                transform: "translateY(-50%)",
-                color: "text.primary",
-                fontFamily: "monospace",
-                fontWeight: 700,
-              }}
-            >
-              0
-            </Typography>
-          ) : null}
           <Typography
             variant="caption"
             sx={{ position: "absolute", bottom: -3, left: 0, color: "text.secondary", fontFamily: "monospace" }}
@@ -170,9 +136,7 @@ const ScalarImageHeatmapPanel = ({
   imagValues = null,
   invalidIndices,
   colorMode = "scalar_heatmap",
-  normalizationMode,
   metricLabel = null,
-  metricMode = null,
   xLabel = "t",
   yLabel = "s",
   xRange,
@@ -187,15 +151,9 @@ const ScalarImageHeatmapPanel = ({
   const dragRef = useRef(null);
   const [panelWidth, setPanelWidth] = useState(0);
   const [tooltip, setTooltip] = useState(null);
-  const [colorResetVersion, setColorResetVersion] = useState(0);
   const totalCells = Math.max(0, width * height);
   const boundedValues = useMemo(() => values.slice(0, totalCells), [totalCells, values]);
   const boundedImagValues = useMemo(() => (imagValues ? imagValues.slice(0, totalCells) : null), [imagValues, totalCells]);
-  const supportsColorScale = ["zero_centered", "linear"].includes(normalizationMode) && colorMode !== "complex_phase";
-  const supportsColorLimits = supportsColorScale && panelId && typeof onValueChange === "function";
-  const colorScale = supportsColorScale && ["zero_centered", "linear"].includes(value?.colorScale)
-    ? value.colorScale : normalizationMode;
-  const colorLimits = readHeatmapColorLimits(value, metricMode, colorScale);
   const complexMaxMagnitude = useMemo(() => {
     if (colorMode !== "complex_phase" || !boundedImagValues) return 0;
     return boundedValues.reduce((max, re, index) => {
@@ -205,13 +163,9 @@ const ScalarImageHeatmapPanel = ({
       return Math.max(max, Math.hypot(re, im));
     }, 0);
   }, [boundedImagValues, boundedValues, colorMode, invalidIndices]);
-  const defaultScale = useMemo(
-    () => buildScalarHeatmapScale(boundedValues, colorScale, null, invalidIndices),
-    [boundedValues, invalidIndices, colorScale],
-  );
   const { zmin, zmax } = useMemo(
-    () => buildScalarHeatmapScale(boundedValues, colorScale, colorLimits, invalidIndices),
-    [boundedValues, colorLimits, invalidIndices, colorScale],
+    () => buildScalarHeatmapScale(boundedValues, invalidIndices),
+    [boundedValues, invalidIndices],
   );
   const heatmapMargins = useMemo(() => ({ left: 56, right: 24, top: 16, bottom: 44 }), []);
   const zoomRange = useMemo(() => readZoomFromPanelValue(value, FULL_ZOOM), [value]);
@@ -267,7 +221,7 @@ const ScalarImageHeatmapPanel = ({
             ? [255, 0, 255]
             : colorMode === "complex_phase" && boundedImagValues
               ? complexPhaseColorForValue(boundedValues[sourceIndex], boundedImagValues[sourceIndex], complexMaxMagnitude)
-              : heatmapColorForValue(boundedValues[sourceIndex], zmin, zmax, colorScale);
+              : heatmapColorForValue(boundedValues[sourceIndex], zmin, zmax);
           image.data[targetIndex] = rgb[0];
           image.data[targetIndex + 1] = rgb[1];
           image.data[targetIndex + 2] = rgb[2];
@@ -331,7 +285,6 @@ const ScalarImageHeatmapPanel = ({
     heatmapMargins,
     height,
     invalidIndices,
-    colorScale,
     panelWidth,
     width,
     xRange,
@@ -424,7 +377,7 @@ const ScalarImageHeatmapPanel = ({
             `${yLabel || "y"}: ${formatScientific(parameterAtRasterIndex(yRange, height, row), 4)}`,
             ...(colorMode === "complex_phase" && boundedImagValues
               ? complexTooltipValueLines(boundedValues[index], boundedImagValues[index], metricLabel)
-              : heatmapTooltipValueLines(panelId, boundedValues[index], metricLabel, metricMode)),
+              : heatmapTooltipValueLines(boundedValues[index], metricLabel)),
           ];
       return {
         x: Math.min(point.width - 180, point.x + 12),
@@ -440,8 +393,6 @@ const ScalarImageHeatmapPanel = ({
       height,
       invalidIndices,
       metricLabel,
-      metricMode,
-      panelId,
       width,
       xRange,
       xLabel,
@@ -543,13 +494,11 @@ const ScalarImageHeatmapPanel = ({
                 values,
                 imag_values: imagValues,
                 invalid_indices: Array.from(invalidIndices || []),
-                normalization_mode: colorScale,
                 color_mode: colorMode,
                 ...(colorMode === "complex_phase"
                   ? { phase_range_radians: [-Math.PI, Math.PI], magnitude_range: [0, complexMaxMagnitude] }
                   : { color_range: [zmin, zmax] }),
                 metric_label: metricLabel,
-                metric_mode: metricMode,
               },
             }}
             elementRef={figureRef}
@@ -560,51 +509,6 @@ const ScalarImageHeatmapPanel = ({
             }
           />
         </PanelHeader>
-        {supportsColorLimits ? (
-          <ControlBar sx={{ mb: 2 }}>
-            <TextField
-              select
-              label="Color scale"
-              size="small"
-              value={colorScale}
-              slotProps={{ select: { inputProps: { "aria-label": "Color scale" } } }}
-              onChange={(event) => onValueChange(panelId, {
-                ...resetHeatmapColorLimits(value), colorScale: event.target.value,
-              }, false)}
-              sx={{ minWidth: 145 }}
-            >
-              <MenuItem value="linear">linear</MenuItem>
-              <MenuItem value="zero_centered">zero-origin</MenuItem>
-            </TextField>
-            <HeatmapColorLimitControl
-              key={`min:${metricMode}:${colorScale}:${colorResetVersion}`}
-              side="min"
-              limit={zmin}
-              otherLimit={zmax}
-              defaultScale={defaultScale}
-              zeroOrigin={colorScale === "zero_centered"}
-              onChange={(next) => onValueChange(panelId, writeHeatmapColorLimit(value, metricMode, "min", next, colorScale), false)}
-            />
-            <HeatmapColorLimitControl
-              key={`max:${metricMode}:${colorScale}:${colorResetVersion}`}
-              side="max"
-              limit={zmax}
-              otherLimit={zmin}
-              defaultScale={defaultScale}
-              zeroOrigin={colorScale === "zero_centered"}
-              onChange={(next) => onValueChange(panelId, writeHeatmapColorLimit(value, metricMode, "max", next, colorScale), false)}
-            />
-            <Button
-              size="small"
-              onClick={() => {
-                setColorResetVersion((version) => version + 1);
-                onValueChange(panelId, resetHeatmapColorLimits(value), false);
-              }}
-            >
-              Auto limits
-            </Button>
-          </ControlBar>
-        ) : null}
         <Box
           ref={figureRef}
           sx={{
@@ -663,8 +567,6 @@ const ScalarImageHeatmapPanel = ({
               {colorMode === "complex_phase" ? <ComplexPhaseLegend maxMagnitude={complexMaxMagnitude} /> : <HeatmapScaleLegend
                 zmin={zmin}
                 zmax={zmax}
-                normalizationMode={colorScale}
-                panelId={panelId}
                 metricLabel={metricLabel}
               />}
             </Box>
@@ -684,9 +586,7 @@ const imagePanelPropsEqual = (left, right) =>
   left.state?.width === right.state?.width &&
   left.state?.height === right.state?.height &&
   left.state?.color_mode === right.state?.color_mode &&
-  left.state?.normalization_mode === right.state?.normalization_mode &&
   left.state?.metric_label === right.state?.metric_label &&
-  left.state?.metric_mode === right.state?.metric_mode &&
   left.state?.x_label === right.state?.x_label &&
   left.state?.y_label === right.state?.y_label &&
   left.state?.x_range === right.state?.x_range &&
@@ -705,25 +605,11 @@ const Image2dPanel = memo(({ title, state, value = undefined, onValueChange = nu
   }, [state?.imag_values]);
   const invalidIndices = useMemo(() => new Set(asArray(state?.invalid_indices)), [state?.invalid_indices]);
   const colorMode = state?.color_mode || "scalar_heatmap";
-  // Older servers used symmetric/zero_centered for every PDF heatmap.
-  // Apply the new defaults to their payloads too, leaving other images alone.
-  const normalizationMode = ["symmetric", "zero_centered"].includes(state?.normalization_mode) && state?.panel_id?.startsWith("pdf_adaptation_")
-    ? (["pdf_adaptation_log_integrand", "pdf_adaptation_log_pdf"].includes(state.panel_id) ? "linear" : "zero_centered")
-    : state?.normalization_mode || "min_max";
   const metricLabel = typeof state?.metric_label === "string" ? state.metric_label : null;
-  const metricMode = typeof state?.metric_mode === "string" ? state.metric_mode : null;
   const xLabel = typeof state?.x_label === "string" ? state.x_label : "t";
   const yLabel = typeof state?.y_label === "string" ? state.y_label : "s";
   const xRange = useMemo(() => asArray(state?.x_range), [state?.x_range]);
   const yRange = useMemo(() => asArray(state?.y_range), [state?.y_range]);
-  const scalarValues = useMemo(() => {
-    if (!imagValues || colorMode === "complex_phase") return values;
-    return values.map((re, index) => {
-      const im = imagValues[index] || 0;
-      if (!Number.isFinite(re) || !Number.isFinite(im)) return Number.NaN;
-      return Math.hypot(re, im);
-    });
-  }, [colorMode, imagValues, values]);
   if (width <= 0 || height <= 0 || values.length === 0 || invalidIndices.size >= values.length) return <EmptyPlotPanel title={title} />;
   return (
     <ScalarImageHeatmapPanel
@@ -731,13 +617,11 @@ const Image2dPanel = memo(({ title, state, value = undefined, onValueChange = nu
       panelId={state?.panel_id ?? null}
       width={width}
       height={height}
-      values={scalarValues}
+      values={values}
       imagValues={colorMode === "complex_phase" ? imagValues : null}
       invalidIndices={invalidIndices}
       colorMode={colorMode}
-      normalizationMode={normalizationMode}
       metricLabel={metricLabel}
-      metricMode={metricMode}
       xLabel={xLabel}
       yLabel={yLabel}
       xRange={xRange}

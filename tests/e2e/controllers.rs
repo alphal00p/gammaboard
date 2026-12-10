@@ -474,230 +474,6 @@ seed = 2
 
 #[tokio::test]
 #[ignore = "requires local postgres with CREATE DATABASE privilege"]
-async fn full_stack_cli_campaign_recovers_from_sampler_and_evaluator_loss() -> anyhow::Result<()> {
-    let mut harness = FullStackHarness::new().await?;
-    harness.start_nodes(&["recovery-a", "recovery-b"]).await?;
-
-    let config = temp_config(
-        r#"
-kind = "integration_campaign"
-name = "campaign-worker-recovery-e2e"
-
-[measurement]
-
-[stop_condition]
-max_total_samples = 1024
-
-[allocation]
-algorithm = "largest_variance"
-max_active_runs = 1
-min_evaluators_per_run = 1
-allocation_window_samples = 64
-min_samples_per_child = 64
-
-[[children]]
-name = "left"
-coefficient = 2.0
-
-run = '''
-name = "campaign-recovery-left"
-
-[evaluator]
-kind = "unit"
-continuous_dims = 1
-timing = { per_sample_seconds = 0.01 }
-
-[sampler_aggregator_runner_params]
-frontend_sync_interval_ms = 20
-performance_snapshot_interval_ms = 20
-
-[sampler_aggregator_runner_params.queue]
-
-max_batch_size = 16
-target_batch_eval_ms = 50.0
-
-[[task_queue]]
-name = "sample"
-kind = "sample"
-stop_condition = { max_samples = 512 }
-measurement = { selection = { kind = 'all_component_means' } }
-accumulator = { config = "scalar" }
-sampler = { config = { kind = "naive_monte_carlo", seed = 1 } }
-
-'''
-[[children]]
-name = "right"
-coefficient = -0.5
-
-run = '''
-name = "campaign-recovery-right"
-
-[evaluator]
-kind = "unit"
-continuous_dims = 1
-timing = { per_sample_seconds = 0.01 }
-
-[sampler_aggregator_runner_params]
-frontend_sync_interval_ms = 20
-performance_snapshot_interval_ms = 20
-
-[sampler_aggregator_runner_params.queue]
-
-max_batch_size = 16
-target_batch_eval_ms = 50.0
-
-[[task_queue]]
-name = "sample"
-kind = "sample"
-stop_condition = { max_samples = 512 }
-measurement = { selection = { kind = 'all_component_means' } }
-accumulator = { config = "scalar" }
-sampler = { config = { kind = "naive_monte_carlo", seed = 2 } }
-'''
-"#,
-    );
-
-    harness.add_run(&config);
-    let parent_id = harness.run_id("campaign-worker-recovery-e2e").await?;
-    harness
-        .cli()
-        .args(["run", "start", &parent_id.to_string()])
-        .assert()
-        .success();
-
-    harness
-        .wait_for(
-            "campaign has an in-flight evaluator batch before worker loss",
-            Duration::from_secs(30),
-            || async {
-                let ready: bool = sqlx::query_scalar(
-                    r#"
-                    SELECT
-                        (SELECT count(*) FROM nodes n
-                         JOIN runs r ON r.id = n.active_run_id
-                         WHERE r.parent_run_id = $1
-                           AND n.lease_expires_at > now()
-                           AND n.active_role IN ('sampler_aggregator', 'evaluator')) = 2
-                        AND EXISTS(
-                            SELECT 1 FROM batches b
-                            JOIN runs r ON r.id = b.run_id
-                            WHERE r.parent_run_id = $1 AND b.status = 'claimed'
-                        )
-                        AND (SELECT COALESCE(sum(r.nr_completed_samples), 0)
-                             FROM runs r WHERE r.parent_run_id = $1) >= 64
-                    "#,
-                )
-                .bind(parent_id)
-                .fetch_one(&harness.pool)
-                .await?;
-                Ok(ready)
-            },
-        )
-        .await?;
-
-    let lost_nodes: Vec<String> = sqlx::query_scalar(
-        r#"
-        SELECT n.name
-        FROM nodes n
-        JOIN runs r ON r.id = n.active_run_id
-        WHERE r.parent_run_id = $1
-          AND n.lease_expires_at > now()
-          AND n.active_role IN ('sampler_aggregator', 'evaluator')
-        ORDER BY n.name
-        "#,
-    )
-    .bind(parent_id)
-    .fetch_all(&harness.pool)
-    .await?;
-    anyhow::ensure!(lost_nodes.len() == 2, "expected two active child workers");
-
-    for node in &lost_nodes {
-        harness.kill_child(node).await?;
-        sqlx::query(
-            "UPDATE nodes SET lease_expires_at = now() - interval '1 second' WHERE name=$1",
-        )
-        .bind(node)
-        .execute(&harness.pool)
-        .await?;
-    }
-    for node in &lost_nodes {
-        harness.start_node(node).await?;
-    }
-
-    wait_for_task_state(&harness, parent_id, "completed", Duration::from_secs(120)).await?;
-
-    let failed_tasks: i64 = sqlx::query_scalar(
-        r#"
-        SELECT count(*)
-        FROM run_tasks t
-        JOIN runs r ON r.id = t.run_id
-        WHERE (r.id = $1 OR r.parent_run_id = $1) AND t.state = 'failed'
-        "#,
-    )
-    .bind(parent_id)
-    .fetch_one(&harness.pool)
-    .await?;
-    assert_eq!(failed_tasks, 0);
-
-    let child_progress: (i64, i64, i64) = sqlx::query_as(
-        r#"
-        SELECT count(*), sum(nr_produced_samples)::bigint, sum(nr_completed_samples)::bigint
-        FROM runs
-        WHERE parent_run_id = $1
-        "#,
-    )
-    .bind(parent_id)
-    .fetch_one(&harness.pool)
-    .await?;
-    assert_eq!(child_progress, (2, 1024, 1024));
-
-    let open_batches: i64 = sqlx::query_scalar(
-        r#"
-        SELECT count(*)
-        FROM batches b
-        JOIN runs r ON r.id = b.run_id
-        WHERE r.parent_run_id = $1 AND b.status IN ('pending', 'claimed')
-        "#,
-    )
-    .bind(parent_id)
-    .fetch_one(&harness.pool)
-    .await?;
-    assert_eq!(open_batches, 0);
-
-    let output: JsonValue = sqlx::query_scalar(
-        "SELECT controller_output FROM run_tasks WHERE run_id=$1 AND task->>'kind'='integration_campaign'",
-    )
-    .bind(parent_id)
-    .fetch_one(&harness.pool)
-    .await?;
-    assert_eq!(
-        output["combined_measurement"]["results"][0]["value"],
-        json!(1.5)
-    );
-    assert_eq!(output["children"].as_array().map(Vec::len), Some(2));
-    assert!(output["result_snapshot_id"].is_string());
-
-    let inconsistent_progress: bool = sqlx::query_scalar(
-        r#"
-        SELECT EXISTS(
-            SELECT 1 FROM runtime_logs l
-            JOIN runs r ON r.id = l.run_id
-            WHERE (r.id = $1 OR r.parent_run_id = $1)
-              AND l.fields::text LIKE '%run_tasks_progress_check%'
-        )
-        "#,
-    )
-    .bind(parent_id)
-    .fetch_one(&harness.pool)
-    .await?;
-    assert!(!inconsistent_progress);
-
-    harness.cleanup().await?;
-    Ok(())
-}
-
-#[tokio::test]
-#[ignore = "requires local postgres with CREATE DATABASE privilege"]
 async fn campaign_follows_child_stages_and_freezes_shared_file() -> anyhow::Result<()> {
     let mut harness = FullStackHarness::new().await?;
     let dir = tempfile::tempdir()?;
@@ -1254,19 +1030,44 @@ sampler = {{ config = {{ kind = "naive_monte_carlo", seed = {seed} }} }}
             before, after,
             "switching A to C must leave B's sampler and evaluators in place"
         );
+        // Lose B's sampler and an evaluator that holds a claimed batch at once.
         let sampler = before
             .iter()
             .find(|(_, role)| role == "sampler_aggregator")
             .unwrap()
             .0
             .clone();
-        harness.kill_child(&sampler).await?;
-        sqlx::query("UPDATE nodes SET lease_expires_at=now()-interval '1 second' WHERE name=$1")
-            .bind(&sampler)
-            .execute(&harness.pool)
-            .await?;
-        harness.start_node(&sampler).await?;
+        let evaluator = before
+            .iter()
+            .find(|(_, role)| role == "evaluator")
+            .unwrap()
+            .0
+            .clone();
+        harness.wait_for(format!("{evaluator} holds a claimed batch"), Duration::from_secs(30), || async {
+            Ok(sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM batches WHERE status='claimed' AND claimed_by_node_name=$1)")
+                .bind(&evaluator).fetch_one(&harness.pool).await?)
+        }).await?;
+        for node in [&sampler, &evaluator] {
+            harness.kill_child(node).await?;
+            harness.expire_node(node).await?;
+        }
+        for node in [&sampler, &evaluator] {
+            harness.start_node(node).await?;
+        }
         wait_for_task_state(&harness, parent, "completed", Duration::from_secs(90)).await?;
+        let (failed, open, inconsistent): (i64, i64, bool) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM run_tasks t JOIN runs r ON r.id=t.run_id WHERE (r.id=$1 OR r.parent_run_id=$1) AND t.state='failed'),
+                    (SELECT count(*) FROM batches b JOIN runs r ON r.id=b.run_id WHERE r.parent_run_id=$1 AND b.status IN ('pending','claimed')),
+                    EXISTS(SELECT 1 FROM runtime_logs l JOIN runs r ON r.id=l.run_id WHERE (r.id=$1 OR r.parent_run_id=$1) AND l.fields::text LIKE '%run_tasks_progress_check%')",
+        )
+        .bind(parent)
+        .fetch_one(&harness.pool)
+        .await?;
+        assert_eq!(
+            (failed, open, inconsistent),
+            (0, 0, false),
+            "worker loss left failed tasks, open work or broken progress"
+        );
         let samples: (i64,i64) = sqlx::query_as("SELECT sum(t.nr_produced_samples)::bigint,sum(t.nr_completed_samples)::bigint FROM runs r JOIN run_tasks t ON t.run_id=r.id WHERE r.parent_run_id=$1")
         .bind(parent).fetch_one(&harness.pool).await?;
         assert_eq!(samples.0, samples.1);

@@ -1,161 +1,104 @@
-# Dashboard reproduction
+# Campaign dashboard reproduction
 
-Two harnesses cover different questions:
+`benchmarks/campaign_scaling.py` builds synthetic campaigns in a private database
+and times what gets slow when a campaign has many children: the campaign
+controller tick, Overview (30 s, 300 s, all), Diagnostics, Result, Observables and
+the child catalog. Recorded numbers live in [the baseline](../../docs/baseline.md).
 
-| Harness | Inputs | Measures |
-| --- | --- | --- |
-| `benchmarks/campaign_scaling.py` | Generated unit-evaluator fixture; no external states | Campaign controller, Overview, Diagnostics, Result/Observables and child catalog versus total/active children |
-| `benchmarks/dashboard_loading.py` (historical) | Frozen pre-model-13 regular/campaign export with raw reports | Original wider tab/resource inventory, including graphs and changed/unchanged history |
+You need Python 3.13 with `psycopg[binary]`, the PostgreSQL tools and a release
+build. Run everything from the repository root inside `nix develop`. Every write
+refuses anything but a loopback `dashboard_bench_*` database, and the API helper
+neither starts nor stops PostgreSQL; bring your own private server.
 
-Use Python 3.13 with `psycopg[binary]`, PostgreSQL tools and matching release builds.
-Run from the repository root, within its build environment. Each binary must use
-its own database migrated from that binary's source revision. Both harnesses reject
-writes outside loopback `dashboard_bench_*` databases. The examples below use a
-private PostgreSQL server already started by the caller; the API helper does not
-start or stop that database server.
+## The fixture
 
-## Campaign fixture and comparison
+`seed` makes one campaign per `TOTAL:ACTIVE` case (default 10:2, 100:2, 1,000:2,
+100:8, 1,000:8). Each child has a run, a task and a leased placeholder node per
+role, written directly. Everything a worker would have written goes through
+GammaBoard's own store code via the `campaign_publish` example:
 
-The default cases are 10/2, 100/2, 1,000/2, 100/8 and 1,000/8 total/active children.
-For a smoke test, pass `--cases 2:1` to both seed commands and `--repeats 1` to both
-measurement commands. Up to three changed-data rounds are available from the
-32/64/96/128-sample fixture. Every changed round publishes a different scientific
-state. This tests dashboard/controller work, not evaluator throughput.
+- one scientific result per child (a publication with histograms),
+- a stage snapshot for each finished child,
+- two performance reports per worker (sampler and evaluator), 2 s and 400 s
+  into the child, through `record_task_performance`. Finished children stopped
+  an hour before the recorded end, so the campaign series folds them in.
 
-### Build the two versions
+The scientific state is a merged unit-evaluator accumulator from
+`campaign_fixture` (needs the GammaLoop feature, but no physics state), with
+outputs at 32/64/96/128 samples. No evaluator or sampler processes run, so
+this measures dashboard and controller work, not throughput.
 
-Build current binaries in an isolated target directory:
+`measure` then runs three phases: cold (empty reduction cache, once), warm
+(nothing changed) and changed (every live child publishes a new result and
+one more report per worker before each repeat). There are three changed rounds
+at most, one per remaining fixture output.
+
+## One build
 
 ```sh
-export CARGO_TARGET_DIR="$PWD/artifacts/build-campaign-current"
 cargo build --locked --release --bin gammaboard \
-  --example campaign_fixture --example campaign_tick --example task_performance
+  --example campaign_fixture --example campaign_tick --example campaign_publish
+build=target/release
+study=$PWD/artifacts/campaign-$(date +%Y%m%d)   # fresh for every rerun
+pg_url=postgresql://postgres@127.0.0.1:5543     # your private server
+db=$pg_url/dashboard_bench_campaign
+createdb --maintenance-db="$pg_url/postgres" dashboard_bench_campaign
+for m in migrations/*.sql; do psql -q -v ON_ERROR_STOP=1 "$db" -f "$m"; done
+mkdir -p "$study"
+"$build/examples/campaign_fixture" > "$study/prototype.json"
+python benchmarks/campaign_scaling.py seed --database "$db" \
+  --prototype "$study/prototype.json" --publisher "$build/examples/campaign_publish" \
+  --output "$study/fixture" --recorded-end 2026-01-01T00:00:00+00:00 --cases 1000:2
+psql "$db" -c ANALYZE
 ```
 
-For the recorded baseline, use an archive of `11d4b2a2` in a fresh directory.
-That revision already has `task_performance`; copy the identical controller timer
-and add its example target before building:
+Seeding refuses a non-empty database and measuring refuses an existing output,
+so pick new names for a rerun. A fixed `--recorded-end` keeps wall-clock age out
+of the comparison. Leave `--cases` off for all five cases; `--cases 2:1` with
+`--repeats 1` is a quick smoke test.
+
+Start the API helper in its own terminal. It prints its loopback endpoint and
+writes it to `server.json`; stop it with Ctrl+C when done. It only ever kills
+the API process it started.
 
 ```sh
-study="$PWD/artifacts/campaign-reproduction"
-mkdir -p "$study/baseline-source"
-git archive 11d4b2a2 | tar -x -C "$study/baseline-source"
-cp benchmarks/campaign_tick.rs "$study/baseline-source/benchmarks/"
-cat >> "$study/baseline-source/Cargo.toml" <<'TOML'
-
-[[example]]
-name = "campaign_tick"
-path = "benchmarks/campaign_tick.rs"
-TOML
-GAMMABOARD_GIT_REVISION=$(git rev-parse 11d4b2a2) \
-CARGO_TARGET_DIR="$study/build-baseline" \
-cargo build --locked --release --manifest-path "$study/baseline-source/Cargo.toml" \
-  --bin gammaboard --example campaign_tick --example task_performance
+python benchmarks/campaign_scaling.py serve --database "$db" \
+  --binary "$build/gammaboard" --output "$study/server"
 ```
 
-Use the same compiler, Cargo profile and feature set. The only baseline source
-addition is the timer; the production paths remain unchanged. `campaign_fixture`
-requires the GammaLoop feature for synthetic histograms but no physics state.
-
-### Create and seed private databases
-
-Set `pg_url` to your private loopback PostgreSQL server, without a database name.
-Choose a fresh study directory and database names for every rerun; seed refuses
-nonempty databases and measure refuses existing request logs.
-
-```sh
-pg_url=postgresql://postgres@127.0.0.1:5543
-baseline_db="$pg_url/dashboard_bench_campaign_baseline"
-current_db="$pg_url/dashboard_bench_campaign_current"
-createdb --maintenance-db="$pg_url/postgres" dashboard_bench_campaign_baseline
-createdb --maintenance-db="$pg_url/postgres" dashboard_bench_campaign_current
-for migration in "$study/baseline-source"/migrations/*.sql; do
-  psql -v ON_ERROR_STOP=1 "$baseline_db" -f "$migration"
-done
-for migration in migrations/*.sql; do
-  psql -v ON_ERROR_STOP=1 "$current_db" -f "$migration"
-done
-current_build="$CARGO_TARGET_DIR/release"
-baseline_build="$study/build-baseline/release"
-"$current_build/examples/campaign_fixture" > "$study/prototype.json"
-python benchmarks/campaign_scaling.py seed --database "$baseline_db" \
-  --prototype "$study/prototype.json" --publisher "$baseline_build/examples/task_performance" \
-  --output "$study/fixture-baseline" --recorded-end 2026-01-01T00:00:00+00:00
-python benchmarks/campaign_scaling.py seed --database "$current_db" \
-  --prototype "$study/prototype.json" --publisher "$current_build/examples/task_performance" \
-  --output "$study/fixture-current" --recorded-end 2026-01-01T00:00:00+00:00
-psql "$baseline_db" -c ANALYZE
-psql "$current_db" -c ANALYZE
-```
-
-A fixed past report time avoids wall-clock freshness changing between arms. Leased
-placeholder nodes represent the active children; no worker jobs are started.
-Compare the two `fixture.json` files before measuring: their contents should match.
-
-### Serve, measure and compare
-
-Start one API helper per arm, in separate terminals. Each prints its selected
-loopback endpoint and writes it to `server.json`. Keep both helpers alive while
-measuring; stop them with Ctrl+C afterwards. They reap only their owned API process,
-including when simulated leased nodes cannot acknowledge draining.
-
-```sh
-python benchmarks/campaign_scaling.py serve --database "$baseline_db" \
-  --binary "$baseline_build/gammaboard" --output "$study/baseline/server"
-python benchmarks/campaign_scaling.py serve --database "$current_db" \
-  --binary "$current_build/gammaboard" --output "$study/current/server"
-```
-
-Set `baseline_url` and `current_url` to the printed endpoints. Do not run builds,
-correctness tests or both measurement arms concurrently.
+Then, with `url` set to the printed endpoint and nothing else heavy running:
 
 ```sh
 export TOKIO_WORKER_THREADS=4
-python benchmarks/campaign_scaling.py measure --database "$baseline_db" \
-  --url "$baseline_url" --arm baseline --fixture "$study/fixture-baseline" \
-  --output "$study/baseline/http" --publisher "$baseline_build/examples/task_performance" \
-  --controller "$baseline_build/examples/campaign_tick" --repeats 3
-python benchmarks/campaign_scaling.py measure --database "$current_db" \
-  --url "$current_url" --arm current --fixture "$study/fixture-current" \
-  --output "$study/current/http" --publisher "$current_build/examples/task_performance" \
-  --controller "$current_build/examples/campaign_tick" --repeats 3
+python benchmarks/campaign_scaling.py measure --database "$db" --url "$url" \
+  --arm current --fixture "$study/fixture" --output "$study/current/http" \
+  --publisher "$build/examples/campaign_publish" \
+  --controller "$build/examples/campaign_tick" --repeats 3
+python benchmarks/campaign_scaling.py summary --http "$study/current/http"
+```
+
+`summary` prints median cold/warm/changed milliseconds and response bytes per
+case and resource and writes `summary.csv` next to the requests.
+
+## Two builds
+
+To compare against another build, repeat the above for it with its own
+database, fixture directory (`$study/fixture-baseline`, `$study/fixture-current`),
+`--arm baseline` and its own binaries, writing to `$study/baseline/http`. Then
+
+```sh
 python benchmarks/campaign_scaling.py compare --root "$study"
 ```
 
-Outputs include every request timing, publication cost, saved responses, timing
-CSV/JSON and a numerical-equivalence record. Cold means an unbuilt reduction cache,
-not an OS-cold database. Cold is measured once; reloads use the requested number of
-repetitions. Controller timing excludes process startup. Overview 300s/All reuse the
-mirror refreshed by the preceding 30s request. A comparison rejects missing or
-duplicate trials, incorrect changed-child counts, or changed numerical results.
+checks that both arms saw the same trials, that the changed phase refreshed
+the expected children, and that results and panels agree numerically, then
+prints the speedups. Both builds need `campaign_publish`, so the oldest usable
+revision is the model-22 baseline. Measure one arm at a time.
 
-The [recorded campaign evidence](../../docs/benchmarks/2026-12-06/campaign-resources/README.md)
-can also regenerate its tables without a running service or database.
+## Outputs and caveats
 
-## Historical full dashboard inventory
-
-`dashboard_loading.py` is retained for the original model-12 fixture. Its exporter
-requires the old full raw worker history and rejects model 13+ sources, where
-pruning has made task-bound summaries authoritative. It is not a complete exporter
-of a current deployment.
-
-With the matching old source, `export --source DATABASE_URL --campaign ID --regular ID OUTPUT`
-reads a regular run and ten campaign children into a binary COPY fixture. It does
-not start workers. The particular NLO dump used for the recorded studies remains
-private and is not included in Git.
-
-Restore using `restore OUTPUT --target DATABASE_URL` into an empty database with
-the **exporting revision's schema**, before applying later migrations. For a
-current-arm comparison, then apply the remaining migrations and run its matching
-`task_performance` helper to convert the staged reports before API startup. Binary
-COPY exports are schema-specific; importing directly into a different schema is
-not supported. Campaign cache metadata is created by the subsequent migration.
-
-`measure --fixture OUTPUT --current URL --database DATABASE_URL RESULTS` accepts
-`--only-current --publisher PATH` for a new-only rerun, or `--main URL` for paired
-measurement. `report RESULTS --baseline SAVED_REQUESTS_JSONL` regenerates tables
-from saved requests without importing a database. Use `--help` for full arguments.
-
-The [model-13 report](../../docs/task-performance-measurements.md) remains a dated
-measurement. For a new reproduction needing no private dump, external samplers or
-physics states, use the current synthetic campaign fixture above.
+`requests.jsonl` holds every timing, the saved responses sit next to it, and
+`publication-N.json` records what each changed round wrote and how long it
+took. Cold means an unbuilt reduction cache, not an OS-cold database. Controller
+timing excludes process startup. Overview 300 s and All reuse the mirror that the
+preceding 30 s request refreshed.

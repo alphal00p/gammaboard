@@ -58,7 +58,9 @@ for minimal, Symbolica-only and full builds. The default includes all backends.
 and seeded recovery checks. Set `GAMMABOARD_TEST_DATABASE_URL` to a disposable
 PostgreSQL server with database-creation permission; tests create private databases.
 Use `scripts/test_e2e.sh recovery 17,41` to replay fault sequences
-and `scripts/test_e2e.sh physics` for configured physics integrations.
+and `scripts/test_e2e.sh physics` for configured physics integrations. The manually
+started [physics workflow](.github/workflows/physics.yml) generates the GammaLoop
+states these need and also runs the GammaLoop process-wrapper checks.
 
 ## License
 

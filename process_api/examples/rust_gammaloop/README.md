@@ -95,7 +95,7 @@ and extreme-point evaluation details are transported by the selected-output cont
 
 The wrapper now advertises compact binary observable transport. Supporting
 hosts receive the schema once, followed by per-sample sparse numeric bin data.
-Older hosts automatically receive JSON bundles instead. To force the compatible
+Hosts that do not advertise it receive JSON bundles instead. To force the
 JSON path (including for layouts that change during evaluation), append
 `--observable-format json` to the worker command. Both modes serialize typed
 responses directly; the host no longer clones intermediate JSON result trees.
@@ -148,8 +148,11 @@ The full-featured checks compare native and process scalar/complex values and
 per-sample observable bundles, then compare weighted histogram reduction. The
 minimal-host check exercises the actual process adapter, repeated/empty batches,
 recovery after an invalid batch, clean metadata discovery and host-side weights.
-No PostgreSQL instance is required. Use a nonzero saved integrand; a state with
-histograms exercises the observable checks most fully.
+Only the publication round trip needs PostgreSQL: set `GAMMABOARD_TEST_DATABASE_URL`
+to a migrated database. Use a nonzero saved integrand; a state with histograms
+exercises the observable checks most fully. The bundled gg → HHH state does both.
+The manual [physics workflow](../../../.github/workflows/physics.yml) generates it
+and runs these checks.
 
 ## Unified requests and diagnostics
 

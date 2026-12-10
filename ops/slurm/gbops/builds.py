@@ -95,7 +95,7 @@ def prepare(workspace, family, output=None, definition=None):
 
 
 def submit(workspace, args, slurm):
-    with Deployments(workspace, 0).locked():
+    with Deployments(workspace).locked():
         require_stopped(workspace, slurm)
         require_no_build(workspace, slurm)
         path = prepare(
@@ -168,7 +168,7 @@ def execute(path, slurm):
     record = json.loads(path.read_text())
     if record.get("job_env_file") and digest(record["job_env_file"])!=record["job_env_digest"]:
         raise ValueError("build environment snapshot was modified")
-    deployments = Deployments(record["workspace"], 0, root=Path(record["workspace"]) / "deployments")
+    deployments = Deployments(record["workspace"], root=Path(record["workspace"]) / "deployments")
     # The submitter saves its receipt before this job reads or updates the record.
     with deployments.locked():
         record = json.loads(path.read_text())

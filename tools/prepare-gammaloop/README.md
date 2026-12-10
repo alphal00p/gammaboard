@@ -33,8 +33,7 @@ intermediate save. Explicit `quit -n` skips the final save. Export paths inside
 commands are not rewritten. Built-in JSON models are bundled; custom model paths
 resolve under `--cwd`. GammaLoop's optional UFO import feature is not enabled.
 
-`prepare-gammaloop-custom` remains a `just` alias. Both recipes use the single
-Cargo example `prepare_gammaloop`.
+The recipe runs the single Cargo example `prepare_gammaloop`.
 
 `generation.toml` is a **GammaLoop generation recipe**, embedded by `main.rs`.
 The helper generates the native gg → HHH fixed pentagon (upstream GL15) amplitude and observable definitions

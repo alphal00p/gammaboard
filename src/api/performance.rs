@@ -361,12 +361,44 @@ pub async fn history(
         since < until && (1..=10000).contains(&limit),
         "history needs since < until and limit in 1..=10000"
     );
-    let mut rows:Vec<Value>=sqlx::query_scalar("SELECT r.report || jsonb_build_object('id',r.id,'task_id',r.task_id::text,'role',CASE WHEN r.role='sampler_aggregator' THEN 'sampler' ELSE r.role END) FROM task_performance_reports r JOIN task_performance_workers w USING(task_id,role,worker_id) WHERE w.run_id=$1 AND r.created_at>=$2 AND r.created_at<$3 ORDER BY r.created_at,r.role,r.id LIMIT $4")
-        .bind(run_id).bind(since).bind(until).bind(limit+1).fetch_all(store.pool()).await?;
-    let truncated = rows.len() > limit as usize;
-    rows.truncate(limit as usize);
+    // Stored bins only: 2-second bins of each task's last five minutes and its
+    // whole history at the task's current width. No raw reports are retained.
+    #[derive(sqlx::FromRow)]
+    struct Bin {
+        tier: String,
+        task_id: i64,
+        role: String,
+        start_ms: i64,
+        width_ms: i64,
+        from_ms: i64,
+        to_ms: i64,
+        v: Vec<f64>,
+    }
+    let found: Vec<Bin> = sqlx::query_as(
+        r#"SELECT b.tier,b.task_id,b.role,b.start_ms,b.width_ms,b.from_ms,b.to_ms,b.v FROM (
+            SELECT 'recent' AS tier,r.task_id,r.role,r.start_ms,2000::bigint AS width_ms,r.from_ms,r.to_ms,r.v
+                FROM task_performance_recent r JOIN task_performance_series s USING(task_id) WHERE s.run_id=$1
+            UNION ALL SELECT 'history',h.task_id,h.role,h.start_ms,2000::bigint<<s.level,h.from_ms,h.to_ms,h.v
+                FROM task_performance_bins h JOIN task_performance_series s USING(task_id) WHERE s.run_id=$1
+        ) b WHERE b.to_ms>$2 AND b.from_ms<$3 ORDER BY b.start_ms,b.task_id,b.role,b.tier LIMIT $4"#,
+    )
+    .bind(run_id)
+    .bind(since.timestamp_millis())
+    .bind(until.timestamp_millis())
+    .bind(limit + 1)
+    .fetch_all(store.pool())
+    .await?;
+    let truncated = found.len() > limit as usize;
+    let rows = found
+        .into_iter()
+        .take(limit as usize)
+        .map(|b| {
+            json!({"tier":b.tier,"task_id":b.task_id.to_string(),"role":if b.role=="sampler_aggregator" {"sampler"} else {b.role.as_str()},
+                "start_ms":b.start_ms,"width_ms":b.width_ms,"from_ms":b.from_ms,"to_ms":b.to_ms,"values":crate::performance::series::named(&b.v)})
+        })
+        .collect::<Vec<_>>();
     Ok(
-        json!({"schema_version":2,"run_id":run_id,"since":since,"until":until,"truncated":truncated,"retention_seconds":300,"scope":"task recent windows","rows":rows}),
+        json!({"schema_version":crate::compatibility::PERFORMANCE_HISTORY_SCHEMA_VERSION,"run_id":run_id,"since":since,"until":until,"truncated":truncated,"recent_seconds":crate::performance::WINDOW_MS/1000,"scope":"task series bins","rows":rows}),
     )
 }
 
@@ -380,7 +412,7 @@ pub(crate) async fn task_snapshot(
     let raw:Option<Value>=sqlx::query_scalar("SELECT jsonb_build_object('run_name',r.name,'task_name',t.name,'samples',t.nr_completed_samples,'cpu',task_cpu_seconds(t.id,t.cpu_seconds),'state',t.state) FROM run_tasks t JOIN runs r ON r.id=t.run_id WHERE t.id=$1 AND r.id=$2")
         .bind(task).bind(run).fetch_optional(store.pool()).await?;
     let raw = raw.context("task does not exist")?;
-    let reports:Vec<(String,String,Value)>=sqlx::query_as("SELECT role,worker_id,state->'previous' FROM task_performance_workers WHERE task_id=$1 ORDER BY role,worker_id")
+    let reports:Vec<(String,String,Value)>=sqlx::query_as("SELECT role,worker_id,previous FROM task_performance_workers WHERE task_id=$1 ORDER BY role,worker_id")
         .bind(task).fetch_all(store.pool()).await?;
     let at = reports
         .iter()

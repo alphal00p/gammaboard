@@ -227,8 +227,7 @@ verify the assigned roles, per-worker evaluated-sample counts, completed tasks
 and published results. A reachable socket alone does not exercise native warmup,
 sampler feedback, checkpoint handoff or observable accumulation. The
 [GL638 hybrid validation](../../docs/validation/2026-12-09-ubelix-gl638-hybrid.md)
-records a complete SSH and TCP setup; the [previous one](../../docs/validation/2026-12-08-ubelix-gl638.md)
-analyses the evaluator failures it observed.
+records a complete SSH and TCP setup.
 
 ## Optional: move the sampler into Slurm
 
@@ -292,7 +291,6 @@ before a worker can appear in the dashboard.
   GammaBoard's normal run resume controls, retaining the database and sampler
   checkpoint files. New jobs receive new runtime directories and node names.
 
-Historical test scope, hosts and measurements are in the
-[validation record](../../docs/validation/2026-12-02-hybrid-128-evaluators.md).
-Use those observations as evidence at their recorded revisions, not as a guarantee
+The 128-evaluator scale figures (model 8) are carried over in
+[the baseline](../../docs/baseline.md). Use those observations as evidence at their recorded revisions, not as a guarantee
 for a different image, GPU, network or state format.

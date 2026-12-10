@@ -1,0 +1,146 @@
+name: Physics acceptance
+
+# Manual: these tests need generated GammaLoop states and a full native build,
+# too slow for every push. No secret needed, GammaBoard builds carry their own
+# Symbolica application key (src/symbolica_license.rs).
+on:
+  workflow_dispatch:
+    inputs:
+      minimal_host:
+        description: Also check the process wrapper from a --no-default-features host (extra build)
+        type: boolean
+        default: true
+      container:
+        description: Also build the Rust example evaluator image with Apptainer and run it end to end
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  physics:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: bash
+    env:
+      GAMMABOARD_TEST_DATABASE_URL: postgresql://postgres@127.0.0.1:5400/gammaboard_db
+      GAMMABOARD_TEST_PROFILE: dev
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_DB: gammaboard_db
+        ports:
+          - 5400:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d gammaboard_db"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      # No rust-cache: a cold debug build is fine for a manual run, and its target
+      # dir would crowd the main CI caches out of the repository quota.
+      - name: Free runner disk for the debug GammaLoop binaries
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - name: Install the pinned FORM release
+        # Same pin as the cluster image. The bundled gg -> HHH card runs without
+        # FORM at the current GammaLoop pin, but state generation in general uses it.
+        run: |
+          pin=ops/slurm/jobs/form.lock.json
+          version=$(jq -r .version "$pin")
+          curl --fail --location --retry 3 "$(jq -r .url "$pin")" -o "$RUNNER_TEMP/form.tar.gz"
+          printf '%s  %s\n' "$(jq -r .sha256 "$pin")" "$RUNNER_TEMP/form.tar.gz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/form.tar.gz" -C "$RUNNER_TEMP"
+          sudo install -m755 "$RUNNER_TEMP/form-$version-x86_64-linux/form" \
+            "$RUNNER_TEMP/form-$version-x86_64-linux/tform" /usr/local/bin/
+          form -v
+      - name: Build services and GammaLoop tools
+        run: |
+          echo "PHYSICS=$RUNNER_TEMP/physics" >> "$GITHUB_ENV"
+          cargo build --locked --workspace --bins
+          cargo build --locked --example prepare_gammaloop --example gammaloop_process
+      - name: Generate GammaLoop states
+        run: |
+          mkdir -p "$PHYSICS/logs"
+          # Bundled gg -> HHH one-loop amplitude with histograms, integrand "1L".
+          target/debug/examples/prepare_gammaloop "$PHYSICS/gg_hhh" 2>&1 \
+            | tee "$PHYSICS/logs/prepare-gg_hhh.log"
+          # Scalar bubble from the lib acceptance tests, integrand "default". The
+          # reference-Gaussian e2e expects exactly this fixture.
+          GAMMABOARD_TEST_STATE_OUTPUT="$PHYSICS/acceptance" cargo test --locked --lib \
+            evaluation::evaluator::gammaloop::acceptance::reference_maps_preserve_normalization_moments_and_channel_selection \
+            -- --exact 2>&1 | tee "$PHYSICS/logs/prepare-acceptance.log"
+          test -f "$PHYSICS/acceptance/state_manifest.toml"
+          jq --arg state "$PHYSICS/gg_hhh" '.state_folder = $state' \
+            process_api/examples/rust_gammaloop/args.json > "$PHYSICS/gammaloop-args.json"
+      - name: Apply migrations
+        run: |
+          for migration in migrations/*.sql; do
+            psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5400 -U postgres \
+              -d gammaboard_db -f "$migration"
+          done
+      - name: Native evaluator keeps observable batches isolated
+        env:
+          GAMMABOARD_TEST_PHYSICS_INTEGRAND: 1L
+        run: |
+          GAMMABOARD_TEST_PHYSICS_STATE="$PHYSICS/gg_hhh" cargo test --locked --lib \
+            evaluation::evaluator::gammaloop::tests::observable_batches_are_isolated_after_mixed_modes_and_failure \
+            -- --ignored --exact 2>&1 | tee "$PHYSICS/logs/native-observables.log"
+      - name: Process wrapper matches the native evaluator
+        run: |
+          export GAMMABOARD_TEST_GAMMALOOP_PROCESS="$PWD/target/debug/examples/gammaloop_process"
+          export GAMMABOARD_TEST_GAMMALOOP_ARGS="$PHYSICS/gammaloop-args.json"
+          cargo test --locked --test rust_gammaloop_process -- --ignored 2>&1 \
+            | tee "$PHYSICS/logs/rust_gammaloop_process.log"
+      - name: Full-stack physics adapters
+        # GammaLoop reference training/inference and the Symbolica Havana PDF run.
+        run: |
+          GAMMABOARD_TEST_REFERENCE_STATE="$PHYSICS/acceptance" GAMMABOARD_E2E_OUTPUT="$PHYSICS/e2e" \
+            scripts/test_e2e.sh physics 2>&1 | tee "$PHYSICS/logs/e2e-physics.log"
+      - name: Install Apptainer
+        if: inputs.container
+        # Ubuntu 24.04 blocks unprivileged user namespaces through AppArmor, and the
+        # unprivileged image build needs them. Same Apptainer release as the cluster image.
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          curl --fail --location --retry 3 -o "$RUNNER_TEMP/apptainer.deb" \
+            https://github.com/apptainer/apptainer/releases/download/v1.5.0/apptainer_1.5.0_amd64.deb
+          sudo apt-get update
+          sudo apt-get install -y "$RUNNER_TEMP/apptainer.deb"
+          apptainer --version
+      - name: Full-stack Apptainer process evaluator
+        if: inputs.container
+        run: |
+          GAMMABOARD_E2E_OUTPUT="$PHYSICS/e2e" scripts/test_e2e.sh container 2>&1 \
+            | tee "$PHYSICS/logs/e2e-container.log"
+      - name: Process wrapper from a GammaLoop-free host
+        # Last on purpose: this rebuilds target/debug/gammaboard without GammaLoop,
+        # which the full-stack steps above must not pick up.
+        if: inputs.minimal_host
+        run: |
+          export GAMMABOARD_TEST_GAMMALOOP_PROCESS="$PWD/target/debug/examples/gammaloop_process"
+          export GAMMABOARD_TEST_GAMMALOOP_ARGS="$PHYSICS/gammaloop-args.json"
+          cargo test --locked --no-default-features --test rust_gammaloop_process -- --ignored 2>&1 \
+            | tee "$PHYSICS/logs/rust_gammaloop_process-minimal.log"
+      - name: Preserve physics evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: physics-acceptance
+          # The states are small (about 1 MB) and let a failure be replayed locally.
+          path: |
+            ${{ runner.temp }}/physics/logs/
+            ${{ runner.temp }}/physics/e2e/
+            ${{ runner.temp }}/physics/gammaloop-args.json
+            ${{ runner.temp }}/physics/gg_hhh/
+            ${{ runner.temp }}/physics/acceptance/
+          if-no-files-found: warn

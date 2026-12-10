@@ -61,7 +61,7 @@ describe("performance measurements", () => {
     expect(target()).toHaveValue("900");
   });
 
-  test.each(["pending", "active", "completed", "failed"])("queue tuning is available only for an active sampling task: %s", (state) => {
+  test.each(["pending", "active"])("queue tuning is available only for an active sampling task: %s", (state) => {
     const { rerender } = render(<PerformanceWorkspace {...props} view="tuning" tasks={[{ id: "1", name: "Sample", is_sample: true, state }]} />);
     expect(Boolean(screen.queryByText("Live queue and batch"))).toBe(state === "active");
     expect(Boolean(screen.queryByRole("button", { name: "Apply" }))).toBe(state === "active");

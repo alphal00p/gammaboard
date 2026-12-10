@@ -145,6 +145,10 @@ impl RunReadStore for PgStore {
         Ok(queries::get_registered_workers(&self.pool, run_id).await?)
     }
 
+    async fn evaluator_fleet(&self, run_id: i32) -> Result<(usize, i64, usize), StoreError> {
+        Ok(queries::evaluator_fleet(&self.pool, run_id).await?)
+    }
+
     async fn get_evaluator_performance_history(
         &self,
         run_id: i32,

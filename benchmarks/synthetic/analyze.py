@@ -69,8 +69,8 @@ def main():
         item["guided_draws"] = sum(
             r.get("policies", {}).get("schedule_guided", 0) for r in trials
         )
-        item["regular_draws"] = sum(
-            r.get("policies", {}).get("schedule_regular", 0) for r in trials
+        item["uniform_draws"] = sum(
+            r.get("policies", {}).get("schedule_uniform", 0) for r in trials
         )
         summary.append(item)
     common.write_json(output / "analysis.json", summary)

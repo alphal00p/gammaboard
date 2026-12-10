@@ -446,6 +446,10 @@ const TablePanel = ({
         {isHistogramBundle && payload?.histograms?.[selectedObservable?.name]?.coverage?.partial && <Typography variant="body2" sx={{mb:1}}>Selected observable: partial result — {payload.histograms[selectedObservable.name].coverage.contributing_count}/{payload.histograms[selectedObservable.name].coverage.total_children} children</Typography>}
 
         <PanelHeader title={title}>
+          {databaseTraffic && <TextField select size="small" label="Payload category" value={trafficCategory} onChange={e => setTrafficCategory(e.target.value)} sx={{ minWidth: 220 }}>
+            <MenuItem value="all">All payloads</MenuItem>
+            {trafficCategories.map((label, i) => <MenuItem key={label} value={String(i)}>{label}</MenuItem>)}
+          </TextField>}
           {!isHistogramBundle && <FigureExportActions baseName={state?.panel_id || title} payload={{ kind: "table", state: { ...state, columns, rows } }} imageFormat={null} />}
           {absoluteComponents ? (
             <DisclosureField section label="Absolute components" ariaLabel="Absolute components explanation" actions={<Switch size="small" checked={absolute}
@@ -455,17 +459,13 @@ const TablePanel = ({
           ) : null}
           <PanelInfo title={title} notes={bundleNotes} />
         </PanelHeader>
-        {databaseTraffic && <Stack direction="row" spacing={1} sx={{ mb: 1 }}>
-          {trafficWorkers.length > 0 && <SearchableSelect multiple disableCloseOnSelect limitTags={2} size="small" sx={{ flex: 1, minWidth: 240 }}
+        {databaseTraffic && trafficWorkers.length > 0 && <Stack direction="row" spacing={1} sx={{ mb: 1 }}>
+          <SearchableSelect multiple disableCloseOnSelect limitTags={2} size="small" sx={{ flex: 1, minWidth: 240 }}
             options={trafficKeys} value={trafficSelection === null ? trafficKeys : trafficSelection.filter(k => trafficKeys.includes(k))}
             getOptionLabel={key => workerLabel(trafficWorkers.find(w => workerKey(w) === key) || { worker: key })}
             onChange={(_, value) => setTrafficSelection(value)}
-            renderInput={params => <TextField {...params} label="Workers for traffic estimate" placeholder="Choose remote workers explicitly" />} />}
-          {trafficWorkers.length > 0 && <Button onClick={() => setTrafficSelection(null)}>All workers</Button>}
-          <TextField select size="small" label="Payload category" value={trafficCategory} onChange={e => setTrafficCategory(e.target.value)} sx={{ minWidth: 220 }}>
-            <MenuItem value="all">All payloads</MenuItem>
-            {trafficCategories.map((label, i) => <MenuItem key={label} value={String(i)}>{label}</MenuItem>)}
-          </TextField>
+            renderInput={params => <TextField {...params} label="Workers for traffic estimate" placeholder="Choose remote workers explicitly" />} />
+          <Button onClick={() => setTrafficSelection(null)}>All workers</Button>
         </Stack>}
         {supportsBundleUpload ? (
           <BundleUploadControls

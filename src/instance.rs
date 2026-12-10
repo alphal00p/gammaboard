@@ -180,29 +180,23 @@ impl Instance {
         runtime.resources.log_dir = Some(paths.log_dir.clone());
         runtime.resources.temp_dir = Some(paths.temp_dir.clone());
         let mut table = definition.server;
-        let mut frontend = table
-            .remove("frontend")
-            .map(|v| v.try_into::<toml::Table>())
-            .transpose()?
-            .unwrap_or_default();
+        // Instance spellings: `host` and `dashboard_dir`; one port serves both.
+        for (key, use_instead) in [("api_host", "host"), ("frontend", "dashboard_dir")] {
+            ensure!(
+                !table.contains_key(key),
+                "server.{key} is not an instance setting; use server.{use_instead}"
+            );
+        }
         if let Some(host) = table.remove("host") {
-            table.insert("api_host".into(), host.clone());
+            table.insert("api_host".into(), host);
         }
-        table.remove("dashboard_port"); // accepted migration input; there is one serving port
-        if let Some(port) = table.remove("port") {
-            table.insert("api_port".into(), port);
-        }
-        for obsolete in ["host", "port", "advertise_hosts", "access_log"] {
-            frontend.remove(obsolete);
-        }
-        if let Some(dir) = table.remove("dashboard_dir") {
-            frontend.insert("build_dir".into(), dir);
-        }
-        let dir = frontend
-            .get("build_dir")
-            .and_then(toml::Value::as_str)
-            .unwrap_or("dashboard/build");
-        let dir = resolve(base, Path::new(dir))?;
+        let dir = table
+            .remove("dashboard_dir")
+            .map(|v| v.try_into::<String>())
+            .transpose()?
+            .unwrap_or_else(|| "dashboard/build".into());
+        let dir = resolve(base, Path::new(&dir))?;
+        let mut frontend = toml::Table::new();
         frontend.insert(
             "build_dir".into(),
             toml::Value::String(dir.display().to_string()),
@@ -375,5 +369,31 @@ mod tests {
             fs::write(&path, format!("{base}{extra}")).unwrap();
             assert!(Instance::load(&path).is_err());
         }
+    }
+    #[test]
+    fn server_table_accepts_only_instance_spellings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(dir.path());
+        let base = fs::read_to_string(&path).unwrap();
+        for extra in [
+            "port=8088",
+            "dashboard_port=8088",
+            "api_host='0.0.0.0'",
+            "frontend={build_dir='web'}",
+        ] {
+            fs::write(&path, format!("{base}{extra}\n")).unwrap();
+            assert!(Instance::load(&path).is_err(), "{extra}");
+        }
+        fs::write(
+            &path,
+            format!("{base}host='0.0.0.0'\ndashboard_dir='web'\n"),
+        )
+        .unwrap();
+        let instance = Instance::load(&path).unwrap();
+        assert_eq!(instance.server.api_host.to_string(), "0.0.0.0");
+        assert_eq!(
+            instance.server.frontend.build_dir,
+            dir.path().join("web").display().to_string()
+        );
     }
 }

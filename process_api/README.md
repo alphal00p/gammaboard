@@ -99,9 +99,8 @@ Selected-output evaluators use `gammaboard-evaluation-v3` and binary v3; update 
 SDK and worker together. Sampler JSON-RPC remains v10. Queue deltas use a separate
 versioned format; see [observable transport](../docs/gammaloop-observables.md).
 
-Legacy classes implementing only `eval(xs_discrete, xs_continuous)` remain supported
-with explicit `domain` and `output`. `ObservableBatch` is a compatibility alias for
-`EvaluationBatch`. The preferred interface has one evaluation hook for every output.
+Evaluators implement `descriptor()` and one `evaluate(xs_discrete, xs_continuous,
+request)` hook for every output, returning an `EvaluationBatch`.
 
 Samplers/materializers receive the augmented domain, including stratum prefixes;
 evaluators/transforms receive the integrand domain. Use

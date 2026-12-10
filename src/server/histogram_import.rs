@@ -258,12 +258,12 @@ mod tests {
         let exported =
             super::super::histogram_export::write_hwu(&serde_json::to_value(&bundle).unwrap())
                 .unwrap();
-        let legacy = parse_hwu(&std::fs::read_to_string(file.path()).unwrap()).unwrap();
+        let reference = parse_hwu(&std::fs::read_to_string(file.path()).unwrap()).unwrap();
         let result = parse_hwu(&exported).unwrap();
         assert_eq!(result["histograms"]["energy"]["title"], "Energy");
         assert_eq!(
             result["histograms"]["energy"]["bins"],
-            legacy["histograms"]["Energy"]["bins"]
+            reference["histograms"]["Energy"]["bins"]
         );
         for (index, bin) in snapshot.bins.iter().enumerate() {
             assert_eq!(

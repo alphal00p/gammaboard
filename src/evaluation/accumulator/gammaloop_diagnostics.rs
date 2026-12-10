@@ -14,7 +14,8 @@ pub struct GammaLoopDiagnostics {
     pub total_evaluator_eval_time_ms: f64,
     pub total_parameterization_time_ms: f64,
     pub total_event_processing_time_ms: f64,
-    /// Inclusive subsets of sampling and physical time. Absent in older records.
+    /// Inclusive subsets of sampling and physical time; absent when the producer
+    /// does not measure them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_canonical_sampling_preparation_time_ms: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -116,7 +117,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn preparation_timings_merge_without_inventing_coverage_for_old_samples() {
+    fn preparation_timings_merge_without_inventing_coverage_for_unmeasured_samples() {
         let measured = GammaLoopDiagnostics {
             count_total: 2,
             total_canonical_sampling_preparation_time_ms: Some(3.0),

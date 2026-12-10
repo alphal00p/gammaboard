@@ -61,9 +61,11 @@ test("campaign JSON/HwU fetch on demand and default to aggregate only", async ()
   }
 });
 
-describe.each(["campaign_histograms", "gammaloop_histogram_bundle"])("%s downloads", (panelId) => {
+// Panel ids only change the PDF filename; the campaign-only paths are covered above.
+describe("observable bundle downloads", () => {
+  const panelId = "gammaloop_histogram_bundle";
   test("keeps explanation text behind the panel information button while import warnings remain visible", () => {
-    const note = panelId === "campaign_histograms" ? "Child estimates are combined in quadrature." : "Pooled means and sample-variance errors.";
+    const note = "Pooled means and sample-variance errors.";
     const { rerender } = render(<TablePanel title="Observables" state={{ panel_id: panelId, columns: ["Observable"], rows: [["energy"]],
       payload: { estimator_note: note, description: "Additional estimator details.", actions: { upload_bundle: true, export: true }, histograms: { energy: { bins: [] } } } }}
       bundleUploadError="Import failed" />);

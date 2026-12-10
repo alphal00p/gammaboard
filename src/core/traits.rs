@@ -649,6 +649,26 @@ pub trait RunReadStore: Send + Sync {
         &self,
         run_id: Option<i32>,
     ) -> Result<Vec<RegisteredWorkerEntry>, StoreError>;
+    /// Live evaluators of a run: (count, summed positive RSS bytes, evaluators
+    /// reporting RSS). Stores may compute it without transferring worker rows.
+    async fn evaluator_fleet(&self, run_id: i32) -> Result<(usize, i64, usize), StoreError> {
+        let mut fleet = (0, 0_i64, 0);
+        for worker in self.get_registered_workers(Some(run_id)).await? {
+            if worker.current_run_id != Some(run_id)
+                || worker.current_role != Some(super::models::WorkerRole::Evaluator)
+            {
+                continue;
+            }
+            fleet.0 += 1;
+            if let Some(rss) = worker.evaluator_rss_bytes
+                && rss > 0
+            {
+                fleet.1 = fleet.1.saturating_add(rss);
+                fleet.2 += 1;
+            }
+        }
+        Ok(fleet)
+    }
     async fn get_evaluator_performance_history(
         &self,
         run_id: i32,

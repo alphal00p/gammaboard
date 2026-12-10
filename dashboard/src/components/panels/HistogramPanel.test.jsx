@@ -31,9 +31,9 @@ const baseDiscreteBins = [
     stop: 1,
     value: 0.25,
     error: 0.02,
-    pdf_scaled: 0.3,
-    pdf_delta: -0.05,
-    entry_count: 12,
+    pdf: 0.3,
+    pdf_scaled_value: 0.3,
+    value_pdf_mismatch: -0.05,
   },
   {
     bin_id: "[1]",
@@ -42,14 +42,14 @@ const baseDiscreteBins = [
     stop: 2,
     value: 0.75,
     error: 0.03,
-    pdf_scaled: 0.7,
-    pdf_delta: 0.05,
-    entry_count: 18,
+    pdf: 0.7,
+    pdf_scaled_value: 0.7,
+    value_pdf_mismatch: 0.05,
   },
 ];
 
-const renderHistogram = async (state) => {
-  render(<HistogramPanel title="Histogram smoke test" state={state} />);
+const renderHistogram = async (state, props = {}) => {
+  render(<HistogramPanel title="Histogram smoke test" state={state} {...props} />);
   expect(screen.getByText(/Histogram smoke test/)).toBeInTheDocument();
   await waitFor(() => {
     expect(screen.getAllByTestId("echarts-mock").length).toBeGreaterThan(0);
@@ -57,25 +57,23 @@ const renderHistogram = async (state) => {
 };
 
 describe("HistogramPanel smoke tests", () => {
-  test("renders continuous histogram with shared-edge overlay", async () => {
+  test("renders continuous shared-edge overlays and uploaded comparisons as series", async () => {
+    const scaled = (factor) => baseContinuousBins.map((bin) => ({ ...bin, value: bin.value * factor }));
     await renderHistogram({
       panel_id: "continuous_histogram",
-      name: "continuous",
+      name: "cross_section",
       bins: baseContinuousBins,
       overlay_alignment: "shared_edges",
-      overlay_histograms: [
-        {
-          name: "comparison",
-          bins: baseContinuousBins.map((bin) => ({
-            ...bin,
-            value: bin.value * 1.1,
-            error: bin.error * 1.2,
-          })),
-        },
-      ],
+      overlay_histograms: [{ name: "comparison", bins: scaled(1.1) }],
+    }, {
+      uploadedBundles: [{ id: "reference", label: "Reference run", histograms: { cross_section: { bins: scaled(2) } } }],
     });
+    const series = screen.getAllByTestId("echarts-mock").map((chart) => chart.textContent).join("|");
+    expect(series).toContain("comparison");
+    expect(series).toContain("Reference run: cross_section");
   });
 
+  // Discrete projection payload as built by the server's sample panels.
   test("renders discrete pdf-comparison histogram", async () => {
     await renderHistogram({
       panel_id: "discrete_pdf_histogram",
@@ -84,53 +82,35 @@ describe("HistogramPanel smoke tests", () => {
       bins: baseDiscreteBins,
       controls: {
         scale: true,
-        x_scale: true,
-        pdf_cdf: true,
+        x_scale: false,
+        pdf_cdf: false,
         sort: true,
         relative_error: true,
-        ratio: true,
+        ratio: false,
         export: false,
         reset_view: false,
       },
       metric_descriptors: {
         value: { label: "Value", short_label: "value" },
-        pdf_scaled: { label: "Scaled PDF", short_label: "pdf" },
-        pdf_delta: { label: "Value - PDF", short_label: "delta" },
+        error: { label: "Absolute Error", short_label: "abs error" },
+        pdf: { label: "PDF", short_label: "pdf" },
+        pdf_scaled_value: { label: "PDF x <|I|>", short_label: "pdf x <|I|>" },
+        value_pdf_mismatch: { label: "Value - PDF x <|I|>", short_label: "delta" },
       },
       views: [
         {
           id: "pdf_compare",
-          label: "PDF Compare",
+          label: "Compare PDF",
           kind: "bar_with_marker",
           default: true,
           value_metric: "value",
           error_metric: "error",
-          marker_metric: "pdf_scaled",
-          delta_metric: "pdf_delta",
-          tooltip_metrics: ["value", "pdf_scaled", "pdf_delta"],
+          marker_metric: "pdf_scaled_value",
+          delta_metric: "value_pdf_mismatch",
+          tooltip_metrics: ["value", "error", "pdf_scaled_value", "value_pdf_mismatch", "pdf"],
         },
       ],
     });
-  });
-
-  test("keeps uploaded histogram comparisons in the rendered series", async () => {
-    render(
-      <HistogramPanel
-        title="Uploaded comparison"
-        state={{ panel_id: "continuous_histogram", name: "cross_section", bins: baseContinuousBins }}
-        uploadedBundles={[
-          {
-            id: "reference",
-            label: "Reference run",
-            histograms: {
-              cross_section: {
-                bins: baseContinuousBins.map((bin) => ({ ...bin, value: bin.value * 2 })),
-              },
-            },
-          },
-        ]}
-      />,
-    );
-    expect((await screen.findAllByText(/Reference run: cross_section/)).length).toBeGreaterThan(0);
+    expect(screen.getAllByTestId("echarts-mock").map((chart) => chart.textContent).join("|")).toContain("pdf x <|I|>");
   });
 });

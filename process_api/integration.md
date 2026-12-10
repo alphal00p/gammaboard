@@ -87,8 +87,8 @@ selection/reordering, JSON versus binary where both are advertised, invalid-requ
 rejection and recovery, and fresh-process replay. Counters/layouts must match exactly;
 floating results use `abs(a-b) <= max(atol, rtol*max(abs(a),abs(b)))`. Diagnostic timings
 must be finite and nonnegative but need not match. Unavailable channels are explicitly
-skipped. Legacy fixed-output workers are reported inconclusive, not certified as
-supporting the new contract.
+skipped. Workers without the selected-output contract fail setup and are reported
+inconclusive.
 
 Choose tolerances for your numerical precision and scales; defaults are not universal.
 A deterministic evaluator should reproduce results within those tolerances across

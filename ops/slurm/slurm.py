@@ -58,23 +58,16 @@ def opener():
     return urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
-def shifted_port(base, offset):
-    value = base + offset
-    if not 0 < value <= 65535:
-        raise ValueError("port out of range")
-    return value
-
-
-def tunnel_command(node, local_port, offset, frontend_port=None):
+def tunnel_command(node, local_port, api_port):
     target = settings.ssh_target()
     if not target:
         return "Set access.ssh_target in the helper configuration to print an SSH tunnel command."
-    return f"ssh -N -L {local_port}:{node}:{frontend_port or shifted_port(4000, offset)} {target}"
+    return f"ssh -N -L {local_port}:{node}:{api_port} {target}"
 
 
 class Api:
     def __init__(self, manifest, node, password=""):
-        self.base = f"http://{node}:{manifest.get('api_port',4000+manifest['port_offset'])}/api"
+        self.base = f"http://{node}:{manifest['api_port']}/api"
         credential = directory(manifest) / "launcher-auth.json"
         self.password = password or (
             json.loads(credential.read_text())["password"] if credential.exists() else ""
@@ -244,7 +237,7 @@ def submit_worker(manifest, node, spec, worker, slurm, config):
 
 @contextmanager
 def submission_guard(manifest):
-    deployments = Deployments(manifest["workspace"], manifest["port_offset"], root=directory(manifest).parent)
+    deployments = Deployments(manifest["workspace"], root=directory(manifest).parent)
     with deployments.locked():
         current = deployments.load()
         if current["id"] != manifest["id"] or current["state"] in ("stopping", "stopped"):
@@ -339,16 +332,16 @@ def control_job(manifest, slurm):
 
 
 def require_deployment(args):
-    deployments = Deployments(settings.workspace_root(), args.port_offset)
+    deployments = Deployments(settings.workspace_root())
     manifest = deployments.load()
     if not manifest:
-        raise RuntimeError("no deployment recorded for this workspace/offset")
+        raise RuntimeError("no deployment recorded for this workspace")
     return deployments, manifest
 
 
 def up(args, slurm):
-    deployments = Deployments(settings.workspace_root(), args.port_offset)
-    config = deployments.configuration(args.single_node, args.local_port, args.time)
+    deployments = Deployments(settings.workspace_root())
+    config = deployments.configuration(args.time)
     with deployments.locked():
         builds.require_no_build(deployments.workspace, slurm)
         image = deployments.image()
@@ -386,8 +379,7 @@ def up(args, slurm):
         if manifest and manifest["state"] == "stopping":
             raise RuntimeError("deployment is stopping; wait for its jobs to finish")
         if manifest is not None and (
-            manifest["single_node"] != args.single_node
-            or manifest["config_hash"] != config["hash"]
+            manifest["config_hash"] != config["hash"]
             or manifest["image"]["sha256"] != image["sha256"]
         ):
             raise RuntimeError(
@@ -398,9 +390,7 @@ def up(args, slurm):
                 "--restore-workers is a startup setting; stop the active deployment before enabling it"
             )
         if manifest is None:
-            manifest = deployments.create(
-                image, config, args.single_node, args.resume_workers, args.admin_password
-            )
+            manifest = deployments.create(image, config, args.resume_workers, args.admin_password)
         if manifest["control_submission"] == "prepared":
             manifest["control_submission"] = "submitting"
             deployments.save(manifest)
@@ -428,22 +418,21 @@ def up(args, slurm):
             deployments.save(manifest)
     print(f"deployment={manifest['id']} control_job={manifest['control_job_id']}")
     node, api = wait_ready(manifest, slurm, args.startup_timeout, args.admin_password)
-    if manifest.get("instance_file"):
-        source=directory(manifest)/"client.toml"
-        active=Path(manifest["instance_file"]).parents[2]/"active.toml"
-        # private atomic publication; existing queued jobs retain their frozen path
-        import tempfile
-        with tempfile.NamedTemporaryFile(dir=active.parent,delete=False) as temporary:
-            temporary.write(source.read_bytes()); temporary.flush(); os.fsync(temporary.fileno())
-        os.replace(temporary.name,active)
-        print(f"client_instance={active}")
+    source=directory(manifest)/"client.toml"
+    active=Path(manifest["instance_file"]).parents[2]/"active.toml"
+    # private atomic publication; existing queued jobs retain their frozen path
+    import tempfile
+    with tempfile.NamedTemporaryFile(dir=active.parent,delete=False) as temporary:
+        temporary.write(source.read_bytes()); temporary.flush(); os.fsync(temporary.fileno())
+    os.replace(temporary.name,active)
+    print(f"client_instance={active}")
     with deployments.locked():
         current = deployments.load()
         if current["id"] != manifest["id"] or current["state"] in ("stopping", "stopped"):
             raise RuntimeError("deployment stopped or was replaced during startup")
         current["state"] = "running"
         deployments.save(current)
-    tunnel = tunnel_command(node, args.local_port, args.port_offset, manifest.get("api_port"))
+    tunnel = tunnel_command(node, args.local_port, manifest["api_port"])
     print(f"tunnel={tunnel}")
     print(f"dashboard=http://localhost:{args.local_port}/")
     if args.copy and sys.stdout.isatty():
@@ -539,8 +528,6 @@ def down(args, slurm):
 def reload_origins(args, slurm):
     """Copy only browser policy into the service-owned file, then use its API."""
     source = settings.instance_definition()
-    if source is None:
-        raise ValueError("reload-origins requires an explicit instance_file in the helper configuration")
     deployments, manifest = require_deployment(args)
     with deployments.locked():
         manifest = deployments.load()
@@ -587,7 +574,7 @@ def publish_client_instance(manifest,node):
     path.write_text(toml_dump({"client":{"endpoint":f"http://{host}:{manifest['api_port']}"}}));path.chmod(0o600)
     from gbops.deployment import digest
     resolved={"client_instance_file":str(path),"client_digest":digest(path),"worker_instance_file":str(worker),"worker_digest":digest(worker)}
-    deployments=Deployments(manifest["workspace"],manifest["port_offset"],root=directory(manifest).parent)
+    deployments=Deployments(manifest["workspace"],root=directory(manifest).parent)
     with deployments.locked():
         current=deployments.by_id(manifest["id"]);current.update(resolved);deployments.save(current)
     manifest.update(resolved)
@@ -596,7 +583,7 @@ def publish_client_instance(manifest,node):
     return path
 
 def cleanup_external_jobs(manifest,api,slurm,request_id):
-    deployments=Deployments(manifest["workspace"],manifest["port_offset"],root=directory(manifest).parent)
+    deployments=Deployments(manifest["workspace"],root=directory(manifest).parent)
     with deployments.locked():
         current=deployments.by_id(manifest["id"]);current["state"]="stopping";deployments.save(current)
     owned=lambda job: owns(job,manifest) and job.id!=manifest.get("control_job_id")
@@ -664,7 +651,7 @@ def run_control(args, slurm):
                 process.terminate()
             # Fence every launcher before the final scheduler cleanup. An accepted
             # in-flight submission completes under this same short lock.
-            deployments = Deployments(manifest["workspace"], manifest["port_offset"], root=directory(manifest).parent)
+            deployments = Deployments(manifest["workspace"], root=directory(manifest).parent)
             with deployments.locked():
                 saved = deployments.by_id(manifest["id"])
                 saved["state"] = "stopping"
@@ -842,14 +829,13 @@ def main(argv=None):
                 )
             )
         elif args.command == "reset-db":
-            deployments = Deployments(settings.workspace_root(), args.port_offset)
+            deployments = Deployments(settings.workspace_root())
             with deployments.locked():
                 result = reset_database(deployments, slurm, args.discard)
             print(json.dumps(result, indent=2))
         elif args.command == "install-examples":
-            workspace = settings.workspace_root()
-            settings.seed_templates(workspace)
-            print(json.dumps(settings.install_examples(workspace), indent=2))
+            settings.seed_templates()
+            print(json.dumps(settings.install_examples(), indent=2))
         else:
             _, manifest = require_deployment(args)
             job = control_job(manifest, slurm)
@@ -900,13 +886,6 @@ def port(value):
     return n
 
 
-def offset(value):
-    n = int(value)
-    if not 0 <= n <= 65535 - 8080:
-        raise argparse.ArgumentTypeError("port offset out of range")
-    return n
-
-
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument(
@@ -930,11 +909,9 @@ def parser():
         "reset-db",
     ):
         cmd = commands.add_parser(name)
-        cmd.add_argument("--port-offset", type=offset, default=0, help=argparse.SUPPRESS)
         cmd.add_argument("--admin-password", default="")
         if name == "up":
             cmd.add_argument("--time", help="override the control profile walltime")
-            cmd.set_defaults(single_node=False)
             cmd.add_argument("--restore-workers", dest="resume_workers", action="store_true")
             cmd.add_argument("--local-port", type=port)
             cmd.add_argument("--startup-timeout", type=positive, default=180)

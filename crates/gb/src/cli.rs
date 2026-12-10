@@ -228,7 +228,6 @@ pub enum Run {
     List {
         name: Option<String>,
     },
-    #[command(alias = "resume")]
     Start {
         run: String,
         /// Wait for compatible workers; 0 makes a single start attempt.
@@ -247,8 +246,6 @@ pub enum Run {
         run: String,
         #[arg(long)]
         task: Option<i64>,
-        #[arg(long, hide = true)]
-        output: Option<PathBuf>,
     },
 }
 #[derive(Debug, Args)]
@@ -262,11 +259,6 @@ pub struct Selection {
 pub enum Task {
     List {
         run: String,
-    },
-    #[command(hide = true)]
-    Inspect {
-        run: String,
-        task_id: i64,
     },
     Export {
         run: String,
@@ -305,8 +297,6 @@ pub enum Worker {
         name: Option<String>,
         #[arg(long, value_enum, default_value = "live")]
         state: WorkerFilter,
-        #[arg(long, hide = true, conflicts_with = "state")]
-        offline: bool,
     },
     Inspect {
         name: String,
@@ -351,7 +341,7 @@ pub enum Worker {
     Unassign {
         name: String,
     },
-    #[command(name = "requests", alias = "launch-request")]
+    #[command(name = "requests")]
     LaunchRequest {
         #[command(subcommand)]
         command: LaunchRequest,
@@ -404,15 +394,6 @@ pub enum Local {
     Run {
         #[command(subcommand)]
         command: LocalRun,
-    },
-    #[command(hide = true)]
-    CheckConfig,
-    /// Validate a run on this host; descriptor discovery can execute evaluators.
-    #[command(hide = true)]
-    CheckRun {
-        file: PathBuf,
-        #[arg(long)]
-        probe: bool,
     },
 }
 #[derive(Debug, Subcommand)]
@@ -721,14 +702,7 @@ pub async fn execute(cli: Cli) -> Result<()> {
                 bundle: serde_json::from_slice(&std::fs::read(file)?)?,
                 name,
             },
-            Run::Results {
-                run,
-                task,
-                output: path,
-            } => {
-                output = path;
-                Request::RunResults { run, task }
-            }
+            Run::Results { run, task } => Request::RunResults { run, task },
             Run::Inspect { run, log_limit } => Request::RunInspect { run, log_limit },
             Run::Validate { file, base_dir } => Request::RunValidate {
                 toml: std::fs::read_to_string(file)?,
@@ -808,16 +782,9 @@ pub async fn execute(cli: Cli) -> Result<()> {
                 until,
                 limit,
             },
-            Run::Task {
-                command: Task::Inspect { run, task_id },
-            } => Request::RunResults {
-                run,
-                task: Some(task_id),
-            },
             Run::Task { command } => {
                 let (run, action) = match command {
                     Task::List { run } => (run, TaskAction::List {}),
-                    Task::Inspect { .. } => unreachable!(),
                     Task::Export {
                         run,
                         task_id,
@@ -863,17 +830,9 @@ pub async fn execute(cli: Cli) -> Result<()> {
             }
         },
         Command::Worker { command } => match command {
-            Worker::List {
+            Worker::List { name, state } => Request::WorkerList {
                 name,
                 state,
-                offline,
-            } => Request::WorkerList {
-                name,
-                state: if offline {
-                    WorkerFilter::Offline
-                } else {
-                    state
-                },
                 run: None,
             },
             Worker::Inspect { name } => Request::WorkerInspect { name },
@@ -1250,14 +1209,12 @@ fn bootstrap(cli: &Cli) -> Result<()> {
     }
     if let Command::Local { command } = &cli.command {
         match command {
-            Local::CheckConfig
-            | Local::Config {
+            Local::Config {
                 command: LocalConfig::Validate,
             } => {
                 cmd.arg("check-config");
             }
-            Local::CheckRun { file, probe }
-            | Local::Run {
+            Local::Run {
                 command: LocalRun::Validate { file, probe },
             } => {
                 cmd.arg("check-run").arg(file);

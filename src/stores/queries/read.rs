@@ -951,6 +951,34 @@ pub(crate) async fn get_registered_workers(
     Ok(rows.into_iter().map(Into::into).collect())
 }
 
+/// The sampler's fleet metrics from [`get_registered_workers`], aggregated in
+/// SQL: polled every report, it must not download each node's latest metrics.
+pub(crate) async fn evaluator_fleet(
+    pool: &PgPool,
+    run_id: i32,
+) -> Result<(usize, i64, usize), sqlx::Error> {
+    let (active, rss, reporting): (i64, i64, i64) = sqlx::query_as(
+        r#"
+        SELECT count(*),
+               COALESCE(sum(e.rss_bytes) FILTER (WHERE e.rss_bytes > 0), 0)::bigint,
+               count(*) FILTER (WHERE e.rss_bytes > 0)
+        FROM nodes n
+        LEFT JOIN evaluator_performance_latest e
+            ON e.run_id = n.active_run_id
+           AND e.worker_id = n.name
+           AND e.metrics->>'node_uuid' = n.uuid
+           AND e.created_at >= now() - interval '10 seconds'
+        WHERE n.lease_expires_at > now()
+          AND n.active_run_id = $1
+          AND n.active_role = 'evaluator'
+        "#,
+    )
+    .bind(run_id)
+    .fetch_one(pool)
+    .await?;
+    Ok((active as usize, rss, reporting as usize))
+}
+
 pub(crate) async fn get_registered_worker(
     pool: &PgPool,
     node_name: &str,
@@ -1071,12 +1099,11 @@ async fn get_worker_performance_history<M: DeserializeOwned>(
     let role = role.as_str();
     let rows = sqlx::query_as::<_, WorkerPerformanceHistoryRow>(
         r#"
-        SELECT r.id,w.run_id,r.worker_id,r.report->'metrics' AS metrics,
-               (r.report->>'rss_bytes')::bigint AS rss_bytes,r.created_at
-        FROM task_performance_reports r
-        JOIN task_performance_workers w USING(task_id,role,worker_id)
-        WHERE w.run_id=$1 AND r.role=$4 AND ($2::text IS NULL OR r.worker_id=$2)
-        ORDER BY r.created_at DESC,r.id DESC LIMIT $3
+        SELECT w.sequence AS id,w.run_id,w.worker_id,w.previous->'metrics' AS metrics,
+               (w.previous->>'rss_bytes')::bigint AS rss_bytes,w.last_at AS created_at
+        FROM task_performance_workers w
+        WHERE w.run_id=$1 AND w.role=$4 AND ($2::text IS NULL OR w.worker_id=$2)
+        ORDER BY w.last_at DESC,w.task_id DESC LIMIT $3
         "#,
     )
     .bind(run_id)
@@ -1094,24 +1121,10 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires an isolated fresh PostgreSQL schema"]
-    async fn worker_history_reads_only_current_task_tables() {
+    async fn worker_history_lists_each_workers_latest_report() {
         let pool = sqlx::PgPool::connect(&std::env::var("GAMMABOARD_TEST_DATABASE_URL").unwrap())
             .await
             .unwrap();
-        for table in [
-            "evaluator_performance_history",
-            "sampler_aggregator_performance_history",
-        ] {
-            let present: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
-                .bind(table)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-            assert!(
-                !present,
-                "this regression requires the fresh schema without {table}"
-            );
-        }
         let mut runs = Vec::new();
         for _ in 0..2 {
             let run: i32 = sqlx::query_scalar(
@@ -1133,13 +1146,12 @@ mod tests {
             .unwrap();
             assert!(empty.is_empty());
             for (run, task) in &runs {
-                for worker in ["a", "b"] {
-                    sqlx::query("INSERT INTO task_performance_workers(task_id,run_id,role,worker_id,first_at,last_at,state) VALUES($1,$2,$3,$4,to_timestamp(0),to_timestamp(30),'{}')")
-                        .bind(task).bind(run).bind(role.as_str()).bind(worker).execute(&pool).await.unwrap();
-                }
-                for (worker, time) in [("a", 10.), ("a", 20.), ("b", 30.)] {
-                    sqlx::query("INSERT INTO task_performance_reports(task_id,role,worker_id,created_at,report) VALUES($1,$2,$3,to_timestamp($4),$5)")
-                        .bind(task).bind(role.as_str()).bind(worker).bind(time)
+                // Only each worker's latest accepted report is retained.
+                for (worker, time) in [("a", 20.), ("b", 30.)] {
+                    sqlx::query("INSERT INTO task_performance_series(task_id,run_id,first_ms,last_ms) VALUES($1,$2,0,30000) ON CONFLICT DO NOTHING")
+                        .bind(task).bind(run).execute(&pool).await.unwrap();
+                    sqlx::query("INSERT INTO task_performance_workers(task_id,run_id,role,worker_id,first_at,last_at,epoch,generation,sequence,previous,total,recent) VALUES($1,$2,$3,$4,to_timestamp(0),to_timestamp($5),'e',0,1,$6,'{}','{}')")
+                        .bind(task).bind(run).bind(role.as_str()).bind(worker).bind(time)
                         .bind(serde_json::json!({"metrics":{"role":role.as_str(),"time":time},"rss_bytes":42}))
                         .execute(&pool).await.unwrap();
                 }
@@ -1186,6 +1198,80 @@ mod tests {
                 .await
                 .unwrap();
         }
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an isolated fresh PostgreSQL schema"]
+    async fn evaluator_fleet_aggregate_matches_registered_workers() {
+        let pool = sqlx::PgPool::connect(&std::env::var("GAMMABOARD_TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        let mut runs = Vec::new();
+        for _ in 0..2 {
+            let run: i32 = sqlx::query_scalar(
+                "INSERT INTO runs(name,point_spec) VALUES($1,'{}') RETURNING id",
+            )
+            .bind(format!("fleet-{}", uuid::Uuid::new_v4()))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            runs.push(run);
+        }
+        let tag = uuid::Uuid::new_v4();
+        // name, run, role, live lease, latest report (rss, recent)
+        let nodes = [
+            ("fresh", 0, "evaluator", true, Some((100_i64, true))),
+            ("silent", 0, "evaluator", true, None),
+            ("stale", 0, "evaluator", true, Some((50, false))),
+            ("zero", 0, "evaluator", true, Some((0, true))),
+            ("sampler", 0, "sampler_aggregator", true, None),
+            ("expired", 0, "evaluator", false, Some((70, true))),
+            ("other", 1, "evaluator", true, Some((30, true))),
+        ];
+        let mut names = Vec::new();
+        for (name, run, role, live, latest) in nodes {
+            let name = format!("{tag}-{name}");
+            let uuid = format!("{name}-uuid");
+            sqlx::query("INSERT INTO nodes(name,uuid,lease_expires_at,active_run_id,active_role) VALUES($1,$2,now()+CASE WHEN $3 THEN interval '1 hour' ELSE interval '-1 hour' END,$4,$5)")
+                .bind(&name).bind(&uuid).bind(live).bind(runs[run]).bind(role).execute(&pool).await.unwrap();
+            if let Some((rss, recent)) = latest {
+                sqlx::query("INSERT INTO run_telemetry_workers(run_id,worker_id) VALUES($1,$2)")
+                    .bind(runs[run])
+                    .bind(&name)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                sqlx::query("INSERT INTO evaluator_performance_latest(run_id,worker_id,id,metrics,rss_bytes,created_at) VALUES($1,$2,0,jsonb_build_object('node_uuid',$3::text),$4,now()-CASE WHEN $5 THEN interval '0 seconds' ELSE interval '1 minute' END)")
+                    .bind(runs[run]).bind(&name).bind(&uuid).bind(rss).bind(recent).execute(&pool).await.unwrap();
+            }
+            names.push(name);
+        }
+        let rows = get_registered_workers(&pool, Some(runs[0])).await.unwrap();
+        let mut expected = (0, 0_i64, 0);
+        for worker in rows {
+            if worker.current_run_id == Some(runs[0])
+                && worker.current_role == Some(WorkerRole::Evaluator)
+            {
+                expected.0 += 1;
+                if let Some(rss) = worker.evaluator_rss_bytes.filter(|rss| *rss > 0) {
+                    expected.1 += rss;
+                    expected.2 += 1;
+                }
+            }
+        }
+        assert_eq!(expected, (4, 100, 1));
+        assert_eq!(evaluator_fleet(&pool, runs[0]).await.unwrap(), expected);
+        sqlx::query("DELETE FROM nodes WHERE name=ANY($1)")
+            .bind(&names)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM runs WHERE id=ANY($1)")
+            .bind(&runs)
+            .execute(&pool)
+            .await
+            .unwrap();
         pool.close().await;
     }
 }

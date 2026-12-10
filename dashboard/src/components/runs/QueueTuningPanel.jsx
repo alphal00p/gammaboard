@@ -2,7 +2,7 @@ import DisclosureField from "../common/DisclosureField";
 import { Alert, Box, Button, Card, CardContent, Stack, TextField, Typography } from "@mui/material";
 import { useEffect, useRef, useState } from "react";
 import AdvancedQueueTuning from "./AdvancedQueueTuning";
-import { ADVANCED_QUEUE_DEFAULTS, normalizeTrainingScheduling, parseAdvancedQueueValue } from "../../utils/queueTuning";
+import { ADVANCED_QUEUE_DEFAULTS, parseAdvancedQueueValue } from "../../utils/queueTuning";
 
 const QUEUE_TUNING_FIELDS = [
   { key: "target_batch_eval_ms", label: "Target Evaluation Time (ms)", kind: "float", help: "Adaptive evaluator batches aim for this evaluation duration. Queue and database waits are measured separately." },
@@ -14,7 +14,7 @@ const QUEUE_TUNING_FIELDS = [
 const valueText = (value) => (value == null ? "" : String(value));
 const queueForm = (defaults = {}, override = {}) => ({
   ...Object.fromEntries(QUEUE_TUNING_FIELDS.map(({ key }) => [key, valueText(override?.[key] ?? defaults?.[key])])),
-  training_scheduling: normalizeTrainingScheduling(override?.training_scheduling) ?? "",
+  training_scheduling: override?.training_scheduling ?? "",
   min_training_batch_eval_ms: valueText(override?.min_training_batch_eval_ms),
 });
 

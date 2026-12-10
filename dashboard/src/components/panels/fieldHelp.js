@@ -12,10 +12,26 @@ const campaignHelp = {
   relative_error: "Stop target for standard error divided by the magnitude of the combined campaign estimate, after minimum sample requirements are satisfied. The configured value is a fraction, not a percentage.",
 };
 
+const recentHelp = "Recent-weighted: every report adds its counters to running sums that decay by e^(−Δt / 60 s), and this value divides two of those sums. The last minute carries about 63% of the weight and the last three minutes about 95%. It ignores the selected interval and changes only when the worker reports; check the worker's report age.";
+const lifetimeHelp = "Lifetime: the ratio of this worker's summed counters over every report for this task, independent of the selected interval.";
+// What each per-worker evaluator column divides.
+function evaluatorColumn(label) {
+  if (/^compute/i.test(label)) return "Compute seconds / busy-meter seconds.";
+  if (/^i\/o/i.test(label)) return "Queue and database seconds, including waits / busy-meter seconds. Can overlap compute.";
+  if (/samples \/ s$/i.test(label)) return "Evaluated samples / reporting seconds.";
+  if (/µs\/sample/.test(label)) return "Operation seconds / evaluated samples, in µs, including time spent in intervals without samples. Operations can overlap.";
+  if (label === "Evaluated samples") return "Samples this worker evaluated for this task.";
+  return null;
+}
+
 // Scope definitions to their owning panel: an allocation window is not a
 // stratum's observed allocation, and campaign variance shares refer to children.
 export function fieldHelp(key = "", label = "", panelId = "") {
   if (["task_summary", "campaign_combined_result"].includes(panelId) && campaignHelp[key]) return campaignHelp[key];
+  if (["evaluator_diagnostics", "evaluator_lifetime"].includes(panelId) && evaluatorColumn(label)) {
+    return label === "Evaluated samples" ? evaluatorColumn(label) : `${evaluatorColumn(label)} ${panelId === "evaluator_lifetime" ? lifetimeHelp : recentHelp}`;
+  }
+  if (panelId === "database_payload_traffic" && /rate|\/s|\/sample/i.test(label)) return `"All" rows cover the selected interval. Worker rows are recent-weighted (τ = 60 s): bytes, operations and samples decay by e^(−Δt / 60 s), so they ignore the selected interval. "Selected workers" adds the chosen workers' own rates. Totals are always lifetime totals.`;
   if (panelId === "campaign_combined_result" && key === "coverage") return "Children with usable published results contribute even if they later fail. A partial result excludes children without usable data; missing contributions are not measured zeros.";
   if (panelId === "campaign_children") {
     if (label.endsWith(" pull (σ)")) return "(Child estimate − child target) / √(sampling error² + target error²), assuming independent uncertainties. Uses the signed estimate before the campaign coefficient. Positive values lie above the target. Missing targets or sampling errors, and zero combined uncertainty, are unavailable. Absolute-component means have no corresponding signed-integral pull.";
@@ -26,11 +42,11 @@ export function fieldHelp(key = "", label = "", panelId = "") {
   }
   const stratum = ["stratum_results", "strata"].includes(panelId);
   if (key === "training_projection") return "Projection used to train the sampler and calculate training ESS for these samples. GammaLoop uses real, imag, abs (complex magnitude), abs_sq (squared magnitude), or the name of an observable component, a weighted combination of one observable's bins (for example forward − backward). Vector estimators use a named component or norm (Euclidean norm).";
-  if (key.endsWith("_mean_abs")) return "Mean of absolute weighted component values, including zero contributions. Stratified estimates sum conditional absolute means and their independent variances. This is not the absolute value of the signed mean. Older snapshots lacking absolute moments show unavailable.";
+  if (key.endsWith("_mean_abs")) return "Mean of absolute weighted component values, including zero contributions. Stratified estimates sum conditional absolute means and their independent variances. This is not the absolute value of the signed mean.";
   const name = `${key} ${label}`.toLowerCase();
   if (key === "campaign_statistics") return "Campaign means combine independently normalized child estimates with signed coefficients. RSD = sqrt(total contributing samples) × combined standard error / |combined estimate|. Training ESS is the sample-count-weighted child ESS, respecting each child's strata; coefficients do not change sampler efficiency. These are campaign diagnostics, not pooled-sample statistics. Bands show approximate one-standard-error uncertainties where the required moments are recorded. Partial coverage changes as children publish. Historical points absent from storage are not reconstructed.";
   if (/\brsd\b|_rsd\b/.test(name)) return "RSD = sqrt(N) × SE(estimate) / |estimate|. It uses the signed component and the primary estimator's standard error, including stratified uncertainty where applicable. It stays roughly constant during inference with a fixed proposal. A zero estimate gives infinity for nonzero error; 0/0 is undefined. Plot bands show approximate one-standard-error uncertainty when third and fourth moments for the estimator are recorded, including mean/variance covariance.";
-  if (/\bess\b|_ess\b/.test(name)) return "Normalized training ESS = (Σ|w|)² / (N Σw²), where w is the weighted training projection and zero-valued misses count as samples. Values range from 0 to 1. " + (panelId === "stratum_results" ? "This value uses the requested stratum's samples." : "For partitioned sampling the aggregate is Σ(Nₛ × ESSₛ) / ΣNₛ, using each requested stratum separately.") + " Plot bands use fourth moments and the absolute third moment, including their covariance. They are omitted when the required conditional or historical moments are missing. Older snapshots without the required training moments show unavailable.";
+  if (/\bess\b|_ess\b/.test(name)) return "Normalized training ESS = (Σ|w|)² / (N Σw²), where w is the weighted training projection and zero-valued misses count as samples. Values range from 0 to 1. " + (panelId === "stratum_results" ? "This value uses the requested stratum's samples." : "For partitioned sampling the aggregate is Σ(Nₛ × ESSₛ) / ΣNₛ, using each requested stratum separately.") + " Plot bands use fourth moments and the absolute third moment, including their covariance. They are omitted when the required conditional or historical moments are missing.";
   if (key === "estimator") return "Pooled estimates use all weighted draws together, including zeros from stratum misses. Stratified estimates sum stratum contributions with errors combined in quadrature. An independent sum combines separate runs with their campaign coefficients. Every reported error belongs to its own estimator's mean.";
   if (key === "uncertainty_status" || label === "Uncertainty") return "Unavailable uncertainty is not zero. Stratified errors require sufficient attempts and matches in every stratum. No observed matches do not establish that a stratum has zero integral.";
   if ((stratum && /probability/.test(name)) || label === "Exact requested p") return "The proposal's probability of requesting this stratum. This differs from its observed allocation and from the chance that a proposed point actually lands in its intended stratum.";
@@ -41,7 +57,7 @@ export function fieldHelp(key = "", label = "", panelId = "") {
   if (/impact/.test(name)) return "Magnitude of the largest weighted contribution relative to the magnitude of the estimated sum. For a stratum, the comparison uses that stratum's conditional contribution.";
   if (/max.*weight|weighted value/.test(name)) return "The integrand contribution after applying the returned Jacobian and sampling weights. The corresponding sample point retains the full coordinates and weight factors.";
   if (/compute.*busy|i\/o.*active|compute activity|i\/o activity/.test(name)) return "Time-weighted activity across reporting workers: 100 × total active time / total observed time. Compute and I/O can overlap; these are not CPU/GPU utilization percentages. Queue/database work and waits are I/O; waiting for new work is idle.";
-  if (["performance_overview", "measurement_window", "worker_coverage", "campaign_activity", "campaign_totals"].includes(panelId) && /coverage|report age|measurement window/.test(name)) return "Coverage and report age describe the workers and observations available in the selected measurement window. Missing or stale reports are unavailable, not zero activity.";
+  if (["activity", "performance_overview", "task_totals", "measurement_window", "worker_coverage", "campaign_activity", "campaign_totals"].includes(panelId) && /coverage|report age|measurement window/.test(name)) return "Coverage and report age describe the workers and observations available in the selected measurement window. Missing or stale reports are unavailable, not zero activity.";
   if (/accepted.*\/s|samples\/s|throughput/.test(name)) return "Accepted sample progress per second over the selected measurement window. Retries and unaccepted evaluations are not additional progress.";
   if (/fetch wait|submit wait|queue wait/.test(name)) return "Elapsed waiting time for this operation. Operations can overlap, so individual waits must not be added to infer total utilization.";
   if (/target divisor|pdf divisor/.test(name)) return "Divisor applied to the raw slice values for the selected normalization. The resulting curve describes the displayed slice, not a full-domain integral.";

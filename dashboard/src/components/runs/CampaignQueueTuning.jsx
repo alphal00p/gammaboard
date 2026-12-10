@@ -6,7 +6,7 @@ import { updateCampaignTuning } from "../../services/api";
 import LoadingStatus from "../common/LoadingStatus";
 import DisclosureField from "../common/DisclosureField";
 import AdvancedQueueTuning from "./AdvancedQueueTuning";
-import { ADVANCED_QUEUE_DEFAULTS, isAdvancedQueueField, normalizeTrainingScheduling, parseAdvancedQueueValue } from "../../utils/queueTuning";
+import { ADVANCED_QUEUE_DEFAULTS, isAdvancedQueueField, parseAdvancedQueueValue } from "../../utils/queueTuning";
 
 const fields = [
   ["target_batch_eval_ms", "Target evaluation time (ms)", "Adaptive evaluator batches aim for this duration."],
@@ -30,10 +30,7 @@ export default function CampaignQueueTuning({ runId, taskId, resource }) {
   const planned = selected.filter((child) => child.run_id == null).length;
   const editable = authenticated && ["pending","active"].includes(data?.state);
   const preview = (key) => {
-    const values = eligible.map(({child,task}) => {
-      const value = task.queue_tuning?.[key] ?? child.defaults?.[key] ?? ADVANCED_QUEUE_DEFAULTS[key] ?? null;
-      return key === "training_scheduling" ? normalizeTrainingScheduling(value) : value;
-    });
+    const values = eligible.map(({child,task}) => task.queue_tuning?.[key] ?? child.defaults?.[key] ?? ADVANCED_QUEUE_DEFAULTS[key] ?? null);
     return values.length && values.every((v) => v === values[0]) ? String(values[0] ?? "Run default") : "Mixed / unavailable";
   };
   const save = async () => {

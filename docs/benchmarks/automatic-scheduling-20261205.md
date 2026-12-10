@@ -29,7 +29,7 @@ large spread prevents a stable performance conclusion. Every trial is retained.
 Set the run-level queue option under `[sampler_aggregator_runner_params.queue]`:
 
 ```toml
-training_scheduling = "auto" # default; "regular" and "guided" are controls
+training_scheduling = "auto" # default; "uniform" and "guided" are controls
 ```
 
 Automatic selection begins with regular scheduling. After one warmup window,
@@ -72,7 +72,7 @@ Relevant code: [selector](../../src/runners/training_schedule.rs),
 [dispatch and accepted results](../../src/runners/sampler_aggregator.rs),
 [worker prefetch](../../src/runners/evaluator.rs), and
 [queue wire format](../../src/compatibility.rs).
-The [pipeline documentation](../training-pipeline.md#selecting-regular-or-guided-training-scheduling)
+The [pipeline documentation](../training-pipeline.md#selecting-uniform-or-guided-training-scheduling)
 describes the settings alongside the earlier protocol changes.
 
 ## Versions and experimental controls
@@ -114,9 +114,7 @@ Real-integrand fixtures use the fixed replay process sampler. The NLO source
 stream was originally captured from Havana; neither live Havana adaptation nor
 neural model training is measured. Repeated streams isolate protocol costs and
 are not independent samples for convergence studies. NLO states are copied and
-read-only; observable mitigation settings are identical across versions. The
-separate evaluator-method discrepancy remains in the
-[summed-function-map report](summed-function-map-20261204.md).
+read-only; observable mitigation settings are identical across versions.
 
 Each normal trial reserves eight evaluator CPUs, one sampler CPU and two CPUs for
 infrastructure. Worker-count controls use the recorded subset of the same 22
@@ -307,27 +305,23 @@ python -m benchmarks.synthetic.consolidated \
 ```
 
 Select forced controls with
-`--arms automatic:regular,automatic:guided,automatic --filter CASE`.
+`--arms automatic:uniform,automatic:guided,automatic --filter CASE`.
 Use `--sample-multiplier N` with a new cohort name to lengthen a control while
 keeping the window, caps, seeds and inputs fixed.
 
-Raw artifacts live under
-[`artifacts/benchmarks/automatic-scheduling-20261205`](../../artifacts/benchmarks/automatic-scheduling-20261205/):
-`versions.json`, `fixture-manifest.json`, each cohort's `inputs.json`,
-`expected-cohort.json`, `report.md`, `analysis.json`, `verification.json`, and each
-trial's measurement, results, process-usage, traces and cleanup record. The source
-and binaries are retained under `inputs/versions/`. The tracked `benchmarks.synthetic.analyze` and
-`benchmarks.synthetic.report_tables` modules reproduce the derived tables.
-Compact summaries are retained in
-[`2026-12-05/automatic-scheduling`](2026-12-05/automatic-scheduling/README.md). Earlier findings remain in the
-[regression report](regression-fixes-20261204.md) and
-[guided-scheduling study](guided-scheduling-20261204.md).
+The raw trial artifacts (inputs, frozen binaries, traces, per-trial results) were
+kept on the measurement host and are not in the repository. Compact summaries are in
+[`2026-12-05/automatic-scheduling`](2026-12-05/automatic-scheduling/README.md); the tracked
+`benchmarks.synthetic.analyze` and `benchmarks.synthetic.report_tables` modules
+rebuild the derived tables from a new cohort. Earlier regression and
+guided-scheduling studies are in git history up to `07ee365c`.
 
 ## Complete primary matrix
 
 Entries are arithmetic mean task seconds over all three repetitions. Negative
 percentages mean less time with Auto. The earlier `cf423e10` implementation is
-called “regular” in raw artifacts. Every individual time and range is available
+called “regular” in raw artifacts; the forced policy “regular” in these tables is
+today's `uniform`. Every individual time and range is available
 in the raw cohort report; none was dropped.
 
 ### Core cases

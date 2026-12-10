@@ -16,7 +16,7 @@ from .slurm import SHUTDOWN_SECONDS, SchedulerError
 
 
 def directory(manifest):
-    return Path(manifest.get("deployment_dir") or (Path(manifest["workspace"])/"deployments"/manifest["id"]))
+    return Path(manifest["deployment_dir"])
 
 
 def read_manifest(path):
@@ -35,18 +35,12 @@ def runtime_command(manifest, node=None):
 
 def container_command(manifest, command, gpu=False):
     image = manifest["image"]
-    for name in ("server", "runtime"):
-        if digest(manifest[name + "_config"]) != manifest[name + "_digest"]:
-            raise RuntimeError("deployment configuration snapshot was modified")
-    for path_key,digest_key in [("instance_file","instance_digest"),("job_env_file","job_env_digest"),("client_instance_file","client_digest"),("worker_instance_file","worker_digest")]:
-        if not manifest.get(path_key):
-            continue
-        if path_key == "instance_file" and manifest.get("instance_execution_digest"):
-            actual = execution_digest(tomllib.loads(Path(manifest[path_key]).read_text()))
-            expected = manifest["instance_execution_digest"]
-        else:
-            actual, expected = digest(manifest[path_key]), manifest[digest_key]
-        if actual != expected:
+    # Only browser policy in the control snapshot may change (reload-origins).
+    instance = tomllib.loads(Path(manifest["instance_file"]).read_text())
+    if execution_digest(instance) != manifest["instance_execution_digest"]:
+        raise RuntimeError("deployment instance_file snapshot was modified")
+    for path_key,digest_key in [("job_env_file","job_env_digest"),("client_instance_file","client_digest"),("worker_instance_file","worker_digest")]:
+        if manifest.get(path_key) and digest(manifest[path_key]) != manifest[digest_key]:
             raise RuntimeError(f"deployment {path_key} snapshot was modified")
     if digest(image["path"]) != image["sha256"]:
         raise RuntimeError("pinned image was modified")
@@ -63,6 +57,10 @@ def container_command(manifest, command, gpu=False):
     for bind in manifest.get("binds",[manifest["workspace"]]): args += ["--bind",bind]
     if gpu:
         args.append("--nv")
+        # --cleanenv drops Slurm's device selection; pass it through explicitly.
+        for name in ("CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER"):
+            if os.environ.get(name):
+                env[f"APPTAINERENV_{name}"] = os.environ[name]
     return [*args, image["path"], *command], env
 
 
@@ -107,7 +105,7 @@ def control_finished(manifest, slurm):
             return True
         if time.time() - status.get("updated_at", 0) < 90:
             return False
-    deployments = Deployments(manifest["workspace"], manifest["port_offset"], root=directory(manifest).parent)
+    deployments = Deployments(manifest["workspace"], root=directory(manifest).parent)
     with deployments.locked():
         cache = root / "scheduler-status.json"
         saved = json.loads(cache.read_text()) if cache.exists() else {}

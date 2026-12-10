@@ -51,6 +51,7 @@ def label(case):
 
 
 def previous_label():
+    # `regular` names the frozen pre-selector build, not a scheduling policy.
     versions = ROOT / "versions.json"
     if versions.exists():
         return (
@@ -115,7 +116,7 @@ def primary():
 
 def focused():
     output = [
-        "| Control | Regular (s) | Guided (s) | Auto (s) | Auto vs regular | Auto guided windows |",
+        "| Control | Uniform (s) | Guided (s) | Auto (s) | Auto vs uniform | Auto guided windows |",
         "|---|---:|---:|---:|---:|---:|",
     ]
     rows = []
@@ -124,20 +125,20 @@ def focused():
         if not (ROOT / name / "analysis.json").exists():
             continue
         case, arms = next(iter(groups(name).items()))
-        r, g, a = [
-            arms[x] for x in ["automatic:regular", "automatic:guided", "automatic"]
+        u, g, a = [
+            arms[x] for x in ["automatic:uniform", "automatic:guided", "automatic"]
         ]
-        change = (a["mean_seconds"] / r["mean_seconds"] - 1) * 100
+        change = (a["mean_seconds"] / u["mean_seconds"] - 1) * 100
         guided = a["guided_draws"]
-        total = guided + a["regular_draws"]
+        total = guided + a["uniform_draws"]
         output.append(
-            f"| {name.removeprefix('forced-')} | {r['mean_seconds']:.3f} | {g['mean_seconds']:.3f} | {a['mean_seconds']:.3f} | {change:+.1f}% | {guided}/{total} |"
+            f"| {name.removeprefix('forced-')} | {u['mean_seconds']:.3f} | {g['mean_seconds']:.3f} | {a['mean_seconds']:.3f} | {change:+.1f}% | {guided}/{total} |"
         )
         rows.append(
             {
                 "cohort": name,
                 "case": case,
-                "regular": r,
+                "uniform": u,
                 "guided": g,
                 "automatic": a,
                 "auto_change_pct": change,

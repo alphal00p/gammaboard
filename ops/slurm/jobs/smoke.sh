@@ -83,7 +83,6 @@ read -r pg api < ports
 if [[ "${GAMMABOARD_SMOKE_PHYSICS:-0}" == 1 ]]; then
     step 'checking native preparation tools'
     prepare-gammaloop --help >/dev/null
-    prepare-gammaloop-custom --help >/dev/null
     cat > form-test.frm <<'FORM'
 Symbols x;
 Local F = (x+1)^2;

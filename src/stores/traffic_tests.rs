@@ -207,7 +207,7 @@ async fn encoded_traffic_retries_caches_and_recovery_are_accounted() {
         restarted.snapshot(task).categories[RESULTS].received,
         2 * result_size
     );
-    // Persist accepted reports, duplicate them, then roll scientific history back.
+    // Persist accepted reports and duplicate them; recovery keeps usage.
     let at = chrono::Utc::now() + chrono::Duration::seconds(1);
     let report = |sequence, traffic: Report| WorkerPerformanceSnapshot {
         run_id: run,
@@ -219,20 +219,30 @@ async fn encoded_traffic_retries_caches_and_recovery_are_accounted() {
     super::performance::record_at(&pool, "evaluator", &before, Some(at))
         .await
         .unwrap();
-    let mut tx = pool.begin().await.unwrap();
-    let saved = super::performance::checkpoint(&mut tx, task).await.unwrap();
-    tx.commit().await.unwrap();
     em.scope(Some(task), INPUTS, async { bytes(false, INPUTS, 99) })
         .await;
     let after = report(2, em.snapshot(task));
-    super::performance::record_at(
-        &pool,
-        "evaluator",
-        &after,
-        Some(at + chrono::Duration::seconds(2)),
-    )
-    .await
-    .unwrap();
+    // A worker's own report publication is metered as telemetry: one statement.
+    let telemetry = crate::database_traffic::Meter::default();
+    telemetry
+        .scope(
+            Some(task),
+            crate::database_traffic::TELEMETRY,
+            super::performance::record_at(
+                &pool,
+                "evaluator",
+                &after,
+                Some(at + chrono::Duration::seconds(2)),
+            ),
+        )
+        .await
+        .unwrap();
+    let published = telemetry.snapshot(task).categories[crate::database_traffic::TELEMETRY];
+    assert!(
+        published.sent > 1000 && published.received > 10,
+        "{published:?}"
+    );
+    assert_eq!((published.writes, published.reads), (1, 0), "{published:?}");
     super::performance::record_at(
         &pool,
         "evaluator",
@@ -241,24 +251,32 @@ async fn encoded_traffic_retries_caches_and_recovery_are_accounted() {
     )
     .await
     .unwrap();
-    let load = || {
-        sqlx::query_scalar::<_, Value>(
-            "SELECT state FROM task_performance_workers WHERE task_id=$1 AND role='evaluator'",
+    let load = || async {
+        let v: Vec<f64> = sqlx::query_scalar(
+            "SELECT total FROM task_performance_workers WHERE task_id=$1 AND role='evaluator'",
         )
         .bind(task)
         .fetch_one(&pool)
-    };
-    let usage = load().await.unwrap();
-    let mut tx = pool.begin().await.unwrap();
-    super::performance::restore(&mut tx, task, Some(saved))
         .await
         .unwrap();
+        crate::performance::series::traffic(&v).categories
+    };
+    let usage = load().await;
+    assert_eq!(
+        usage[INPUTS][0],
+        em.snapshot(task).categories[INPUTS].sent as f64
+    );
+    let mut tx = pool.begin().await.unwrap();
+    for _ in 0..2 {
+        super::performance::restore(&mut tx, task).await.unwrap();
+    }
     tx.commit().await.unwrap();
-    assert_eq!(load().await.unwrap()["traffic"], usage["traffic"]);
-    // New reports in the same traffic epoch subtract its preserved high-water mark.
+    assert_eq!(load().await, usage, "recovery keeps recorded usage");
+    // The next generation starts a new interval, but the same meter epoch
+    // continues from the stored report: usage is never counted twice.
     let mut resumed = report(1, em.snapshot(task));
     resumed.metrics["epoch"] = json!("worker-resumed");
-    resumed.metrics["task_generation"] = json!(1);
+    resumed.metrics["task_generation"] = json!(2);
     resumed.metrics["epoch_started_at"] = json!(at + chrono::Duration::seconds(3));
     resumed.metrics["samples_evaluated"] = json!(0);
     super::performance::record_at(
@@ -269,10 +287,14 @@ async fn encoded_traffic_retries_caches_and_recovery_are_accounted() {
     )
     .await
     .unwrap();
-    let current: crate::performance::WorkerState =
-        serde_json::from_value(load().await.unwrap()).unwrap();
-    let previous: crate::performance::WorkerState = serde_json::from_value(usage).unwrap();
-    assert_eq!(current.traffic.all.totals(), previous.traffic.all.totals());
+    assert_eq!(load().await, usage);
+    let generation: i64 =
+        sqlx::query_scalar("SELECT generation FROM task_performance_workers WHERE task_id=$1")
+            .bind(task)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(generation, 2);
 
     let other_run: i32 =
         sqlx::query_scalar("INSERT INTO runs(name,point_spec) VALUES($1,'{}') RETURNING id")
@@ -298,18 +320,20 @@ async fn encoded_traffic_retries_caches_and_recovery_are_accounted() {
         .execute(&pool)
         .await
         .unwrap();
-    let before_reassignment = load().await.unwrap()["traffic"].clone();
+    let mut late = resumed.clone();
+    late.metrics["report_sequence"] = json!(2);
+    late.metrics["database_traffic"]["categories"][INPUTS]["sent"] = json!(1_000_000);
     super::performance::record_at(
         &pool,
         "evaluator",
-        &resumed,
+        &late,
         Some(at + chrono::Duration::seconds(5)),
     )
     .await
     .unwrap();
     assert_eq!(
-        load().await.unwrap()["traffic"],
-        before_reassignment,
+        load().await,
+        usage,
         "reassigned worker must not update the old task"
     );
     let new_uuid = format!("{name}-restarted");
@@ -335,37 +359,30 @@ async fn encoded_traffic_retries_caches_and_recovery_are_accounted() {
     )
     .await
     .unwrap();
-    let usage_after_restart: crate::performance::WorkerState =
-        serde_json::from_value(load().await.unwrap()).unwrap();
+    let stable = load().await;
     assert_eq!(
-        usage_after_restart.traffic.all.categories[RESULTS][1]
-            - current.traffic.all.categories[RESULTS][1],
+        stable[RESULTS][1] - usage[RESULTS][1],
         (2 * result_size) as f64
     );
-    let stable = load().await.unwrap()["traffic"].clone();
-    super::performance::record_at(
-        &pool,
-        "evaluator",
-        &resumed,
-        Some(at + chrono::Duration::seconds(8)),
-    )
-    .await
-    .unwrap();
-    super::performance::record_at(
-        &pool,
-        "evaluator",
-        &restarted_report,
-        Some(at + chrono::Duration::seconds(9)),
-    )
-    .await
-    .unwrap();
+    for (metrics, seconds) in [(&resumed, 8), (&restarted_report, 9)] {
+        super::performance::record_at(
+            &pool,
+            "evaluator",
+            metrics,
+            Some(at + chrono::Duration::seconds(seconds)),
+        )
+        .await
+        .unwrap();
+    }
     assert_eq!(
-        load().await.unwrap()["traffic"],
+        load().await,
         stable,
         "retired identity and duplicate report must not change resource usage"
     );
 
-    for i in 2..=1300 {
+    // Long gaps keep this short: ~1500 s of history crosses the 600-bin cap of
+    // 2 s bins once, so the totals must survive one pairwise merge.
+    for i in 2..=61 {
         let mut sample = restarted_report.clone();
         sample.metrics["report_sequence"] = json!(i);
         sample.metrics["database_traffic"]["categories"][INPUTS]["received"] = json!(i * 100);
@@ -373,35 +390,39 @@ async fn encoded_traffic_retries_caches_and_recovery_are_accounted() {
             &pool,
             "evaluator",
             &sample,
-            Some(at + chrono::Duration::seconds(7 + i * 2)),
+            Some(at + chrono::Duration::seconds(7 + i * 25)),
         )
         .await
         .unwrap();
     }
-    let bounded: crate::performance::WorkerState =
-        serde_json::from_value(load().await.unwrap()).unwrap();
-    assert!(bounded.traffic.bins.len() <= 601 && bounded.traffic.recent.len() <= 600);
-    let reports: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM task_performance_reports WHERE task_id=$1")
-            .bind(task)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    let bins: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM task_performance_bins WHERE task_id=$1")
-            .bind(task)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let total = load().await[INPUTS][1];
+    let counts: Vec<(String, i64, Vec<f64>)> = sqlx::query_as(
+        "SELECT tier,count(*),perf_sum(v) FROM (SELECT 'bins' AS tier,v FROM task_performance_bins WHERE task_id=$1 UNION ALL SELECT 'recent',v FROM task_performance_recent WHERE task_id=$1) x GROUP BY tier ORDER BY tier",
+    )
+    .bind(task)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let binned = crate::performance::series::traffic(&counts[0].2).categories[INPUTS][1];
+    assert!(
+        (binned - total).abs() <= 1e-6 * total,
+        "history bins must carry all database usage: {binned} vs {total}"
+    );
     let publications: i64 =
         sqlx::query_scalar("SELECT count(*) FROM task_publications WHERE task_id=$1")
             .bind(task)
             .fetch_one(&pool)
             .await
             .unwrap();
+    let level: i32 =
+        sqlx::query_scalar("SELECT level FROM task_performance_series WHERE task_id=$1")
+            .bind(task)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     assert!(
-        reports <= 152 && bins <= 601 && publications <= 2,
-        "reports={reports}, bins={bins}, publications={publications}"
+        level >= 1 && counts[0].1 <= 600 && counts[1].1 <= 152 && publications <= 2,
+        "level={level}, bins={counts:?}, publications={publications}"
     );
     sqlx::query("DELETE FROM runs WHERE id=$1")
         .bind(other_run)

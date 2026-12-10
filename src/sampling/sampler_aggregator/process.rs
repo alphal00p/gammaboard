@@ -200,8 +200,8 @@ impl ProcessSamplerWorker {
                 }),
             )
             .map_err(EngineError::build)?;
-        // An optional protocol-v10 extension. Workers that do not advertise it
-        // never receive the new RPC, including older SDKs and custom workers.
+        // Optional capability: workers that do not advertise it never receive
+        // `checkpoint_committed`.
         self.checkpoint_notifications = response
             .get("checkpoint_committed")
             .and_then(Value::as_bool)

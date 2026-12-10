@@ -960,7 +960,7 @@ fn stratum_results_panel(accumulator: AccumulatorState) -> Option<PanelState> {
             (
                 rows,
                 format!(
-                    "Partition {}. Conditional contributions; each training ESS uses its assigned draws, including misses. Normalized ESS is in [0, 1]. Missing absolute moments in older signed-projection snapshots leave ESS unavailable.",
+                    "Partition {}. Conditional contributions; each training ESS uses its assigned draws, including misses. Normalized ESS is in [0, 1].",
                     state.plan.id()
                 ),
             )

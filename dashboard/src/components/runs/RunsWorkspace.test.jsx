@@ -130,8 +130,9 @@ describe("definition editors", () => {
     expect(screen.getByLabelText("Task TOML")).toHaveValue(replacement);
   });
 
-  test.each(["active", "completed", "failed"])("%s tasks open editable drafts without allowing in-place saves or deletion", async (state) => {
-    fixtures.tasks = [{ ...task, state }];
+  // Every non-pending state shares this path; active tasks are covered below.
+  test("completed tasks open editable drafts without allowing in-place saves or deletion", async () => {
+    fixtures.tasks = [{ ...task, state: "completed" }];
     api.fetchTaskDefinition.mockResolvedValueOnce({ toml: taskToml });
     renderRun(3);
     expect(await screen.findByRole("button", { name: "Delete task train" })).toBeDisabled();

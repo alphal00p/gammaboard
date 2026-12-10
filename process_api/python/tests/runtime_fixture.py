@@ -140,18 +140,18 @@ class Fixture:
 
 
 if __name__ == "__main__":
-    if sys.argv[1] == "legacy_sampler":
+    if sys.argv[1] == "unadvertised_sampler":
         from gammaboard_process.runners import _SamplerWorker
 
-        class LegacyWorker(_SamplerWorker):
+        class UnadvertisedWorker(_SamplerWorker):
             def handle(self, method, params, req_binary=b""):
                 if method == "checkpoint_committed":
-                    raise RuntimeError("legacy worker received unsupported notification")
+                    raise RuntimeError("worker received an unadvertised notification")
                 response = super().handle(method, params, req_binary)
                 if method == "initialize":
                     response.pop("checkpoint_committed")
                 return response
 
-        LegacyWorker(Fixture).run()
+        UnadvertisedWorker(Fixture).run()
     else:
         {"evaluator": run_evaluator, "sampler": run_sampler}[sys.argv[1]](Fixture)

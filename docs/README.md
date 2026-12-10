@@ -35,5 +35,6 @@ The [dashboard template catalog](../resources/templates/README.md),
 [stratification benchmark](../benchmarks/stratification/README.md) have their own
 references. Templates become database runs only when explicitly created.
 
-[Historical validation and benchmark records](validation/README.md) retain their
-original revisions, settings and results. Use the guides above for current behavior.
+[The performance baseline](baseline.md) lists current reference numbers. The remaining
+[validation records](validation/README.md) keep their original revisions and settings;
+use the guides above for current behavior.

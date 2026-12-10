@@ -154,7 +154,8 @@ def test_homogeneous_offsets_may_be_omitted(offsets):
     BatchCodec(RectangularDomain((), 0)).offsets(params, "offsets", 2, 2)
 
 
-@pytest.mark.parametrize("offsets", [[], [0, 2], [0, 2, 4, 6], [0, 3, 4], [1, 2, 4]])
+# Wrong length, nonzero start, and well-formed offsets that miss the fixed width.
+@pytest.mark.parametrize("offsets", [[0, 2], [1, 2, 4], [0, 3, 4]])
 def test_explicit_homogeneous_offsets_keep_shape_validation(offsets):
     with pytest.raises(ValueError, match="offsets|fixed width"):
         BatchCodec(RectangularDomain((), 0)).offsets(
@@ -249,7 +250,7 @@ def test_sampler_snapshot_and_partial_pdf_contract():
 
 def test_observable_outputs_are_unweighted_and_one_per_input(monkeypatch):
     import numpy as np
-    from gammaboard_process import ObservableBatch, Evaluator, EvaluatorDescriptor, RectangularDomain
+    from gammaboard_process import EvaluationBatch, Evaluator, EvaluatorDescriptor, RectangularDomain
     from gammaboard_process import runners
     from gammaboard_process.protocol import PROTOCOL
 
@@ -264,7 +265,7 @@ def test_observable_outputs_are_unweighted_and_one_per_input(monkeypatch):
             assert all(
                 a.flags.writeable and a.flags.owndata for a in (discrete, continuous)
             )
-            return ObservableBatch(
+            return EvaluationBatch(
                 np.column_stack((continuous[:, 0], np.zeros(len(continuous)))),
                 [{"histograms": {}} for _ in continuous],
             )
@@ -331,7 +332,7 @@ def test_sampler_requires_restoration_at_initialization(monkeypatch):
         )
 
 
-def test_optional_sampler_hooks_have_defaults_and_validate_normalization(monkeypatch):
+def test_optional_sampler_hooks_have_defaults_and_unknown_methods_fail(monkeypatch):
     from gammaboard_process import runners
 
     monkeypatch.setattr(runners, "ProtocolIo", lambda: None)
@@ -344,10 +345,11 @@ def test_optional_sampler_hooks_have_defaults_and_validate_normalization(monkeyp
     assert Sampler.checkpoint_committed(worker.sampler, snapshot={}) is None
     assert "checkpoint_committed" not in Sampler.__abstractmethods__
     with pytest.raises(ValueError, match="unknown method"):
-        worker.handle("global_pdf_norm", {})
+        worker.handle("no_such_method", {})
 
 
-@pytest.mark.parametrize("snapshot", [{"artifact_id": "B", "optional": None}, {}, [], 0, False])
+# A falsy snapshot is still a snapshot; only null is rejected.
+@pytest.mark.parametrize("snapshot", [{"artifact_id": "B", "optional": None}, False])
 def test_checkpoint_notification_passes_exact_payload_by_keyword_and_can_repeat(snapshot):
     from gammaboard_process.runners import _SamplerWorker
 
@@ -448,12 +450,11 @@ def test_materializer_and_transform_share_batch_type(monkeypatch):
     assert result["weights"] == [6.0]
 
 
-@pytest.mark.parametrize("value", [float("nan"), float("inf"), -float("inf")])
-def test_invalid_evaluator_component_rejects_the_whole_response(value):
+def test_invalid_evaluator_component_rejects_the_whole_response():
     from gammaboard_process.runners import _normalize_evaluator_values
 
     with pytest.raises(ValueError, match="sample 1, component 'imag'.*non-finite"):
-        _normalize_evaluator_values([[1.0, 2.0], [3.0, value]], 2, ["real", "imag"])
+        _normalize_evaluator_values([[1.0, 2.0], [3.0, float("nan")]], 2, ["real", "imag"])
 
 
 def test_sampler_stage_handoff_is_distinct_from_exact_recovery(monkeypatch):

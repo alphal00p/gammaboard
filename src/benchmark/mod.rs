@@ -58,4 +58,30 @@ impl Drop for IoRuntime {
     }
 }
 
-pub mod task_performance;
+/// Publishes one fixture worker report through the production telemetry path
+/// (`record_task_performance`) at its recorded time. Fails if the report was
+/// not accepted, e.g. for a missing lease or an out-of-order time.
+pub async fn record_performance(
+    pool: &sqlx::PgPool,
+    role: &str,
+    report: &crate::core::WorkerPerformanceSnapshot<serde_json::Value>,
+    at: chrono::DateTime<chrono::Utc>,
+) -> Result<()> {
+    crate::stores::performance::record_at(pool, role, report, Some(at)).await?;
+    let task: i64 = report.metrics["task_id"].as_str().unwrap_or("").parse()?;
+    let stored: Option<i64> = sqlx::query_scalar(
+        "SELECT sequence FROM task_performance_workers WHERE task_id=$1 AND role=$2 AND worker_id=$3",
+    )
+    .bind(task)
+    .bind(role)
+    .bind(&report.node_name)
+    .fetch_optional(pool)
+    .await?;
+    ensure!(
+        stored.is_some() && stored == report.metrics["report_sequence"].as_i64(),
+        "report {} of {role} {} on task {task} was not accepted",
+        report.metrics["report_sequence"],
+        report.node_name
+    );
+    Ok(())
+}

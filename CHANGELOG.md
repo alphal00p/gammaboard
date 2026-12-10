@@ -2,11 +2,73 @@
 
 ## Unreleased — FeynKit observable protocol 5 (fresh deployment)
 
+- Performance telemetry is stored as additive series. Each report is one statement
+  that adds the change since the worker's previous report to 2-second bins covering
+  the task's last five minutes, to all-time bins (at most 600 per role, coarsened by
+  merging pairs) and to the worker's lifetime and recent-weighted sums (decay
+  τ = 60 s). Retained reports, the per-worker state and usage ledger, graph-bin
+  rewrites and checkpoint performance copies are gone; panels add bins and divide the
+  sums. Each report previously read and rewrote ~60 KB of worker state. With 16
+  synthetic evaluators at the same throughput (~430 samples/s) their database
+  connections fell from 257/188 KiB/s (up/down) to 110/58 KiB/s; a report now sends
+  ~3 KB and receives a ~120 B reply.
+- Finished campaign children are added once to a frozen campaign series, and a
+  campaign view adds the children still running. This replaces the campaign
+  performance mirror, its recent-interval timeline and its invalidation triggers.
+  A late report of a finished child is added to both series; reopening, deleting or
+  moving a child subtracts it.
+- Recovery no longer rolls back telemetry: it advances the report generation and keeps
+  bins, worker sums and database traffic. Recovering a task twice no longer panics
+  when a worker absent from the checkpoint had reported database usage.
+- The sampler's result poll lists the queue only through the first unfinished batch,
+  plus uncached results beyond it, instead of every queued batch's status at each poll
+  (sampler download 369 → 88 KiB/s in the same benchmark). Its evaluator fleet metrics
+  are aggregated in SQL instead of downloading every node's latest metrics per report.
+- Database traffic adds a **Telemetry / monitoring** category for the worker's own
+  report publication, so the counter tracks the connection load more closely: it now
+  accounts for 78–79% of the evaluator wire bytes (previously 24–25%). Leases, control
+  polling and protocol framing remain excluded.
+- Dashboard: RSD and campaign mean/RSD/ESS histories draw uncertainty bands in each
+  series' colour, like the estimate histories, instead of capped per-point error bars.
+  Performance overviews share one order: Activity, Activity breakdown, Database payload
+  traffic, Current resources, Campaign/Task totals, Measurement window. A task overview's
+  former "Task totals and latest recorded resources" panel is split into Current resources
+  and Task totals, and its accepted rate moves to a new Activity panel (`activity`,
+  `task_totals`). The payload category selector sits in the traffic panel's title row.
+  Diagnostics splits evaluator operations into recent-weighted (τ = 60 s) and lifetime
+  tables (`evaluator_diagnostics`, `evaluator_lifetime`); table descriptions and column
+  help explain the weighting. Traffic worker rows are recent-weighted, and choosing
+  workers adds their own rates. Graphs state their bin width.
+- `gb run performance --since` exports stored bins (history schema 3, tiers `recent`
+  and `history`) instead of retained reports.
+- The Python observables demo publishes FeynKit's flow-bin geometry (underflow ends at
+  `x_min`, overflow starts at `x_max`); the host rejected its edgeless flow bins. The
+  Python batch validator now reports wrong flow-bin geometry before the host does.
 - Pin GammaLoop/FeynKit to `bedb753f59` (observable protocol 5, metadata schema 5,
   independent aggregates 3; state format 27 unchanged).
-- **Upgrade:** database model 21 is a fresh single-schema deployment; result bundles use
+- **Upgrade:** database model 22 is a fresh single-schema deployment; result bundles use
   format 5. Earlier observable snapshots, accumulators, checkpoints, campaign baselines and
-  result bundles are not read. Recreate databases and runs from their cards.
+  result bundles are not read. Recreate databases and runs from their cards. The schema
+  is one baseline migration; the result type, plot-history revision and shared-plot
+  columns are part of their tables.
+- **Removed spellings** (no aliases remain):
+  - `gb run resume` → `gb run start`; `gb worker launch-request` → `gb worker requests`;
+    `gb run results --output` → `gb run export --kind results --output`;
+    `gb run task inspect RUN ID` → `gb run results RUN --task ID`;
+    `gb worker list --offline` → `--state offline`; `gb local check-config` /
+    `check-run` → `gb local config validate` / `gb local run validate`;
+    `gammaboard worker` → `gammaboard node`.
+  - `training_scheduling = "regular"` → `"uniform"`; a target's `values` table →
+    `components`; instance `server.port`/`server.dashboard_port` → `server.api_port`,
+    `server.api_host` → `server.host`, `server.frontend` → `server.dashboard_dir`.
+  - Python SDK: `ObservableBatch` → `EvaluationBatch`.
+  - Slurm helper: `slurm.toml` must set `instance_file`; its `[server]`, `[runtime]`
+    and `[cluster]` tables, top-level `ssh_target` (use `access.ssh_target`),
+    `--port-offset` and the `prepare-gammaloop-custom` alias are gone. Recreate
+    existing Slurm deployments; their manifests changed. `reset-db` now resets the
+    instance's database directories instead of refusing every instance deployment.
+- Slurm GPU workers forward `CUDA_VISIBLE_DEVICES` and `CUDA_DEVICE_ORDER` into the
+  container, as the hybrid scripts already did; `--cleanenv` dropped Slurm's device selection.
 - The `afb` quantity is gone upstream; use a two-bin `CosTheta` histogram with `beam_pdg`,
   `include_upper_edge = true` and full covariance.
 - Add observable components to GammaLoop evaluators:
@@ -16,6 +78,10 @@
   bind them to canonical indices. Vector and scalar accumulators train, stratify and stop on a
   component without transferring observable data; `training_projection = { component = "afb" }`
   does the same under the `gammaloop` accumulator and forms a scalar task's `value`.
+  A single-bin component replaces the unreleased `observable_target` key:
+  `observable_target = { histogram = "h", label = "x" }` becomes
+  `x = { observable = "h", bins = [["x", 1.0]] }` (or `[[index, 1.0]]`) with
+  `training_projection = { component = "x" }`.
 - Snapshots require `include_upper_edge` and report `mitigated_cluster_count`. The Python
   SDK adds `continuous_edge`/`continuous_bin` and rejects non-canonical grids and
   zero-entry bins with nonzero weight before sending.
@@ -31,6 +97,28 @@
   admit one `hostssl` worker role above the launcher's `samenet trust`), worker grants,
   Slurm log paths, `wckey`/Python requirements for state preparation and control-socket
   pitfalls. [Validation](docs/validation/2026-12-09-ubelix-gl638-hybrid.md).
+- New baseline. [`docs/baseline.md`](docs/baseline.md) lists the reference numbers for
+  this architecture, each marked as measured on this build or carried over from a named
+  commit. Superseded benchmark reports, raw measurement data and validation records are
+  deleted (they stay in git history up to `07ee365c`); the automatic-scheduling
+  comparison, the stratum-prefix record and the GL638 hybrid validation remain.
+- Benchmarks: the task-performance replay, `dashboard_loading.py`, the hepkit upgrade
+  study and the guided-scheduling experiment patches are gone. `campaign_scaling.py`
+  seeds model 22 again, through the store's own write path (`campaign_publish`
+  example). New `benchmarks/db_traffic/` measures worker↔PostgreSQL wire bytes with
+  counting proxies and compares them with the traffic meter. The consolidated
+  scheduling suite's forced arm is `automatic:uniform`, and the pipeline trace logs
+  `schedule_uniform` instead of `schedule_regular`.
+- Dashboard: dropped heatmap scale modes, the alternate x-axis modes, `LatexFormula`
+  and `SvgPanel`, none of which the server could select. Image panels no longer carry
+  `normalization_mode` or `metric_mode` (always `min_max`/none); the unused
+  `svg`/`histogram` panel states and `x_sampler_uptime_ms` are removed from the API.
+- Tests: the retention soak is replaced by three focused checks, the 31 s `pg_sleep`
+  removal test and the 32 MiB checkpoint timing test are gone, and duplicated
+  claim/lease/assignment/shutdown/e2e tests are merged. The Python worker e2es and the
+  Havana PDF-image e2e run in core CI. A manual [physics workflow](.github/workflows/physics.yml) runs the
+  GammaLoop tests that need generated states (optionally Apptainer). CI drops the
+  retired-spelling and CLI-doc checks and runs the process API e2e once.
 
 ## Unreleased — consistent request-oriented CLI
 
@@ -71,8 +159,8 @@
 
 ## 0.3.0 — Unreleased
 
-See the [validation and risk report](docs/validation/2026-10-15-consolidation.md)
-for tested workflows, fixes found in the dashboard, and remaining limitations.
+[The baseline](docs/baseline.md) lists what was measured on this build and which
+numbers are carried over from earlier commits.
 
 - Consolidate the dashboard catalog under `resources/templates/`, with consistent
   tetrahedron run names and one portable replica campaign shared with UBELIX.

@@ -47,9 +47,7 @@ so variable prefix lengths require no padding or repeated tuple payloads.
 
 ## Live comparisons
 
-These results describe the prefix-model revision. The same dashboard address now
-serves the [statistics-consistency revision](2026-10-22-statistics-consistency.md);
-the earlier database and raw evidence remain preserved.
+These results describe the prefix-model revision.
 
 The [fresh dashboard](http://itphlies.tailb3264.ts.net:8097/) contains:
 

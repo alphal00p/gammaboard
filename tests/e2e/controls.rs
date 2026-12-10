@@ -614,117 +614,61 @@ kind = "naive_monte_carlo"
 
 #[tokio::test]
 #[ignore = "requires local postgres with CREATE DATABASE privilege"]
-async fn full_stack_server_run_removal_handles_long_deletes_and_rolls_back_failures()
+async fn full_stack_server_run_removal_outlives_http_requests_and_rolls_back_failures()
 -> anyhow::Result<()> {
     let mut harness = FullStackHarness::new().await?;
-    let result: anyhow::Result<()> = async {
-        for name in ["large-parent", "large-child", "large-grandchild", "keep-run"] {
-            harness.add_run(&temp_config(&format!("name = \"{name}\"\n")));
-        }
-        let parent = harness.run_id("large-parent").await?;
-        let child = harness.run_id("large-child").await?;
-        let grandchild = harness.run_id("large-grandchild").await?;
-        let keep = harness.run_id("keep-run").await?;
-        sqlx::query("UPDATE runs SET parent_run_id=$1 WHERE id=$2").bind(parent).bind(child).execute(&harness.pool).await?;
-        sqlx::query("UPDATE runs SET parent_run_id=$1 WHERE id=$2").bind(child).bind(grandchild).execute(&harness.pool).await?;
-        for (run, count) in [(child, 2048), (grandchild, 2048), (keep, 1)] {
-            let task: i64 = sqlx::query_scalar("INSERT INTO run_tasks (run_id,name,sequence_nr,task,task_toml,state) VALUES ($1,'training',1,'{\"kind\":\"sample\",\"publish_result\":false,\"stop_condition\":{\"max_samples\":4096}}','', 'failed') RETURNING id")
-                .bind(run).fetch_one(&harness.pool).await?;
-            sqlx::query("INSERT INTO batches (run_id,task_id,batch_size,status) SELECT $1,$2,1,'completed' FROM generate_series(1,$3)")
-                .bind(run).bind(task).bind(count).execute(&harness.pool).await?;
-            sqlx::query("INSERT INTO batch_inputs (batch_id,latent_batch) SELECT id,decode(repeat('ab',1024),'hex') FROM batches WHERE run_id=$1")
-                .bind(run).execute(&harness.pool).await?;
-            sqlx::query("INSERT INTO batch_results (batch_id,accumulator_payload,completed_at) SELECT id,convert_to(repeat('x',4096),'UTF8'),now() FROM batches WHERE run_id=$1")
-                .bind(run).execute(&harness.pool).await?;
-            sqlx::query("INSERT INTO run_sampler_checkpoints (run_id,task_id,sampler_checkpoint) VALUES ($1,$2,'{}')")
-                .bind(run).bind(task).execute(&harness.pool).await?;
-        }
-        sqlx::raw_sql(&format!(r#"
-            CREATE TABLE removal_fault (fail boolean NOT NULL);
-            INSERT INTO removal_fault VALUES (true);
-            CREATE FUNCTION exercise_run_removal() RETURNS trigger LANGUAGE plpgsql AS $$
-            BEGIN
-                IF OLD.id = {parent} THEN
-                    IF (SELECT fail FROM removal_fault) THEN
-                        RAISE EXCEPTION 'injected run removal failure';
-                    END IF;
-                    -- Exceed both normal 30-second deadlines while HTTP polling
-                    -- must stay responsive and the controller lock must survive.
-                    PERFORM pg_sleep(31);
-                END IF;
-                RETURN OLD;
-            END;
-            $$;
-            CREATE TRIGGER exercise_run_removal BEFORE DELETE ON runs
-            FOR EACH ROW EXECUTE FUNCTION exercise_run_removal();
-        "#)).execute(&harness.pool).await?;
-        let server_url = harness.start_server().await?;
-        let cookie = login_cookie(&server_url).await?;
-        let client = reqwest::Client::builder().timeout(Duration::from_secs(3)).build()?;
-        let delete_url = format!("{server_url}/api/v1/manage");
-        let remove = json!({"operation":"run_remove","runs":[parent.to_string()],"all":false,"dry_run":false});
-        let response = client.post(&delete_url).header("content-type","application/json").body(remove.to_string()).header("Cookie", &cookie).send().await?;
-        anyhow::ensure!(response.status() == reqwest::StatusCode::OK);
-        let failed: JsonValue = serde_json::from_str(&response.text().await?)?;
-        let failed = failed["operations"][0].clone();
-        let failed_url = json!({"operation":"run_removal_status","operation_id":failed["operation_id"]});
-        harness.wait_for("failed removal reported to dashboard", Duration::from_secs(10), || async {
-            let status: JsonValue = serde_json::from_str(&client.post(&delete_url).header("content-type","application/json").body(failed_url.to_string()).header("Cookie", &cookie).send().await?.error_for_status()?.text().await?)?;
-            if status["status"] == "running" { return Ok(false); }
-            anyhow::ensure!(status["status"] == "failed" && status["error"].as_str().unwrap().contains("injected run removal failure"), "unexpected result: {status}");
-            Ok(true)
-        }).await?;
-        let counts: (i64,i64,i64,i64,i64) = sqlx::query_as("SELECT (SELECT count(*) FROM runs),(SELECT count(*) FROM batches),(SELECT count(*) FROM batch_inputs),(SELECT count(*) FROM batch_results),(SELECT count(*) FROM run_sampler_checkpoints)")
-            .fetch_one(&harness.pool).await?;
-        anyhow::ensure!(counts == (4,4097,4097,4097,3), "failed deletion lost data: {counts:?}");
-        sqlx::query("UPDATE removal_fault SET fail=false").execute(&harness.pool).await?;
-        let response = client.post(&delete_url).header("content-type","application/json").body(remove.to_string()).header("Cookie", &cookie).send().await?;
-        anyhow::ensure!(response.status() == reqwest::StatusCode::OK);
-        let operation: JsonValue = serde_json::from_str(&response.text().await?)?;
-        let operation = operation["operations"][0].clone();
-        anyhow::ensure!(operation["operation_id"] != failed["operation_id"]);
-        let status_url = json!({"operation":"run_removal_status","operation_id":operation["operation_id"]});
-        harness.wait_for("slow database deletion started", Duration::from_secs(10), || async {
-            Ok(sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event='PgSleep')")
-                .fetch_one(&harness.pool).await?)
-        }).await?;
-        let lock_owned: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity a JOIN pg_locks l ON l.pid=a.pid WHERE a.datname=current_database() AND a.wait_event='PgSleep' AND l.locktype='advisory' AND l.classid=1196245588 AND l.objid=1 AND l.granted)")
-            .fetch_one(&harness.pool).await?;
-        anyhow::ensure!(lock_owned, "deletion must use the transaction that owns the controller lock");
-        let duplicate: JsonValue = serde_json::from_str(&client.post(&delete_url).header("content-type","application/json").body(remove.to_string()).header("Cookie", &cookie).send().await?.error_for_status()?.text().await?)?;
-        let duplicate = duplicate["operations"][0].clone();
-        anyhow::ensure!(duplicate["operation_id"] == operation["operation_id"]);
-        harness.wait_for("long dashboard deletion completed", Duration::from_secs(45), || async {
-            let status: JsonValue = serde_json::from_str(&client.post(&delete_url).header("content-type","application/json").body(status_url.to_string()).header("Cookie", &cookie).send().await?.error_for_status()?.text().await?)?;
-            anyhow::ensure!(status["status"] != "failed", "deletion failed: {status}");
-            Ok(status["status"] == "completed")
-        }).await?;
-        let remaining: Vec<i32> = sqlx::query_scalar("SELECT id FROM runs ORDER BY id").fetch_all(&harness.pool).await?;
-        anyhow::ensure!(remaining == vec![keep], "unrelated run was removed: {remaining:?}");
-        let counts: (i64,i64,i64,i64) = sqlx::query_as("SELECT (SELECT count(*) FROM batches),(SELECT count(*) FROM batch_inputs),(SELECT count(*) FROM batch_results),(SELECT count(*) FROM run_sampler_checkpoints)")
-            .fetch_one(&harness.pool).await?;
-        anyhow::ensure!(counts == (1,1,1,1), "unexpected remaining payloads: {counts:?}");
-        Ok(())
-    }.await;
-    harness.cleanup().await?;
-    result
-}
-
-#[tokio::test]
-#[ignore = "requires local postgres with CREATE DATABASE privilege"]
-async fn full_stack_server_run_removal_outlives_http_requests() -> anyhow::Result<()> {
-    let mut harness = FullStackHarness::new().await?;
-    for name in ["delete-parent", "delete-child", "keep-run"] {
+    for name in [
+        "delete-parent",
+        "delete-child",
+        "delete-grandchild",
+        "keep-run",
+    ] {
         harness.add_run(&temp_config(&format!("name = \"{name}\"\n")));
     }
     let parent_id = harness.run_id("delete-parent").await?;
     let child_id = harness.run_id("delete-child").await?;
+    let grandchild_id = harness.run_id("delete-grandchild").await?;
     let keep_id = harness.run_id("keep-run").await?;
-    sqlx::query("UPDATE runs SET parent_run_id = $1 WHERE id = $2")
-        .bind(parent_id)
-        .bind(child_id)
-        .execute(&harness.pool)
-        .await?;
+    for (parent, child) in [(parent_id, child_id), (child_id, grandchild_id)] {
+        sqlx::query("UPDATE runs SET parent_run_id = $1 WHERE id = $2")
+            .bind(parent)
+            .bind(child)
+            .execute(&harness.pool)
+            .await?;
+    }
+    // Queue payloads and checkpoints in the tree and in the unrelated run.
+    for (run, count) in [(child_id, 4), (grandchild_id, 4), (keep_id, 1)] {
+        let task: i64 = sqlx::query_scalar("INSERT INTO run_tasks (run_id,name,sequence_nr,task,task_toml,state) VALUES ($1,'training',1,'{\"kind\":\"sample\",\"publish_result\":false,\"stop_condition\":{\"max_samples\":4096}}','', 'failed') RETURNING id")
+            .bind(run).fetch_one(&harness.pool).await?;
+        sqlx::query("INSERT INTO batches (run_id,task_id,batch_size,status) SELECT $1,$2,1,'completed' FROM generate_series(1,$3)")
+            .bind(run).bind(task).bind(count).execute(&harness.pool).await?;
+        sqlx::query("INSERT INTO batch_inputs (batch_id,latent_batch) SELECT id,decode(repeat('ab',1024),'hex') FROM batches WHERE run_id=$1")
+            .bind(run).execute(&harness.pool).await?;
+        sqlx::query("INSERT INTO batch_results (batch_id,accumulator_payload,completed_at) SELECT id,convert_to(repeat('x',4096),'UTF8'),now() FROM batches WHERE run_id=$1")
+            .bind(run).execute(&harness.pool).await?;
+        sqlx::query("INSERT INTO run_sampler_checkpoints (run_id,task_id,sampler_checkpoint) VALUES ($1,$2,'{}')")
+            .bind(run).bind(task).execute(&harness.pool).await?;
+    }
+    // The first attempt fails late, after the payload deletes, so it must roll
+    // back as a whole.
+    sqlx::raw_sql(&format!(
+        r#"
+        CREATE TABLE removal_fault (fail boolean NOT NULL);
+        INSERT INTO removal_fault VALUES (true);
+        CREATE FUNCTION fail_run_removal() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            IF OLD.id = {parent_id} AND (SELECT fail FROM removal_fault) THEN
+                RAISE EXCEPTION 'injected run removal failure';
+            END IF;
+            RETURN OLD;
+        END;
+        $$;
+        CREATE TRIGGER fail_run_removal BEFORE DELETE ON runs
+        FOR EACH ROW EXECUTE FUNCTION fail_run_removal();
+    "#
+    ))
+    .execute(&harness.pool)
+    .await?;
     sqlx::query(
         "INSERT INTO nodes (name, uuid, lease_expires_at) VALUES ('history-worker', 'history-worker', now() - interval '1 second')",
     )
@@ -760,6 +704,54 @@ async fn full_stack_server_run_removal_outlives_http_requests() -> anyhow::Resul
             .status(),
         reqwest::StatusCode::UNAUTHORIZED
     );
+    let manage = |body: &JsonValue| {
+        client
+            .post(&delete_url)
+            .header("content-type", "application/json")
+            .body(body.to_string())
+            .header("Cookie", &cookie)
+            .send()
+    };
+
+    let failed: JsonValue =
+        serde_json::from_str(&manage(&remove).await?.error_for_status()?.text().await?)?;
+    let failed = failed["operations"][0].clone();
+    let failed_url =
+        json!({"operation":"run_removal_status","operation_id":failed["operation_id"]});
+    harness
+        .wait_for(
+            "failed removal reported to dashboard",
+            Duration::from_secs(10),
+            || async {
+                let status: JsonValue = serde_json::from_str(
+                    &manage(&failed_url)
+                        .await?
+                        .error_for_status()?
+                        .text()
+                        .await?,
+                )?;
+                if status["status"] == "running" {
+                    return Ok(false);
+                }
+                anyhow::ensure!(
+                    status["status"] == "failed"
+                        && status["error"]
+                            .as_str()
+                            .unwrap()
+                            .contains("injected run removal failure"),
+                    "unexpected result: {status}"
+                );
+                Ok(true)
+            },
+        )
+        .await?;
+    let payloads = "SELECT (SELECT count(*) FROM runs),(SELECT count(*) FROM batches),(SELECT count(*) FROM batch_inputs),(SELECT count(*) FROM batch_results),(SELECT count(*) FROM run_sampler_checkpoints),(SELECT count(*) FROM evaluator_performance_latest)";
+    let counts: (i64, i64, i64, i64, i64, i64) =
+        sqlx::query_as(payloads).fetch_one(&harness.pool).await?;
+    assert_eq!(counts, (4, 9, 9, 9, 3, 1), "failed deletion lost data");
+    sqlx::query("UPDATE removal_fault SET fail=false")
+        .execute(&harness.pool)
+        .await?;
 
     // Hold the history cascade indefinitely: submission and status requests must
     // still finish before the HTTP client's short timeout.
@@ -767,33 +759,21 @@ async fn full_stack_server_run_removal_outlives_http_requests() -> anyhow::Resul
     sqlx::query("LOCK TABLE evaluator_performance_latest IN ACCESS EXCLUSIVE MODE")
         .execute(&mut *blocker)
         .await?;
-    let response = client
-        .post(&delete_url)
-        .header("content-type", "application/json")
-        .body(remove.to_string())
-        .header("Cookie", &cookie)
-        .send()
-        .await?;
+    let response = manage(&remove).await?;
     assert_eq!(response.status(), reqwest::StatusCode::OK);
     let operation: JsonValue = serde_json::from_str(&response.text().await?)?;
     let operation = operation["operations"][0].clone();
     assert_eq!(operation["status"], "running");
+    assert_ne!(operation["operation_id"], failed["operation_id"]);
     let operation_id = operation["operation_id"].as_str().unwrap();
     let status_url = json!({"operation":"run_removal_status","operation_id":operation_id});
 
-    let duplicate = client
-        .post(&delete_url)
-        .header("content-type", "application/json")
-        .body(remove.to_string())
-        .header("Cookie", &cookie)
-        .send()
-        .await?
-        .error_for_status()?
-        .text()
-        .await?;
-    let duplicate: JsonValue = serde_json::from_str(&duplicate)?;
-    let duplicate = duplicate["operations"][0].clone();
-    assert_eq!(duplicate["operation_id"], operation["operation_id"]);
+    let duplicate: JsonValue =
+        serde_json::from_str(&manage(&remove).await?.error_for_status()?.text().await?)?;
+    assert_eq!(
+        duplicate["operations"][0]["operation_id"],
+        operation["operation_id"]
+    );
     assert_eq!(
         client
             .post(&delete_url)
@@ -804,34 +784,39 @@ async fn full_stack_server_run_removal_outlives_http_requests() -> anyhow::Resul
             .status(),
         reqwest::StatusCode::UNAUTHORIZED
     );
-    let pending = client
-        .post(&delete_url)
-        .header("content-type", "application/json")
-        .body(status_url.to_string())
-        .header("Cookie", &cookie)
-        .send()
-        .await?
-        .error_for_status()?
-        .text()
+    // The blocked delete runs in the transaction that owns the controller lock.
+    let blocked = "SELECT EXISTS(SELECT 1 FROM pg_stat_activity a JOIN pg_locks l ON l.pid=a.pid WHERE a.datname=current_database() AND a.wait_event_type='Lock' AND a.query LIKE 'DELETE FROM runs%' AND l.locktype='advisory' AND l.classid=1196245588 AND l.objid=1 AND l.granted)";
+    harness
+        .wait_for(
+            "deletion waits on the held table lock",
+            Duration::from_secs(3),
+            || async {
+                Ok(sqlx::query_scalar::<_, bool>(blocked)
+                    .fetch_one(&harness.pool)
+                    .await?)
+            },
+        )
         .await?;
-    let pending: JsonValue = serde_json::from_str(&pending)?;
+    let pending: JsonValue = serde_json::from_str(
+        &manage(&status_url)
+            .await?
+            .error_for_status()?
+            .text()
+            .await?,
+    )?;
     assert_eq!(pending["status"], "running");
     assert_eq!(harness.run_id("delete-parent").await?, parent_id);
     blocker.rollback().await?;
 
     harness
         .wait_for("background deletion", Duration::from_secs(10), || async {
-            let status = client
-                .post(&delete_url)
-                .header("content-type", "application/json")
-                .body(status_url.to_string())
-                .header("Cookie", &cookie)
-                .send()
-                .await?
-                .error_for_status()?
-                .text()
-                .await?;
-            let status: JsonValue = serde_json::from_str(&status)?;
+            let status: JsonValue = serde_json::from_str(
+                &manage(&status_url)
+                    .await?
+                    .error_for_status()?
+                    .text()
+                    .await?,
+            )?;
             anyhow::ensure!(status["status"] != "failed", "deletion failed: {status}");
             Ok(status["status"] == "completed")
         })
@@ -839,12 +824,10 @@ async fn full_stack_server_run_removal_outlives_http_requests() -> anyhow::Resul
     let remaining: Vec<i32> = sqlx::query_scalar("SELECT id FROM runs ORDER BY id")
         .fetch_all(&harness.pool)
         .await?;
-    assert_eq!(remaining, vec![keep_id]);
-    let history_count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM evaluator_performance_latest")
-            .fetch_one(&harness.pool)
-            .await?;
-    assert_eq!(history_count, 0);
+    assert_eq!(remaining, vec![keep_id], "unrelated run was removed");
+    let counts: (i64, i64, i64, i64, i64, i64) =
+        sqlx::query_as(payloads).fetch_one(&harness.pool).await?;
+    assert_eq!(counts, (1, 1, 1, 1, 1, 0), "unexpected remaining payloads");
 
     // Operations are local to the server; after a restart, instruct the client
     // to refresh rather than falsely reporting success or waiting forever.

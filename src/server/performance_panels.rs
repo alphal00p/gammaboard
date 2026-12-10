@@ -11,11 +11,12 @@ use serde_json::{Value, json};
 
 pub(super) mod graphs;
 pub(super) mod history;
-pub(super) mod measurements;
+use crate::performance::series;
+use history::View;
 
 const MAX_AGE_SECONDS: f64 = 10.0;
 
-pub(crate) use crate::performance::{Interval, age, data, epoch, timestamp};
+pub(crate) use crate::performance::{age, data, epoch};
 
 fn matches_worker(row: &Value, node: &Value, snapshot: &PerformanceSnapshot) -> bool {
     let metrics = data(row);
@@ -47,7 +48,7 @@ fn add_panel(
 
 fn build_performance_response(
     snapshot: &PerformanceSnapshot,
-    measurement: &measurements::Measurements,
+    view: &View,
     range: Option<[i64; 2]>,
     selected_node: Option<&str>,
 ) -> PanelResponse {
@@ -122,8 +123,30 @@ fn build_performance_response(
     add_panel(
         &mut panels,
         &mut states,
-        "busy_rates",
+        "activity",
         "Activity — selected interval",
+        PanelKind::KeyValue,
+        key_value_panel(
+            "activity",
+            vec![
+                key_value(
+                    "accepted_rate",
+                    "Accepted samples / s",
+                    series::rate(&view.selected[1]),
+                ),
+                key_value(
+                    "measured_workers",
+                    "Reporting workers (evaluators / samplers)",
+                    format!("{} / {}", view.reporting[0], view.reporting[1]),
+                ),
+            ],
+        ),
+    );
+    add_panel(
+        &mut panels,
+        &mut states,
+        "busy_rates",
+        "Activity breakdown — selected interval",
         PanelKind::Table,
         table_panel_with_payload(
             "busy_rates",
@@ -133,37 +156,36 @@ fn build_performance_response(
             vec![
                 vec![
                     json!("Evaluators"),
-                    json!(measurement.busy[0].value()),
-                    json!(measurement.busy[1].value()),
+                    json!(series::busy(&view.selected[0])[0]),
+                    json!(series::busy(&view.selected[0])[1]),
                 ],
                 vec![
                     json!("Sampler"),
-                    json!(measurement.busy[2].value()),
-                    json!(measurement.busy[3].value()),
+                    json!(series::busy(&view.selected[1])[0]),
+                    json!(series::busy(&view.selected[1])[1]),
                 ],
             ],
             None,
         ),
     );
+    let traffic = view.traffic(range.map_or(0., |[a, b]| (b - a) as f64 / 1000.), true);
+    add_panel(
+        &mut panels,
+        &mut states,
+        "database_payload_traffic",
+        "Database payload traffic",
+        PanelKind::Table,
+        database_traffic_panel(&traffic),
+    );
     add_panel(
         &mut panels,
         &mut states,
         "performance_overview",
-        "Task totals and latest recorded resources",
+        "Current resources",
         PanelKind::KeyValue,
         key_value_panel(
             "performance_overview",
             vec![
-                key_value(
-                    "accepted_samples",
-                    "Accepted samples (task total)",
-                    snapshot.completed_samples,
-                ),
-                key_value(
-                    "accepted_rate",
-                    "Accepted Samples / s (selected interval)",
-                    measurement.rate.value(),
-                ),
                 key_value(
                     "live_workers",
                     "Reporting workers at last update (evaluators / samplers)",
@@ -173,11 +195,6 @@ fn build_performance_response(
                     "coverage",
                     "Recent reports / recorded workers",
                     format!("{fresh_count} / {}", nodes.len()),
-                ),
-                key_value(
-                    "allocated_core_hours",
-                    "Allocated core-hours (task total)",
-                    snapshot.allocated_core_seconds / 3600.0,
                 ),
                 key_value(
                     "process_rss",
@@ -193,6 +210,28 @@ fn build_performance_response(
                     "age",
                     "Report age at last task update (s)",
                     ages.into_iter().reduce(f64::max),
+                ),
+            ],
+        ),
+    );
+    add_panel(
+        &mut panels,
+        &mut states,
+        "task_totals",
+        "Task totals",
+        PanelKind::KeyValue,
+        key_value_panel(
+            "task_totals",
+            vec![
+                key_value(
+                    "accepted_samples",
+                    "Accepted samples",
+                    snapshot.completed_samples,
+                ),
+                key_value(
+                    "allocated_core_hours",
+                    "Allocated core-hours",
+                    snapshot.allocated_core_seconds / 3600.0,
                 ),
             ],
         ),
@@ -224,21 +263,15 @@ fn build_performance_response(
                 key_value(
                     "observed_seconds",
                     "Observed Reporting Worker-time (s)",
-                    measurement.workers.values().map(|w| w.seconds).sum::<f64>(),
-                ),
-                key_value(
-                    "measured_workers",
-                    "Reporting Workers in Interval (evaluators / samplers)",
-                    format!(
-                        "{} / {}",
-                        measurement.workers.keys().filter(|(e, _)| *e).count(),
-                        measurement.workers.keys().filter(|(e, _)| !*e).count()
-                    ),
+                    view.selected
+                        .iter()
+                        .map(|v| series::worker_seconds(v))
+                        .sum::<f64>(),
                 ),
                 key_value(
                     "scope",
                     "Scope",
-                    "Activity and rates cover recorded reporting intervals; missing time is not zero. Boundary intervals are apportioned uniformly, as in the graphs. Compute and I/O can overlap; I/O stops at completion. These are operation wall times. Worker resources and queue state are recorded at the latest task report; accepted progress and allocated core-hours are task totals. RSS excludes subprocesses, GPUs and services.",
+                    "Activity and rates cover recorded reporting intervals; missing time is not zero. Stored bins are 2 s for the last five minutes and coarser (at most 600 per role) for older history; a selection edge inside a bin takes a uniform share of it. Compute and I/O can overlap; I/O stops at completion. These are operation wall times. Per-worker tables show lifetime totals and recent-weighted averages, not the selected interval. Worker resources and queue state are recorded at the latest task report; accepted progress and allocated core-hours are task totals. RSS excludes subprocesses, GPUs and services.",
                 ),
             ],
         ),
@@ -258,55 +291,32 @@ fn build_performance_response(
             None,
         ),
     );
-    add_panel(
-        &mut panels,
-        &mut states,
-        "evaluator_diagnostics",
-        "Evaluator operations — selected interval",
-        PanelKind::Table,
-        table_panel_with_payload(
+    for (id, label, recent) in [
+        (
             "evaluator_diagnostics",
-            [
-                "Worker",
-                "Compute wall time (%)",
-                "I/O wall time (%)",
-                "Submitted samples (boundary estimate)",
-                "Evaluate (µs/sample)",
-                "Materialize (µs/sample)",
-                "Exposed fetch wait (µs/sample)",
-                "Async submit latency (µs/sample)",
-                "Exposed submit wait (µs/sample)",
-            ]
-            .map(String::from)
-            .to_vec(),
-            measurement
-                .workers
-                .iter()
-                .filter(|((evaluator, name), _)| {
-                    *evaluator && selected_node.is_none_or(|selected| selected == name)
-                })
-                .map(|((_, name), worker)| worker.row(name))
-                .collect(),
-            None,
+            "Evaluator operations — recent (τ = 60 s)",
+            true,
         ),
-    );
+        (
+            "evaluator_lifetime",
+            "Evaluator operations — lifetime",
+            false,
+        ),
+    ] {
+        add_panel(
+            &mut panels,
+            &mut states,
+            id,
+            label,
+            PanelKind::Table,
+            evaluator_table(id, view, recent, selected_node),
+        );
+    }
 
     if let Some(latest) = sampler_latest {
         sampler_queue_panels(&mut panels, &mut states, latest, snapshot.observed_at);
     }
-    add_sampler_timings(&mut panels, &mut states, &measurement.timings);
-    let traffic = crate::performance::traffic::rows(
-        &measurement.traffic,
-        range.map_or(0., |[a, b]| (b - a) as f64 / 1000.),
-    );
-    add_panel(
-        &mut panels,
-        &mut states,
-        "database_payload_traffic",
-        "Database payload traffic",
-        PanelKind::Table,
-        database_traffic_panel(&traffic),
-    );
+    add_sampler_timings(&mut panels, &mut states, &view.selected[1]);
     PanelResponse::new(
         format!(
             "task:{}:performance",
@@ -384,104 +394,90 @@ fn sampler_queue_panels(
     );
 }
 
-const SAMPLER_TIMINGS: &[(&str, &str, &str)] = &[
-    (
-        "/sampler/eval_ms_per_batch",
-        "Evaluate + materialize",
-        "batch",
-    ),
-    (
-        "/sampler/eval_ms_per_sample",
-        "Evaluate + materialize",
-        "sample",
-    ),
-    (
-        "/sampler/produce_ms_per_sample",
-        "Sample generation",
-        "sample",
-    ),
-    (
-        "/sampler/training_ingest_ms_per_sample",
-        "Training ingestion",
-        "sample",
-    ),
-    (
-        "/sampler/completed_training_ingest_ms",
-        "Training ingestion",
-        "pass",
-    ),
-    (
-        "/sampler/completed_merge_ingest_ms",
-        "Accumulator merge",
-        "pass",
-    ),
-    (
-        "/sampler/persist_accumulator_ms",
-        "Accumulator persistence",
-        "operation",
-    ),
-    (
-        "/sampler/completed_delete_ms",
-        "Completed batch cleanup",
-        "operation",
-    ),
-    (
-        "/sampler/reclaim_ms",
-        "Abandoned batch reclaim",
-        "operation",
-    ),
-    (
-        "/queue/rolling/fetch_completed_ms",
-        "Result fetch",
-        "operation",
-    ),
-    (
-        "/queue/rolling/insert_bundle_ms",
-        "Insert bundle",
-        "operation",
-    ),
-    (
-        "/queue/rolling/insert_bundle_ms_per_batch",
-        "Insert bundle",
-        "batch",
-    ),
-    (
-        "/queue/rolling/insert_bundle_serialize_ms",
-        "Insert serialization",
-        "operation",
-    ),
-    (
-        "/queue/rolling/insert_bundle_db_batches_ms",
-        "Batch SQL",
-        "operation",
-    ),
-    (
-        "/queue/rolling/insert_bundle_db_inputs_ms",
-        "Input SQL",
-        "operation",
-    ),
-    (
-        "/queue/rolling/insert_bundle_commit_ms",
-        "Insert commit",
-        "operation",
-    ),
+/// How per-worker recent values are formed. Shown wherever they appear.
+pub(in crate::server) const RECENT_HELP: &str = "Recent-weighted averages: every reporting interval adds its counters to running sums that decay by e^(−Δt / 60 s). The last minute carries about 63% of the weight and the last three minutes about 95%. Each value is a ratio of two decayed sums (for example compute seconds / busy-meter seconds, or bytes / reporting seconds), so it is an average over recent reporting time without a hard window edge, and it does not depend on the selected interval. Values change only when the worker reports: a stopped worker keeps its last values, so check its report age.";
+
+fn evaluator_table(id: &str, view: &View, recent: bool, selected_node: Option<&str>) -> PanelState {
+    let mut columns = vec![
+        "Worker",
+        "Compute wall time (%)",
+        "I/O wall time (%)",
+        "Evaluated samples / s",
+    ];
+    if !recent {
+        columns.push("Evaluated samples");
+    }
+    columns.extend([
+        "Evaluate (µs/sample)",
+        "Materialize (µs/sample)",
+        "Exposed fetch wait (µs/sample)",
+        "Async submit latency (µs/sample)",
+        "Exposed submit wait (µs/sample)",
+    ]);
+    let rows = view
+        .workers
+        .iter()
+        .filter(|w| w.evaluator && selected_node.is_none_or(|name| name == w.name))
+        .map(|w| {
+            let v = if recent { &w.recent } else { &w.total };
+            let busy = series::busy(v);
+            let mut row = vec![
+                json!(w.name),
+                json!(busy[0]),
+                json!(busy[1]),
+                json!(series::rate(v)),
+            ];
+            if !recent {
+                row.push(json!(series::get(v, series::SAMPLES)));
+            }
+            row.extend((0..series::COST_KEYS.len()).map(|i| json!(series::cost_per_sample(v, i))));
+            row
+        })
+        .collect();
+    let description = if recent {
+        RECENT_HELP
+    } else {
+        "Lifetime totals of each worker's reports for this task: activity is weighted by busy-meter time, rates by reporting time, and per-sample costs divide operation time by evaluated samples. Independent of the selected interval."
+    };
+    table_panel_with_payload(
+        id,
+        columns.into_iter().map(String::from).collect(),
+        rows,
+        Some(json!({"description":description})),
+    )
+}
+
+/// Labels and units of [`series::TIMING_KEYS`], in order.
+const SAMPLER_TIMINGS: [(&str, &str); 16] = [
+    ("Evaluate + materialize", "batch"),
+    ("Evaluate + materialize", "sample"),
+    ("Sample generation", "sample"),
+    ("Training ingestion", "sample"),
+    ("Training ingestion", "pass"),
+    ("Accumulator merge", "pass"),
+    ("Accumulator persistence", "operation"),
+    ("Completed batch cleanup", "operation"),
+    ("Abandoned batch reclaim", "operation"),
+    ("Result fetch", "operation"),
+    ("Insert bundle", "operation"),
+    ("Insert bundle", "batch"),
+    ("Insert serialization", "operation"),
+    ("Batch SQL", "operation"),
+    ("Input SQL", "operation"),
+    ("Insert commit", "operation"),
 ];
 
-fn add_sampler_timings(
-    panels: &mut Vec<PanelSpec>,
-    states: &mut Vec<PanelState>,
-    timings: &std::collections::BTreeMap<String, (u64, f64)>,
-) {
+fn add_sampler_timings(panels: &mut Vec<PanelSpec>, states: &mut Vec<PanelState>, sampler: &[f64]) {
     let mut timing_rows = Vec::new();
-    for &(path, label, unit) in SAMPLER_TIMINGS {
-        let (count, total) = timings.get(path).copied().unwrap_or_default();
-        if count > 0 {
+    for (index, &(label, unit)) in SAMPLER_TIMINGS.iter().enumerate() {
+        let (count, total) = series::timing(sampler, index);
+        if count > 0. {
             timing_rows.push(vec![
                 json!(label),
                 json!(unit),
                 json!(count),
                 json!(total),
-                json!(total / count as f64),
+                json!(total / count),
             ]);
         }
     }
@@ -568,7 +564,7 @@ pub(in crate::server) fn database_traffic_panel(data: &Value) -> PanelState {
         .to_vec(),
         rows,
         Some(
-            json!({"description":"Encoded database payload estimates, not SSH/TCP byte counts. Totals retain usage across recovery; rates and bytes/sample use the selected interval and that role's processed samples. For hybrid traffic select the remote workers' counters. Roles stay separate: include only database legs crossing the network boundary of interest; if both roles are remote, both legs count. Names do not determine placement. Excludes SQL/protocol framing, transaction-control statements, monitoring/lease traffic, SSH/TLS overhead, TCP retransmissions, local subprocess pipes, dashboard HTTP and artifact/state-file transfers. Failed outgoing operations may overestimate delivered bytes. Small batches can have substantial additional overhead.","traffic":data,"categories":crate::database_traffic::CATEGORIES}),
+            json!({"description":"Encoded database payload estimates, not SSH/TCP byte counts. Role totals cover the task's whole history, including usage before a recovery; role rates and bytes/sample use the selected interval and that role's processed samples. Worker rows show lifetime totals and recent-weighted rates (τ = 60 s), independent of the selected interval. For hybrid traffic select the remote workers' counters. Roles stay separate: include only database legs crossing the network boundary of interest; if both roles are remote, both legs count. Names do not determine placement. Telemetry counts the worker's own performance reports, their additive contributions and the server's reply. Excludes SQL/protocol framing, transaction-control statements, leases and other control polling, SSH/TLS overhead, TCP retransmissions, local subprocess pipes, dashboard HTTP and artifact/state-file transfers. Failed outgoing operations may overestimate delivered bytes. Small batches can have substantial additional overhead.","traffic":data,"categories":crate::database_traffic::CATEGORIES}),
         ),
     )
 }

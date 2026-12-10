@@ -326,7 +326,6 @@ For process samplers, the [standalone checker](../process_api/README.md#check-a-
 validates available prefix-mass responses with `--require-stratified --domain @domain.json`.
 It does not establish sampling independence or statistical correctness.
 
-The [validation archive](validation/README.md#stratification-and-observables) links
-the implementation and recovery checks. The [A/B benchmark](../benchmarks/stratification/README.md)
-retains measured comparisons and finite-sample error-calibration limits. Historical
-reports describe the code at their recorded revision, including superseded designs.
+The [A/B benchmark](../benchmarks/stratification/README.md) retains measured
+comparisons and finite-sample error-calibration limits. Earlier validation reports
+are in git history up to `07ee365c` and describe the code at their recorded revision.

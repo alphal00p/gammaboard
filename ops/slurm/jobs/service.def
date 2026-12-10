@@ -67,7 +67,6 @@ Stage: runtime
     if [ '@FAMILY@' = gammaboard ]; then
         mv /opt/service-build/gb /usr/local/bin/gb
         mv /opt/service-build/prepare_gammaloop /usr/local/bin/prepare-gammaloop
-        ln -s prepare-gammaloop /usr/local/bin/prepare-gammaloop-custom
         mkdir -p /usr/local/share/gammaboard
         mv /opt/service-build/dashboard /usr/local/share/gammaboard/dashboard
     fi
@@ -86,5 +85,4 @@ Stage: runtime
     form -v
     if [ '@FAMILY@' = gammaboard ]; then
         prepare-gammaloop --help >/dev/null
-        prepare-gammaloop-custom --help >/dev/null
     fi

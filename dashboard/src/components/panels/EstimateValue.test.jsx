@@ -1,5 +1,5 @@
 import { fireEvent, render, screen } from '@testing-library/react';
-import { expect, test, vi } from 'vitest';
+import { expect, test } from 'vitest';
 import { EstimateValueBlock } from './BasicPanels';
 import { formatF64Full, formatScientific } from '../../utils/formatters';
 import {
@@ -8,8 +8,6 @@ import {
   buildRelativeErrorStepData,
   normalizeGammaLoopHistogramBins
 } from './histogramUtils';
-
-vi.mock('../LatexFormula', () => ({ default: ({ latex }) => <span>{latex}</span> }));
 
 test('expanded estimates pair the pooled error with its own mean', () => {
   render(

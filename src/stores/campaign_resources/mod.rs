@@ -8,8 +8,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) mod diagnostics;
 pub(crate) mod observables;
-pub(crate) mod performance;
-pub(crate) mod recent;
 pub(crate) mod results;
 pub(crate) mod source;
 

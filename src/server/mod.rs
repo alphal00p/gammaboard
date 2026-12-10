@@ -1464,7 +1464,7 @@ async fn get_run_performance(
         .await?
         .ok_or_else(|| ApiError::NotFound("run has no tasks".into()))?;
     params.task_id = Some(task);
-    let history = performance_panels::history::load(&state.store, id, &params, true).await?;
+    let history = performance_panels::history::load(&state.store, id, &params).await?;
     let poll_after_ms = history.resource.as_ref().and_then(|r| r.poll_after_ms);
     if history.not_modified {
         return json_response(
@@ -1486,12 +1486,12 @@ async fn get_run_performance(
             if update["panel"]["panel_id"] == "measurement_window"
                 && let Some(entries) = update["panel"]["entries"].as_array_mut()
             {
+                // 2 s within the task's last five minutes, else its all-time bins.
                 entries.push(resources::encode(&panels::key_value(
                     "resolution",
-                    "Historical resolution (s)",
+                    "Bin width (s)",
                     resolution as f64 / 1000.,
                 ))?);
-                entries.push(resources::encode(&panels::key_value("detail","Historical detail","Activity in this older interval uses compact bins. Exact operation totals are available for All; detailed intervals are retained for the last five minutes."))?);
             }
         }
     }
@@ -1503,9 +1503,11 @@ async fn get_run_performance(
         let visible = |id: &str| {
             id == "measurement_window"
                 || ([
-                    "performance_overview",
+                    "activity",
                     "busy_rates",
                     "database_payload_traffic",
+                    "performance_overview",
+                    "task_totals",
                 ]
                 .contains(&id)
                     == (view == "overview"))

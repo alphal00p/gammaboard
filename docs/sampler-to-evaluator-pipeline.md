@@ -79,8 +79,7 @@ if a notification is missed.
 
 Sources: [queue envelope](../src/core/models.rs), `EvaluationBatch::write_bytes` /
 `from_bytes`, 100–165; [process sampler](../src/sampling/sampler_aggregator/process.rs);
-[process framing](../src/process_worker.rs); [selected-output codec](../src/evaluation/wire.rs);
-[sparse observables](../src/evaluation/observable_wire.rs);
+[process framing](../src/process_worker.rs); [selected-output and sparse observable codec](../src/evaluation/wire.rs);
 [accumulator compression and shared layouts](../src/evaluation/accumulator_payload.rs),
 `pack` / `unpack` / `encode_for_queue`, 67–432; and
 [Python layout/observable encoding](../process_api/python/src/gammaboard_process/evaluation.py).

@@ -8,7 +8,7 @@ import tomllib
 import uuid
 
 from . import settings
-from .deployment import database_paths, owns, write_json, digest
+from .deployment import database_paths, execution_digest, owns, write_json
 
 
 def require_idle(manifest, slurm):
@@ -31,36 +31,28 @@ def require_idle(manifest, slurm):
         )
 
 
+def frozen_instance(manifest):
+    instance = tomllib.loads(Path(manifest["instance_file"]).read_text())
+    if execution_digest(instance) != manifest["instance_execution_digest"]:
+        raise ValueError("deployment instance snapshot was modified; refusing database reset")
+    return instance
+
+
 def reset_database(deployments, slurm, discard=False):
     # Caller holds the workspace lock, excluding startup and new submissions.
     manifest = deployments.load()
     require_idle(manifest, slurm)
-    if manifest:
-        runtime_path = Path(manifest["runtime_config"])
-        if digest(runtime_path) != manifest["runtime_digest"]:
-            raise ValueError("deployment runtime snapshot was modified; refusing database reset")
-        runtime = tomllib.loads(runtime_path.read_text())
-    else:
-        runtime = settings.local_config().get("runtime", {})
-    paths = database_paths(deployments.workspace, runtime, deployments.offset)
+    paths = database_paths(frozen_instance(manifest) if manifest else settings.instance_definition())
     active = slurm.active()
     for path in deployments.root.glob("*/manifest.json"):
         other = json.loads(path.read_text())
-        if other["workspace"] != str(deployments.workspace) or not any(
+        if other["workspace"] == str(deployments.workspace) and any(
             owns(job, other) for job in active
         ):
-            continue
-        other_runtime = tomllib.loads(Path(other["runtime_config"]).read_text())
-        other_paths = database_paths(deployments.workspace, other_runtime, other["port_offset"])
-        if other["port_offset"] == deployments.offset or any(
-            a.resolve().is_relative_to(b.resolve()) or b.resolve().is_relative_to(a.resolve())
-            for a in paths.values()
-            for b in other_paths.values()
-        ):
-            raise RuntimeError("another deployment using these database paths still has Slurm jobs")
+            raise RuntimeError("another deployment of this workspace still has Slurm jobs")
     if manifest is None and paths["data_dir"].exists() and any(paths["data_dir"].iterdir()):
         raise RuntimeError(
-            "untracked database: stop the legacy deployment and maintain its data manually"
+            "untracked database: no recorded deployment owns it; maintain its data manually"
         )
     root = deployments.workspace / "resources/db"
     if root.resolve() != root:
@@ -96,8 +88,7 @@ def reset_database(deployments, slurm, discard=False):
             },
         )
         if manifest:
-            for name in ("server", "runtime"):
-                shutil.copy2(manifest[name + "_config"], archive / f"{name}.toml")
+            shutil.copy2(manifest["instance_file"], archive / "instance.toml")
     for i, path in enumerate(selected):
         if discard:
             if path.is_dir():
@@ -115,14 +106,13 @@ def reset_database(deployments, slurm, discard=False):
 
 def require_stopped(workspace, slurm):
     """Replacing any service/runtime image requires stopping the whole workspace."""
-    root = Path(workspace) / "deployments"
-    paths=set(root.glob("*/manifest.json"))
-    paths.update(Path(json.loads(path.read_text())["manifest"]) for path in root.glob("registry-*.json"))
-    manifests = [json.loads(path.read_text()) for path in paths]
+    # Every deployment registers its manifest in the workspace when it is created.
+    manifests = [
+        json.loads(Path(json.loads(path.read_text())["manifest"]).read_text())
+        for path in (Path(workspace) / "deployments").glob("registry-*.json")
+    ]
     if any(owns(job, manifest) for job in slurm.active() for manifest in manifests):
         raise RuntimeError("workspace still has Slurm jobs; run down for each deployment first")
-    current = {json.loads(path.read_text())["id"] for path in root.glob("active-*.json")}
-    current.update(manifest["id"] for manifest in manifests if manifest.get("state")!="stopped")
     for manifest in manifests:
-        if manifest["id"] in current:
+        if manifest["state"] != "stopped":
             require_idle(manifest, slurm)

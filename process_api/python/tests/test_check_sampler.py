@@ -86,16 +86,6 @@ def test_inline_lifecycle_and_explicit_empty_stage_leave_no_files(tmp_path):
     assert list(tmp_path.iterdir()) == []
 
 
-@pytest.mark.parametrize("stage", [{}, {"private": {"destination": True}}])
-def test_stage_receives_exact_source_and_destination_args(tmp_path, stage):
-    source = {"seed": 91, "save_path": None, "private": {"setting": [1, 2]}}
-    result = run_sampler(
-        "OpaqueArgsSampler", tmp_path, source, ("--stage-init-args", json.dumps(stage))
-    )
-    passed(result)
-    assert row(result.stdout, "Stage handoff").endswith("PASS")
-
-
 @pytest.mark.parametrize("executable", [False, True])
 def test_artifact_lifecycle_never_reinitializes_or_guesses_paths(tmp_path, executable):
     source = {
@@ -359,7 +349,7 @@ def test_command_array_cwd_and_unadvertised_notifications(tmp_path):
         "import os, runpy, sys\n"
         f"assert os.getcwd() == {str(workdir)!r}\n"
         f"assert sys.argv[1:] == {literal_args!r}\n"
-        f"sys.argv = [{str(FIXTURES)!r}, 'InferenceOnly', '--legacy']\n"
+        f"sys.argv = [{str(FIXTURES)!r}, 'InferenceOnly', '--without-notifications']\n"
         f"runpy.run_path({str(FIXTURES)!r}, run_name='__main__')\n"
     )
     before = set(tmp_path.rglob("*"))
@@ -389,11 +379,12 @@ def test_portable_snapshot_values():
 
 
 def test_config_files_are_passed_unchanged(tmp_path):
+    # The stage handoff must see exactly these source and destination args.
     args = tmp_path / "args.json"
     stage = tmp_path / "stage.json"
     domain = tmp_path / "domain.json"
     args.write_text('{"seed":91,"save_path":null,"private":{"setting":[1,2]}}')
-    stage.write_text("{}")
+    stage.write_text('{"private":{"destination":true}}')
     domain.write_text(
         '{"rectangular":{"discrete_cardinalities":[],"continuous_dims":3}}'
     )
@@ -412,14 +403,12 @@ def test_config_files_are_passed_unchanged(tmp_path):
         ),
     )
     passed(result)
+    assert row(result.stdout, "Stage handoff").endswith("PASS")
     assert before == {p: p.read_bytes() for p in watched}
     assert set(tmp_path.iterdir()) == {args, stage, domain}
 
 
-def test_cli_rejects_removed_assumption_checks_and_invalid_setup():
-    for flag in ("--statistics", "--extra-domains"):
-        with pytest.raises(SystemExit):
-            checker.parse_args(["worker", flag])
+def test_cli_rejects_invalid_setup():
     with pytest.raises(SystemExit):
         checker.parse_args(["worker", "--init-args", '{"domain":{}}'])
     for value in ["[]", '"worker --arg"', "[null]", '[""]', '["worker",3]']:

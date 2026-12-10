@@ -18,7 +18,7 @@ use crate::core::{
     AccumulatorMetricSelector, BatchTransformConfig, EngineError, EvaluatorConfig,
     RunSampleProgress, RunStageSnapshot, RunTask, SamplerAggregatorPerformanceSnapshot,
     SamplerPerformanceMetrics, SamplerQueueTuning, SamplerWorkRollingAverages, SamplerWorkerStore,
-    SamplingConfig, StoreError, WorkerRole,
+    SamplingConfig, StoreError,
 };
 use crate::core::{SamplerAggregatorCheckpoint, SamplerQueueCheckpoint};
 use crate::evaluation::{AccumulatorState, relative_error};
@@ -1558,7 +1558,7 @@ where
                             if guided {
                                 "schedule_guided"
                             } else {
-                                "schedule_regular"
+                                "schedule_uniform"
                             },
                             self.task.id,
                             self.nr_produced_samples,
@@ -1815,24 +1815,7 @@ where
     }
 
     async fn evaluator_fleet_snapshot(&self) -> Result<EvaluatorFleetSnapshot, RunnerError> {
-        let workers = self.store.get_registered_workers(Some(self.run_id)).await?;
-        let mut active_count = 0usize;
-        let mut rss_sum = 0_i64;
-        let mut rss_count = 0usize;
-        for worker in workers {
-            if worker.current_run_id != Some(self.run_id)
-                || worker.current_role != Some(WorkerRole::Evaluator)
-            {
-                continue;
-            }
-            active_count += 1;
-            if let Some(rss_bytes) = worker.evaluator_rss_bytes
-                && rss_bytes > 0
-            {
-                rss_sum = rss_sum.saturating_add(rss_bytes);
-                rss_count += 1;
-            }
-        }
+        let (active_count, rss_sum, rss_count) = self.store.evaluator_fleet(self.run_id).await?;
         let avg_rss_bytes = if rss_count > 0 {
             Some((rss_sum / rss_count as i64).max(0))
         } else {

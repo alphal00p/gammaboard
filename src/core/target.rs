@@ -29,7 +29,6 @@ impl RunTarget {
         } else {
             target
                 .get("components")
-                .or_else(|| target.get("values"))
                 .and_then(Value::as_object)
                 .ok_or("target needs a scalar value or named components")?
                 .iter()

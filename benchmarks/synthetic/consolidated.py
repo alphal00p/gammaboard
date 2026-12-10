@@ -237,6 +237,21 @@ def ordering(cases, arms, repeats):
                 yield repeat, spec, arm
 
 
+POLICIES = ("auto", "uniform", "guided")
+
+
+def arm_policy(arm):
+    """Split `VERSION[:POLICY]` into the frozen version and the
+    `training_scheduling` value its cards get. Only the selector build
+    (`automatic`) takes one; older builds get no setting at all."""
+    version, _, forced = arm.partition(":")
+    if forced and version != "automatic":
+        raise ValueError("policy overrides require the selector version")
+    if forced and forced not in POLICIES:
+        raise ValueError(f"training_scheduling must be one of {', '.join(POLICIES)}")
+    return version, forced or ("auto" if version == "automatic" else None)
+
+
 def make_card(case, spec, fixture, environment, version, policy):
     if fixture is None:
         text = suite.card(case, Path(version["worker"]))
@@ -495,6 +510,11 @@ def main():
     arms = args.arms.split(",")
     if not cases or len(set(arms)) != len(arms):
         parser.error("empty plan or duplicate arms")
+    for arm in arms:
+        try:
+            arm_policy(arm)
+        except ValueError as error:
+            parser.error(f"{arm}: {error}")
     for spec in cases:
         fixture = fixtures.get(spec["fixture"])
         if (
@@ -565,11 +585,8 @@ def main():
         )
         if existing and existing.get("finalized"):
             continue
-        version_name, _, forced = arm.partition(":")
+        version_name, policy = arm_policy(arm)
         version = versions[version_name]
-        if forced and version_name != "automatic":
-            raise ValueError("policy overrides require the selector version")
-        policy = forced or ("auto" if version_name == "automatic" else None)
         for key in [
             "GAMMABOARD_BENCH_GUIDED_FACTOR",
             "GAMMABOARD_BENCH_GUIDED_MIN_PERCENT",

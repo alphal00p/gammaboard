@@ -5,7 +5,6 @@ export const TRAINING_SCHEDULING_OPTIONS = [
 ];
 
 export const ADVANCED_QUEUE_DEFAULTS = { training_scheduling: "auto", min_training_batch_eval_ms: 2 };
-export const normalizeTrainingScheduling = (value) => value === "regular" ? "uniform" : value;
 export const isAdvancedQueueField = (key) => Object.hasOwn(ADVANCED_QUEUE_DEFAULTS, key);
 
 // Blank advanced fields inherit the run default. Campaign callers retain only

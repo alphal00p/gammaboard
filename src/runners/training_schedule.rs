@@ -10,8 +10,7 @@ use std::collections::{BTreeMap, VecDeque};
 pub enum TrainingScheduling {
     #[default]
     Auto,
-    #[serde(rename = "uniform", alias = "regular")]
-    Regular,
+    Uniform,
     Guided,
 }
 
@@ -89,7 +88,7 @@ impl TrainingSchedule {
         }
         let probing = self.guided && self.probe_remaining > 0;
         self.current_guided = match mode {
-            TrainingScheduling::Regular => false,
+            TrainingScheduling::Uniform => false,
             TrainingScheduling::Guided => true,
             TrainingScheduling::Auto => self.guided && !probing,
         };
@@ -248,7 +247,7 @@ mod tests {
     }
 
     #[test]
-    fn uniform_or_tiny_work_stays_regular_and_bad_probes_keep_guided() {
+    fn uniform_or_tiny_work_stays_uniform_and_bad_probes_keep_guided() {
         let mut s = TrainingSchedule::default();
         let mut id = 0;
         for _ in 0..30 {

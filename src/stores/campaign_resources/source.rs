@@ -168,7 +168,7 @@ pub(crate) async fn load(
             false,
         ),
     };
-    let rate:Option<f64>=sqlx::query_scalar("SELECT (state#>>'{previous,metrics,completed_samples_per_second}')::double precision FROM task_performance_workers WHERE run_id=$1 AND role='sampler_aggregator' ORDER BY last_at DESC LIMIT 1")
+    let rate:Option<f64>=sqlx::query_scalar("SELECT (previous#>>'{metrics,completed_samples_per_second}')::double precision FROM task_performance_workers WHERE run_id=$1 AND role='sampler_aggregator' ORDER BY last_at DESC LIMIT 1")
         .bind(run).fetch_optional(&mut *conn).await?.flatten();
     Ok(Some(ChildSource {
         run,

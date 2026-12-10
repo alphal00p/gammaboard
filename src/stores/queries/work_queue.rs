@@ -54,11 +54,17 @@ pub(crate) async fn fetch_completed_window(
             FROM batches
             WHERE run_id=$1 AND task_id=$2 AND id>$3 AND id<$4
             ORDER BY id LIMIT $5
+        ), frontier AS (
+            SELECT min(id) AS id FROM queue_window WHERE status<>'completed'
         )
         SELECT b.id,b.task_id,b.requires_training_values,b.batch_size,b.status,
-               r."values",r.accumulator_payload,r.accumulator_schema_id,r.completed_at,r.total_eval_time_ms,b.claimed_by_node_uuid
+               r."values",r.accumulator_payload,r.accumulator_schema_id,r.completed_at,r.total_eval_time_ms,
+               CASE WHEN r.batch_id IS NOT NULL THEN b.claimed_by_node_uuid END
         FROM queue_window b
         LEFT JOIN batch_results r ON r.batch_id=b.id AND b.status='completed' AND NOT (b.id=ANY($6))
+        -- Results are applied in ID order up to the first unfinished batch; beyond
+        -- it only uncached results matter, not the status of every queued batch.
+        WHERE b.id<=COALESCE((SELECT id FROM frontier),b.id) OR r.batch_id IS NOT NULL
         ORDER BY b.id
     "#).bind(run_id).bind(task_id).bind(after.unwrap_or(0)).bind(before)
         .bind(limit as i64).bind(cached).fetch_all(traffic::read(pool)).await?;

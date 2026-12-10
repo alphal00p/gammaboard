@@ -303,9 +303,9 @@ pub(crate) async fn upsert_run_sampler_checkpoint(
     stage: Option<&RunStageSnapshot>,
 ) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
-    crate::stores::performance::lock(&mut tx, checkpoint.task_id, true).await?;
+    // Recovery bumps the generation; the row lock orders it with this save.
     let generation: i64 = sqlx::query_scalar(
-        "SELECT performance_generation FROM run_tasks WHERE id=$1 AND run_id=$2",
+        "SELECT performance_generation FROM run_tasks WHERE id=$1 AND run_id=$2 FOR SHARE",
     )
     .bind(checkpoint.task_id)
     .bind(run_id)
@@ -321,7 +321,6 @@ pub(crate) async fn upsert_run_sampler_checkpoint(
         .execute(traffic::write(&mut *tx))
         .await?;
     crate::stores::publications::lock(&mut tx, run_id).await?;
-    let performance = crate::stores::performance::checkpoint(&mut tx, checkpoint.task_id).await?;
     let mut checkpoint = checkpoint.clone();
     let (output_id, batches_completed): (Option<i64>, i32) = sqlx::query_as(
         "SELECT (SELECT max(id) FROM persisted_observable_snapshots WHERE run_id=$1 AND task_id=$2),COALESCE(batches_completed,0) FROM runs WHERE id=$1"
@@ -361,13 +360,12 @@ pub(crate) async fn upsert_run_sampler_checkpoint(
         crate::stores::publications::write(&mut tx, run_id, checkpoint.task_id, observable).await?;
     sqlx::query(
         r#"
-        INSERT INTO run_sampler_checkpoints (run_id, task_id, sampler_checkpoint, performance_snapshot)
-        VALUES ($1, $2, $3, $4)
+        INSERT INTO run_sampler_checkpoints (run_id, task_id, sampler_checkpoint)
+        VALUES ($1, $2, $3)
         ON CONFLICT (run_id)
         DO UPDATE SET
             task_id = EXCLUDED.task_id,
             sampler_checkpoint = EXCLUDED.sampler_checkpoint,
-            performance_snapshot = EXCLUDED.performance_snapshot,
             updated_at = now(),
             plot_snapshot_shared = true
         "#,
@@ -375,7 +373,6 @@ pub(crate) async fn upsert_run_sampler_checkpoint(
     .bind(run_id)
     .bind(checkpoint.task_id)
     .bind(traffic::publication(payload))
-    .bind(traffic::publication(performance))
     .execute(traffic::write(&mut *tx))
     .await?;
     sqlx::query("UPDATE runs SET checkpoint_status=checkpoint_status || $2 WHERE id=$1")

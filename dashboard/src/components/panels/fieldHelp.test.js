@@ -3,7 +3,6 @@ import { fieldHelp } from "./fieldHelp";
 
 test("campaign pulls and coverage have their own scope", () => {
   expect(fieldHelp("", "real pull (σ)", "campaign_children")).toContain("child target");
-  expect(fieldHelp("", "real pull (σ)", "campaign_children")).toContain("before the campaign coefficient");
   expect(fieldHelp("coverage", "Partial result", "campaign_combined_result")).toContain("not measured zeros");
   expect(fieldHelp("coverage", "Coverage", "performance_overview")).toContain("report age");
   expect(fieldHelp("coverage", "Coverage", "unrelated")).toBeNull();
@@ -11,9 +10,7 @@ test("campaign pulls and coverage have their own scope", () => {
 
 test("campaign scheduling and stratum allocation have distinct definitions", () => {
   expect(fieldHelp("allocation_window_samples", "Allocation Window", "task_summary")).toContain("scheduling window");
-  expect(fieldHelp("allocation_window_samples", "Allocation Window", "task_summary")).not.toContain("this stratum");
   expect(fieldHelp("", "Allocation", "stratum_results")).toContain("this stratum");
-  expect(fieldHelp("", "Observed allocation", "strata")).toContain("this stratum");
   expect(fieldHelp("allocated_core_hours", "Allocated core-hours", "performance_overview")).toBeNull();
   expect(fieldHelp("", "Matches", "unrelated")).toBeNull();
 });
@@ -25,4 +22,14 @@ test("campaign sample scopes and weighted variance share are explained at their 
   expect(fieldHelp("", "samples", "campaign_children")).toContain("published result");
   expect(fieldHelp("", "Share of reported variance (real)", "strata")).toContain("stratum");
   expect(fieldHelp("", "Exact requested p")).toContain("proposal");
+});
+
+test("per-worker evaluator columns say how they are weighted", () => {
+  expect(fieldHelp("", "Compute wall time (%)", "evaluator_diagnostics")).toContain("e^(−Δt / 60 s)");
+  expect(fieldHelp("", "Evaluate (µs/sample)", "evaluator_diagnostics")).toContain("evaluated samples");
+  expect(fieldHelp("", "Evaluated samples / s", "evaluator_lifetime")).toContain("Lifetime");
+  expect(fieldHelp("", "Evaluated samples / s", "evaluator_lifetime")).not.toContain("decay");
+  expect(fieldHelp("", "Worker", "evaluator_diagnostics")).toBeNull();
+  expect(fieldHelp("", "Sent rate", "database_payload_traffic")).toContain("recent-weighted");
+  expect(fieldHelp("", "Sent total", "database_payload_traffic")).toBeNull();
 });

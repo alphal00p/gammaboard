@@ -406,6 +406,7 @@ mod tests {
                             },
                             Default::default(),
                             Default::default(),
+                            Default::default(),
                             Default::default()
                         ]
                     });
@@ -492,10 +493,10 @@ mod tests {
         sqlx::query("UPDATE run_tasks SET task=task-'publish_result' WHERE state='completed' AND run_id IN (SELECT id FROM runs WHERE parent_run_id=$1)").bind(parent).execute(store.pool()).await.unwrap();
         sqlx::query("INSERT INTO persisted_observable_snapshots(run_id,task_id,persisted_observable) SELECT s.run_id,s.task_id,s.observable_state FROM run_stage_snapshots s JOIN runs r ON r.id=s.run_id WHERE r.parent_run_id=$1").bind(parent).execute(store.pool()).await.unwrap();
         sqlx::query("DELETE FROM run_stage_snapshots WHERE run_id IN (SELECT id FROM runs WHERE parent_run_id=$1)").bind(parent).execute(store.pool()).await.unwrap();
-        let legacy = diagnostics::load(&store, parent, &task, None)
+        let from_outputs = diagnostics::load(&store, parent, &task, None)
             .await
             .unwrap();
-        assert_eq!(legacy["updates"], data["updates"]);
+        assert_eq!(from_outputs["updates"], data["updates"]);
         let snapshots:i64=sqlx::query_scalar("SELECT count(*) FROM persisted_observable_snapshots WHERE run_id IN (SELECT id FROM runs WHERE parent_run_id=$1)").bind(parent).fetch_one(store.pool()).await.unwrap();
         assert_eq!(snapshots, 2, "dashboard reads do not create snapshots");
         let data = overview::load(&store, parent, task.id, &Default::default())
@@ -529,7 +530,7 @@ mod tests {
         let failed = diagnostics::load(&store, parent, &task, None)
             .await
             .unwrap();
-        assert_eq!(failed["updates"], legacy["updates"]);
+        assert_eq!(failed["updates"], from_outputs["updates"]);
         // The scientific cache shares normalized inactive contributions while
         // preserving coefficients, failed children, and exact sample counts.
         sqlx::query("UPDATE runs SET current_observable=jsonb_set(current_observable,'{bundle,histograms}','{}') WHERE parent_run_id=$1 AND current_observable IS NOT NULL").bind(parent).execute(store.pool()).await.unwrap();
@@ -590,186 +591,116 @@ mod tests {
             .fetch_one(store.pool())
             .await
             .unwrap();
-        let settings = crate::stores::campaign_resources::settings(store.pool(), parent, task.id)
-            .await
-            .unwrap()
-            .unwrap();
-        let initial = super::super::resources::performance::campaign_mirror(
-            &store,
-            &settings,
-            &Default::default(),
-        )
-        .await
-        .unwrap();
+        let campaign = |range: performance_panels::history::RangeQuery| {
+            let store = store.clone();
+            let id = task.id;
+            async move {
+                super::super::resources::performance::campaign_view(&store, id, &range)
+                    .await
+                    .unwrap()
+            }
+        };
+        // Bins share an interval's counts by covered time, so sums of split
+        // intervals are exact only up to rounding.
+        let sent = |view: &super::super::resources::performance::CampaignView| {
+            view.selected["database_traffic"]["roles"][0]["total"]["categories"][0][0]
+                .as_f64()
+                .unwrap()
+        };
+        let initial = campaign(Default::default()).await;
         assert_eq!(initial.selected["rate"], 6.);
-        assert_eq!(
-            initial.selected["database_traffic"]["roles"][0]["total"]["categories"][0][0],
-            600.
-        );
-        let mut tx = store.pool().begin().await.unwrap();
-        let saved = crate::stores::performance::checkpoint(&mut tx, a_task)
-            .await
-            .unwrap();
-        tx.commit().await.unwrap();
-        let mut metrics: Value = sqlx::query_scalar(
-            "SELECT state->'previous'->'metrics' FROM task_performance_workers WHERE task_id=$1",
-        )
-        .bind(a_task)
-        .fetch_one(store.pool())
-        .await
-        .unwrap();
-        sqlx::query("UPDATE nodes SET active_run_id=$1,active_role='sampler_aggregator',lease_expires_at=now()+interval '1 day' WHERE name='reused-worker'")
-            .bind(a)
-            .execute(store.pool())
-            .await
-            .unwrap();
-        metrics["report_sequence"] = json!(21);
-        metrics["completed_samples_total"] = json!(40);
-        metrics["database_traffic"]["categories"][0]["sent"] = json!(400);
-        metrics["busy"] = json!({"elapsed_seconds":20.,"compute_seconds":4.,"io_seconds":0.});
-        let report = crate::core::WorkerPerformanceSnapshot {
-            run_id: a,
-            node_name: "reused-worker".into(),
-            metrics: metrics.clone(),
-            rss_bytes: None,
+        assert!((sent(&initial) - 600.).abs() < 1e-9);
+        assert_eq!(initial.counters["children"], 2);
+        assert_eq!(initial.counters["reporting"], 2);
+        // B reported after completing, so its series joined the frozen
+        // campaign series directly; reopening and completing it again takes it
+        // out and folds it back without changing any sum.
+        let b_task: i64 = sqlx::query_scalar("SELECT t.id FROM run_tasks t JOIN runs r ON r.id=t.run_id WHERE r.parent_run_id=$1 AND r.spawn_label='B'")
+            .bind(parent).fetch_one(store.pool()).await.unwrap();
+        let folded = |task: i64| {
+            let store = store.clone();
+            async move {
+                sqlx::query_scalar::<_, bool>(
+                    "SELECT folded FROM task_performance_series WHERE task_id=$1",
+                )
+                .bind(task)
+                .fetch_one(store.pool())
+                .await
+                .unwrap()
+            }
         };
-        crate::stores::performance::record_at(
-            store.pool(),
-            "sampler_aggregator",
-            &report,
-            chrono::DateTime::from_timestamp(120, 0),
-        )
-        .await
-        .unwrap();
-        let advanced = super::super::resources::performance::campaign_mirror(
-            &store,
-            &settings,
-            &Default::default(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(advanced.refreshed, 1);
-        assert_eq!(advanced.selected["rate"], 4.);
-        sqlx::query("INSERT INTO task_worker_cpu_time VALUES($1,'independent-cost',100)")
-            .bind(a_task)
-            .execute(store.pool())
-            .await
-            .unwrap();
-        let mut tx = store.pool().begin().await.unwrap();
-        crate::stores::performance::lock(&mut tx, a_task, true)
-            .await
-            .unwrap();
-        crate::stores::performance::restore(&mut tx, a_task, Some(saved))
-            .await
-            .unwrap();
-        tx.commit().await.unwrap();
-        let restored = super::super::resources::performance::campaign_mirror(
-            &store,
-            &settings,
-            &Default::default(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(restored.selected["rate"], 6.);
-        assert_eq!(
-            restored.selected["database_traffic"]["roles"][0]["total"]["categories"][0][0], 800.,
-            "campaign retains resource usage beyond rollback while scientific throughput restores"
-        );
-        // Registering/reassigning the fixture worker also accrues its real CPU time.
-        assert!((restored.totals.cpu_seconds - advanced.totals.cpu_seconds - 100.).abs() < 1e-8);
-        crate::stores::performance::record_at(
-            store.pool(),
-            "sampler_aggregator",
-            &report,
-            chrono::DateTime::from_timestamp(130, 0),
-        )
-        .await
-        .unwrap();
-        let stale = super::super::resources::performance::campaign_mirror(
-            &store,
-            &settings,
-            &Default::default(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(stale.refreshed, 0);
-        assert_eq!(stale.revision, restored.revision);
-        // A newly reporting child moves the common window; the stopped child's
-        // frozen tail must disappear from recent activity but remain in All.
-        metrics["task_generation"] = json!(1);
-        metrics["epoch"] = json!("resumed");
-        metrics["epoch_started_at"] = json!(chrono::DateTime::from_timestamp(990, 0));
-        metrics["progress_baseline"] = json!(40);
-        metrics["report_sequence"] = json!(1);
-        metrics["busy"] = json!({"elapsed_seconds":0.,"compute_seconds":0.,"io_seconds":0.});
-        let mut resumed = crate::core::WorkerPerformanceSnapshot {
-            run_id: a,
-            node_name: "reused-worker".into(),
-            metrics,
-            rss_bytes: None,
-        };
-        crate::stores::performance::record_at(
-            store.pool(),
-            "sampler_aggregator",
-            &resumed,
-            chrono::DateTime::from_timestamp(990, 0),
-        )
-        .await
-        .unwrap();
-        resumed.metrics["report_sequence"] = json!(2);
-        resumed.metrics["completed_samples_total"] = json!(80);
-        resumed.metrics["busy"] =
-            json!({"elapsed_seconds":10.,"compute_seconds":2.,"io_seconds":0.});
-        crate::stores::performance::record_at(
-            store.pool(),
-            "sampler_aggregator",
-            &resumed,
-            chrono::DateTime::from_timestamp(1000, 0),
-        )
-        .await
-        .unwrap();
-        let range = performance_panels::history::RangeQuery {
-            window_seconds: Some(30.),
-            ..Default::default()
-        };
-        let recent =
-            super::super::resources::performance::campaign_mirror(&store, &settings, &range)
+        assert!(folded(b_task).await);
+        assert!(!folded(a_task).await);
+        for (state, expected) in [("active", false), ("completed", true)] {
+            sqlx::query("UPDATE run_tasks SET state=$2 WHERE id=$1")
+                .bind(b_task)
+                .bind(state)
+                .execute(store.pool())
                 .await
                 .unwrap();
+            assert_eq!(folded(b_task).await, expected);
+            let view = campaign(Default::default()).await;
+            assert_eq!(view.selected, initial.selected);
+            assert_eq!(view.totals, initial.totals);
+        }
+        let b: i32 = sqlx::query_scalar("SELECT run_id FROM run_tasks WHERE id=$1")
+            .bind(b_task)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        // One more report of a child: the previous report plus `samples`,
+        // `sent` bytes and `elapsed` busy-meter seconds since its epoch began.
+        let report = |run: i32, task: i64, time: i64, samples: i64, sent: u64, elapsed: f64| {
+            let store = store.clone();
+            async move {
+                let mut metrics: Value = sqlx::query_scalar(
+                    "SELECT previous->'metrics' FROM task_performance_workers WHERE task_id=$1",
+                )
+                .bind(task)
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+                sqlx::query("UPDATE nodes SET active_run_id=$1,active_role='sampler_aggregator',lease_expires_at=now()+interval '1 day' WHERE name='reused-worker'")
+                    .bind(run)
+                    .execute(store.pool())
+                    .await
+                    .unwrap();
+                metrics["report_sequence"] = json!(time - 99);
+                metrics["completed_samples_total"] = json!(samples);
+                metrics["database_traffic"]["categories"][0]["sent"] = json!(sent);
+                metrics["busy"] = json!({"elapsed_seconds":elapsed,"compute_seconds":elapsed*0.2,"io_seconds":0.});
+                crate::stores::performance::record_at(
+                    store.pool(),
+                    "sampler_aggregator",
+                    &crate::core::WorkerPerformanceSnapshot {
+                        run_id: run,
+                        node_name: "reused-worker".into(),
+                        metrics,
+                        rss_bytes: None,
+                    },
+                    chrono::DateTime::from_timestamp(time, 0),
+                )
+                .await
+                .unwrap();
+            }
+        };
+        // A final flush after completion still reaches the frozen series.
+        report(b, b_task, 113, 60, 600, 13.).await;
+        assert!(folded(b_task).await);
+        let late = campaign(Default::default()).await;
+        assert!((sent(&late) - 800.).abs() < 1e-9);
+        report(a, a_task, 120, 40, 400, 20.).await;
+        let advanced = campaign(Default::default()).await;
+        assert_eq!(advanced.selected["rate"], 5., "(40 + 60) samples in 20 s");
+        assert!((sent(&advanced) - 1000.).abs() < 1e-9);
+        let recent = campaign(performance_panels::history::RangeQuery {
+            window_seconds: Some(5.),
+            ..Default::default()
+        })
+        .await;
         assert_eq!(recent.selected["reporting_children"], 1);
-        let ids: Vec<i32> =
-            sqlx::query_scalar("SELECT id FROM runs WHERE parent_run_id=$1 ORDER BY id")
-                .bind(parent)
-                .fetch_all(store.pool())
-                .await
-                .unwrap();
-        let mut reference =
-            super::super::resources::performance::campaign_view(&store, &ids, &range)
-                .await
-                .unwrap()
-                .0
-                .campaign_measurements();
-        reference["database_traffic"]["workers"] = json!([]); // parent mirror keeps role totals, not child worker copies
-        assert_eq!(recent.selected, reference);
-        let past_range = performance_panels::history::RangeQuery {
-            start_ms: Some(990_000),
-            end_ms: Some(995_000),
-            ..Default::default()
-        };
-        let past =
-            super::super::resources::performance::campaign_mirror(&store, &settings, &past_range)
-                .await
-                .unwrap();
-        let mut reference =
-            super::super::resources::performance::campaign_view(&store, &ids, &past_range)
-                .await
-                .unwrap()
-                .0
-                .campaign_measurements();
-        let mut actual = past.selected.clone();
-        actual["database_traffic"]["workers"] = json!([]);
-        reference["database_traffic"]["workers"] = json!([]);
-        assert_eq!(actual, reference);
+        assert_eq!(recent.selected["rate"], 2., "A's last 20 samples took 10 s");
+        assert_eq!(recent.resolution, Some(2000));
         // Membership edits replace one leaf without leaving a duplicate behind.
         sqlx::query("UPDATE run_tasks SET task=jsonb_set(task,'{children}',task->'children' || '[{\"name\":\"C\",\"coefficient\":0.5,\"run\":\"name=\\\"c\\\"\"}]') WHERE id=$1").bind(task.id).execute(store.pool()).await.unwrap();
         let c:i32=sqlx::query_scalar("INSERT INTO runs(name,point_spec,integration_params,parent_run_id,parent_task_id,spawn_kind,spawn_label,nr_produced_samples,nr_completed_samples) VALUES('C','{}','{}',$1,$2,'integration_campaign','C',2,2) RETURNING id").bind(parent).bind(task.id).fetch_one(store.pool()).await.unwrap();
@@ -806,6 +737,16 @@ mod tests {
             .unwrap();
         assert_eq!(view.results.as_ref().unwrap()[0].value, 7.);
         assert_eq!(view.children.len(), 2);
+        // A deleted child leaves the frozen campaign series.
+        sqlx::query("DELETE FROM runs WHERE id=$1")
+            .bind(b)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let removed = campaign(Default::default()).await;
+        assert_eq!(removed.counters["reporting"], 1);
+        assert_eq!(removed.selected["rate"], 2., "A's 40 samples in 20 s");
+        assert!((sent(&removed) - 400.).abs() < 1e-9);
         // The fixture has no worker process to acknowledge a drain request.
         sqlx::query("UPDATE nodes SET active_run_id=NULL,active_role=NULL,lease_expires_at=now()-interval '1 hour' WHERE name='reused-worker'").execute(store.pool()).await.unwrap();
         store.remove_run(parent).await.unwrap();

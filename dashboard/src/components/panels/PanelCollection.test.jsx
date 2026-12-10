@@ -27,7 +27,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-const imageSpec = { panel_id: "pdf_adaptation_pdf", label: "Sampler PDF", kind: "image2d" };
+const imageSpec = { panel_id: "image_view", label: "Rendered Image", kind: "image2d" };
 const histogramSpec = { panel_id: "pdf_histogram", label: "PDF Histogram", kind: "histogram" };
 
 test("hiding a workspace preserves panel instances and disclosures without rendering changed data", () => {
@@ -112,10 +112,10 @@ const ObservableBundleHarness = ({ panelId, label, histogramTitle = "energy", bi
   />;
 };
 
-describe.each([
-  { panelId: "gammaloop_histogram_bundle", label: "Observables" },
-  { panelId: "campaign_histograms", label: "Combined Observables" },
-])("$label bundle comparisons", ({ panelId, label }) => {
+// Run and campaign bundles share this path; "keeps expanded campaign observables" covers the campaign id.
+describe("observable bundle comparisons", () => {
+  const panelId = "gammaloop_histogram_bundle";
+  const label = "Observables";
   test.each([true, false])("Add Histogram preserves matching while showing both labels (match present: %s)", async (hasMatch) => {
     const title = "Energy distribution";
     const bins = [{ start: 0, stop: 1, value: 2, error: 0.1 }];
@@ -266,123 +266,13 @@ describe.each([
   });
 });
 
-const pdfImageSpecs = ["log_integrand", "log_pdf", "oversampling"].map((name) => ({
-  panel_id: `pdf_adaptation_${name}`,
-  label: name,
-  kind: "image2d",
-}));
-const pdfImageState = (spec, normalizationMode, metricMode = "log10_ratio", dataValues = [-8, -2, 0, 1]) => ({
-  panel_id: spec.panel_id,
-  kind: spec.kind,
-  width: 2,
-  height: 2,
-  values: dataValues,
-  normalization_mode: normalizationMode ?? (spec.panel_id.endsWith("oversampling") ? "zero_centered" : "linear"),
-  metric_mode: metricMode,
-});
-const HeatmapHarness = ({ normalizationMode, metricMode = "log10_ratio", dataValues }) => {
-  const [values, setValues] = useState({});
-  return (
-    <PanelCollection
-      panelSpecs={pdfImageSpecs}
-      panelStates={pdfImageSpecs.map((spec) => pdfImageState(spec, normalizationMode, metricMode, dataValues))}
-      panelValues={values}
-      onPanelValueChange={(id, value) => setValues((previous) => ({ ...previous, [id]: value }))}
-    />
-  );
-};
-
-describe("Image heatmap controls", () => {
-  test.each([undefined, "zero_centered", "symmetric"])("uses independent data limits for %s payloads", (normalizationMode) => {
-    render(<HeatmapHarness normalizationMode={normalizationMode} />);
-    expect(screen.queryByText("Spread")).not.toBeInTheDocument();
-    expect(screen.getAllByRole("combobox", { name: /^Color scale/ }).map((select) => select.textContent))
-      .toEqual(["linear", "linear", "zero-origin"]);
-    const minInputs = screen.getAllByRole("spinbutton", { name: "Min color limit" });
-    const maxInputs = screen.getAllByRole("spinbutton", { name: "Max color limit" });
-    expect(minInputs).toHaveLength(3);
-    expect(maxInputs).toHaveLength(3);
-    minInputs.forEach((input) => expect(input).toHaveValue(-8));
-    maxInputs.forEach((input) => expect(input).toHaveValue(1));
-
-    fireEvent.change(minInputs[0], { target: { value: "-4" } });
-    fireEvent.blur(minInputs[0]);
-    expect(minInputs[0]).toHaveValue(-4);
-    expect(maxInputs[0]).toHaveValue(1);
-    expect(minInputs[1]).toHaveValue(-8);
-
-    fireEvent.change(maxInputs[0], { target: { value: "2" } });
-    fireEvent.blur(maxInputs[0]);
-    expect(minInputs[0]).toHaveValue(-4);
-    expect(maxInputs[0]).toHaveValue(2);
-    expect(maxInputs[1]).toHaveValue(1);
-
-    fireEvent.click(screen.getAllByRole("button", { name: "Auto limits" })[0]);
-    expect(screen.getAllByRole("spinbutton", { name: "Min color limit" })[0]).toHaveValue(-8);
-    expect(screen.getAllByRole("spinbutton", { name: "Max color limit" })[0]).toHaveValue(1);
-  });
-
-  test("rejects limits that would exclude zero and resets bounds on a metric switch", () => {
-    const { rerender } = render(<HeatmapHarness />);
-    const max = screen.getAllByRole("spinbutton", { name: "Max color limit" })[2];
-    fireEvent.change(max, { target: { value: "-1" } });
-    fireEvent.blur(max);
-    expect(screen.getByText("Must be ≥ 0 and above Min.")).toBeInTheDocument();
-    expect(screen.getAllByRole("slider", { name: "Max color limit slider" })[2]).toHaveAttribute("aria-valuenow", "1");
-
-    fireEvent.change(max, { target: { value: "0.25" } });
-    fireEvent.blur(max);
-    expect(screen.queryByText("Must be ≥ 0 and above Min.")).not.toBeInTheDocument();
-    rerender(<HeatmapHarness metricMode="relative_mismatch" />);
-    expect(screen.getAllByRole("spinbutton", { name: "Max color limit" })[2]).toHaveValue(1);
-  });
-
-  test("switches scales per plot with fresh bounds for one-sided data", () => {
-    render(<HeatmapHarness dataValues={[-11, -10, -9, -8]} />);
-    expect(screen.getAllByRole("spinbutton", { name: "Max color limit" })[0]).toHaveValue(-8);
-    const max = screen.getAllByRole("spinbutton", { name: "Max color limit" })[0];
-    fireEvent.change(max, { target: { value: "-9" } });
-    fireEvent.blur(max);
-    expect(max).toHaveValue(-9);
-    expect(screen.getAllByRole("slider", { name: "Max color limit slider" })[0]).toHaveAttribute("aria-valuenow", "-9");
-
-    fireEvent.mouseDown(screen.getAllByRole("combobox", { name: /^Color scale/ })[0]);
-    fireEvent.click(screen.getByRole("option", { name: "zero-origin" }));
-    expect(screen.getAllByRole("spinbutton", { name: "Max color limit" })[0]).toHaveValue(0);
-    expect(screen.getAllByRole("spinbutton", { name: "Max color limit" })[1]).toHaveValue(-8);
-    fireEvent.mouseDown(screen.getAllByRole("combobox", { name: /^Color scale/ })[0]);
-    fireEvent.click(screen.getByRole("option", { name: "linear" }));
-    expect(screen.getAllByRole("spinbutton", { name: "Max color limit" })[0]).toHaveValue(-8);
-  });
-
-  test("accepts positive linear minima, rejects crossed bounds, and keeps the scale on Auto limits", () => {
-    render(<HeatmapHarness dataValues={[2, 3, 4, 8]} />);
-    const min = screen.getAllByRole("spinbutton", { name: "Min color limit" })[0];
-    const max = screen.getAllByRole("spinbutton", { name: "Max color limit" })[0];
-    expect(min).toHaveValue(2);
-    fireEvent.change(min, { target: { value: "4" } });
-    fireEvent.blur(min);
-    expect(screen.getAllByRole("slider", { name: "Min color limit slider" })[0]).toHaveAttribute("aria-valuenow", "4");
-    fireEvent.change(max, { target: { value: "4" } });
-    fireEvent.blur(max);
-    expect(screen.getByText("Must be above Min.")).toBeInTheDocument();
-    expect(screen.getAllByRole("slider", { name: "Max color limit slider" })[0]).toHaveAttribute("aria-valuenow", "8");
-    fireEvent.click(screen.getAllByRole("button", { name: "Auto limits" })[0]);
-    expect(screen.getAllByRole("spinbutton", { name: "Min color limit" })[0]).toHaveValue(2);
-    expect(screen.getAllByRole("spinbutton", { name: "Max color limit" })[0]).toHaveValue(8);
-    expect(screen.queryByText("Must be above Min.")).not.toBeInTheDocument();
-    expect(screen.getAllByRole("combobox", { name: /^Color scale/ })[0]).toHaveTextContent("linear");
-  });
-
-  test("changes a color slider without changing either its other limit or another plot's limits", () => {
-    render(<HeatmapHarness />);
-    fireEvent.change(screen.getAllByRole("slider", { name: "Min color limit slider" })[0], { target: { value: "-4" } });
-    expect(screen.getAllByRole("spinbutton", { name: "Min color limit" })[0]).toHaveValue(-4);
-    expect(screen.getAllByRole("spinbutton", { name: "Max color limit" })[0]).toHaveValue(1);
-    expect(screen.getAllByRole("spinbutton", { name: "Min color limit" })[1]).toHaveValue(-8);
-  });
-
-
+test("scalar images label the legend with the server metric and span the data range", () => {
+  render(<PanelCollection panelSpecs={[{ panel_id: "scan_mean_heatmap", label: "Measurement Heatmap", kind: "image2d" }]}
+    panelStates={[{ panel_id: "scan_mean_heatmap", kind: "image2d", width: 2, height: 2, values: [-8, -2, 0, 1],
+      x_range: [0, 1], y_range: [0, 1], color_mode: "scalar_heatmap", metric_label: "mean", x_label: "a", y_label: "b" }]} />);
+  expect(screen.getByText("mean")).toBeInTheDocument();
+  expect(screen.getByText("1.000e+0")).toBeInTheDocument();
+  expect(screen.getByText("-8.000e+0")).toBeInTheDocument();
 });
 
 const renderTimeseries = ({ kind = "scalar_timeseries", panelId = "test_history", xAxis, points, value, target, targetError, xRange, yRange }) => {
@@ -433,6 +323,28 @@ test("axis tooltips omit helper series and replace old traces on refresh", () =>
   ]);
   expect(tooltip.match(/Test:/g)).toHaveLength(1);
   expect(renderChart.mock.lastCall[0].replaceMerge).toEqual(["series"]);
+});
+
+describe("PanelCollection multi-series uncertainty", () => {
+  const points = [
+    { x: 250, y: 0.2, y_min: 0.1, y_max: 0.3 }, { x: 1000, y: 0.8, y_min: 0.7, y_max: 0.9 },
+    { x: 2000, y: 0.5, y_min: 0.4, y_max: 0.6, break_before: true }, { x: 3000, y: 0.4, y_min: 0.3, y_max: 0.5 },
+  ];
+  test.each(["rsd_history", "campaign_rsd_history", "campaign_ess_history"])("%s draws a band in the series colour, not capped bars", (panelId) => {
+    const option = renderTimeseries({ kind: "multi_timeseries", panelId, xAxis: "completed_samples", points });
+    expect(option.series.map((series) => [series.type, series.name])).toEqual([["line", "Test"], ["custom", "Test"]]);
+    const band = option.series[1];
+    expect(band.data).toEqual([[250, 0.1, 0.3, 1000, 0.7, 0.9], [2000, 0.4, 0.6, 3000, 0.3, 0.5]]);
+    const shape = band.renderItem({}, { value: (i) => band.data[0][i], coord: ([x, y]) => [x, y], style: (style) => style });
+    expect(shape.type).toBe("polygon");
+    expect(shape.shape.points).toEqual([[250, 0.1], [250, 0.3], [1000, 0.9], [1000, 0.7]]);
+    expect(shape.style.fill).toMatch(/^rgba\(\d+,\d+,\d+,0\.2\)$/);
+  });
+  test("non-history series keep per-point error bars", () => {
+    const option = renderTimeseries({ kind: "multi_timeseries", panelId: "line_components", points });
+    const bars = option.series.find((series) => series.type === "custom");
+    expect(bars.data).toEqual(points.map((point) => [point.x, point.y_min, point.y_max]));
+  });
 });
 
 describe("PanelCollection scalar legends", () => {
@@ -500,14 +412,9 @@ describe("PanelCollection scalar legends", () => {
 });
 
 describe("PanelCollection timeseries axes", () => {
-  test.each([
-    "real_estimate_history",
-    "imag_estimate_history",
-    "abs_signal_to_noise_history",
-    "ess_history",
-  ])("plots %s against numeric completed samples", (panelId) => {
+  test("plots sample histories against numeric completed samples", () => {
     const option = renderTimeseries({
-      panelId,
+      panelId: "real_estimate_history",
       xAxis: "completed_samples",
       points: [{ x: 1000, y: 0.2 }, { x: 1e12, y: 0.8 }],
     });
@@ -521,69 +428,20 @@ describe("PanelCollection timeseries axes", () => {
   });
 
   describe.each(["scalar_timeseries", "multi_timeseries"])("%s", (kind) => {
-    test.each(["sampler_uptime", "wall_time"])("ignores a stale %s preference for sample plots", (xAxisMode) => {
-      const option = renderTimeseries({
-        kind,
-        xAxis: "completed_samples",
-        points: [{ x: 1000, y: 0.8 }],
-        value: { xAxisMode },
-      });
-      expect(option.xAxis.name).toBe("Completed Samples");
-      expect(option.xAxis.nameLocation).toBe("middle");
-      expect(option.xAxis.nameGap).toBe(30);
-      expect(tooltipHeader(option, 1000)).toBe("1.000e+3");
-    });
-
     test("keeps ordinary numeric coordinates numeric regardless of size or panel name", () => {
       const option = renderTimeseries({ kind, points: [{ x: 1e12, y: 0.8 }] });
       expect(option.xAxis.name).toBe("x");
       expect(option.xAxis.axisLabel.formatter(1e12)).toBe("1.000e+12");
     });
 
-    test.each([
-      { mode: undefined, label: "Sampler Runner Uptime", xs: [1000, 61000], tick: "01:01" },
-      { mode: "sampler_uptime", label: "Sampler Runner Uptime", xs: [1000, 61000], tick: "01:01" },
-      { mode: "wall_time", label: "Elapsed Time", xs: [1700000000000, 1700000060000], tick: "01:00" },
-      { mode: "completed_samples", label: "Completed Samples", xs: [250, 1000], tick: "1.000e+3" },
-    ])("preserves performance axis mode $mode", ({ mode, label, xs, tick }) => {
+    test("plots wall-time points as elapsed time from the first point", () => {
       const option = renderTimeseries({
         kind,
         xAxis: "wall_time",
-        points: [
-          { x: 1700000000000, x_sampler_uptime_ms: 1000, x_completed_samples_total: 250, y: 0.2 },
-          { x: 1700000060000, x_sampler_uptime_ms: 61000, x_completed_samples_total: 1000, y: 0.8 },
-        ],
-        value: { xAxisMode: mode },
-      });
-      expect(option.xAxis.name).toBe(label);
-      expect(option.series.find((series) => series.type === "line").data.map(([x]) => x)).toEqual(xs);
-      expect(option.xAxis.axisLabel.formatter(xs[1])).toBe(tick);
-      expect(tooltipHeader(option, xs[1])).toBe(tick);
-    });
-
-    test.each(["sampler_uptime", "completed_samples"])("never substitutes wall time for missing %s metadata", (xAxisMode) => {
-      const option = renderTimeseries({
-        kind,
-        xAxis: "wall_time",
-        points: [
-          { x: 1700000000000, y: 0.2 },
-          { x: 1700000060000, x_sampler_uptime_ms: 61000, x_completed_samples_total: 1000, y: 0.8 },
-          { x: 1700000120000, x_sampler_uptime_ms: null, x_completed_samples_total: null, y: 0.9 },
-        ],
-        value: { xAxisMode },
-      });
-      const x = xAxisMode === "sampler_uptime" ? 61000 : 1000;
-      expect(option.series.find((series) => series.type === "line").data).toEqual([[x, 0.8]]);
-    });
-
-    test("uses wall time when uptime coordinates are unavailable", () => {
-      const option = renderTimeseries({
-        kind,
-        xAxis: "wall_time",
-        points: [{ x: 1700000000000, y: 0.2 }, { x: 1700000060000, y: 0.8 }],
-        value: { xAxisMode: "sampler_uptime" },
+        points: [{ x: 1700000060000, y: 0.8 }, { x: 1700000000000, y: 0.2 }, { x: null, y: 0.9 }],
       });
       expect(option.xAxis.name).toBe("Elapsed Time");
+      expect(option.series.find((series) => series.type === "line").data.map(([x]) => x)).toEqual([1700000000000, 1700000060000]);
       expect(option.xAxis.axisLabel.formatter(1700000060000)).toBe("01:00");
     });
   });

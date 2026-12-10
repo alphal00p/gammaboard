@@ -1,6 +1,8 @@
 //! Encoded database payload estimates, owned by one worker assignment, never a pool.
-//! SQL/protocol framing, transaction control, TLS/SSH and socket retransmissions
-//! are excluded. Outgoing bytes are counted at binding/issue, including failures.
+//! Scientific payloads and the worker's own performance telemetry are counted;
+//! SQL/protocol framing, transaction control, leases, TLS/SSH and socket
+//! retransmissions are excluded. Outgoing bytes are counted at binding/issue,
+//! including failures.
 use chrono::{DateTime, Utc};
 use futures_util::{future::BoxFuture, stream::BoxStream};
 use serde::{Deserialize, Serialize};
@@ -15,11 +17,14 @@ pub const INPUTS: usize = 0;
 pub const RESULTS: usize = 1;
 pub const DEFINITIONS: usize = 2;
 pub const PUBLICATIONS: usize = 3;
-pub const CATEGORIES: [&str; 4] = [
+/// Performance reports and the durable reductions their publication rewrites.
+pub const TELEMETRY: usize = 4;
+pub const CATEGORIES: [&str; 5] = [
     "Inputs",
     "Results / feedback",
     "Definitions / configuration",
     "Publications / checkpoints",
+    "Telemetry / monitoring",
 ];
 
 #[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -41,7 +46,7 @@ impl Counts {
 pub struct Report {
     pub epoch: String,
     pub started_at: DateTime<Utc>,
-    pub categories: [Counts; 4],
+    pub categories: [Counts; CATEGORIES.len()],
 }
 #[derive(Debug, Clone)]
 pub struct Meter(Arc<Mutex<Inner>>);
@@ -261,6 +266,9 @@ pub(crate) fn config<T>(v: T) -> JsonPayload<T, DEFINITIONS> {
     JsonPayload(v)
 }
 pub(crate) fn publication<T>(v: T) -> JsonPayload<T, PUBLICATIONS> {
+    JsonPayload(v)
+}
+pub(crate) fn telemetry<T>(v: T) -> JsonPayload<T, TELEMETRY> {
     JsonPayload(v)
 }
 

@@ -1,71 +1,91 @@
+use super::series::*;
 use super::*;
-fn row(i: i64, epoch: &str, baseline_count: i64) -> Value {
-    json!({"worker_id":"sampler","created_at":DateTime::from_timestamp(1000+i,0),"metrics":{
-        "epoch":epoch,"node_uuid":"node","task_id":"1","task_generation":0,"report_sequence":i,
+use crate::database_traffic::{Counts, Report};
+use chrono::DateTime;
+use serde_json::{Value, json};
+
+fn metrics(i: i64, epoch: &str, baseline_count: i64) -> Value {
+    json!({"epoch":epoch,"node_uuid":"node","task_id":"1","task_generation":0,"report_sequence":i,
         "epoch_started_at":DateTime::from_timestamp(1000,0),"progress_baseline":baseline_count,
-        "completed_samples_total":baseline_count+i*10,"busy":{"elapsed_seconds":i,"compute_seconds":i as f64*0.4,"io_seconds":i as f64*0.1},
-        "sampler":{"generate":{"count":1,"total":5.}},"queue":{"rolling":{}}}})
+        "completed_samples_total":baseline_count+i*10,"samples_evaluated":i*20,
+        "busy":{"elapsed_seconds":i,"compute_seconds":i as f64*0.4,"io_seconds":i as f64*0.1},
+        "cumulative":{"evaluate_seconds":i as f64*0.5},
+        "sampler":{"eval_ms_per_batch":{"count":2,"total":5.}},"queue":{"rolling":{}}})
 }
-#[test]
-fn lifetime_statistics_do_not_change_when_graphs_are_coarsened() {
-    let mut state = WorkerState::new(&row(1, "a", 0));
-    let mut bins = BTreeMap::new();
-    for i in 1..=20_000 {
-        state.observe(row(i, "a", 0), false, &mut bins);
-        assert!(bins.len() <= GRAPH_BINS);
-    }
-    let data = serde_json::to_value(&state.all).unwrap();
-    assert_eq!(data["accepted_samples"], 200_000.);
-    assert_eq!(state.all.rate.value(), Some(10.));
-    assert!((state.all.busy[2].value().unwrap() - 40.).abs() < 1e-9);
-    assert!(state.level > 0);
-    assert_eq!(state.all.timings["/sampler/generate"], (20_000, 100_000.));
-    let sum: f64 = bins.values().map(|b| b.lanes[4].sum).sum();
-    assert!((sum - 200_000.).abs() < 1e-6);
+fn stored(i: i64, epoch: &str, baseline_count: i64) -> Value {
+    json!({"created_at":DateTime::from_timestamp(1000+i,0),"metrics":metrics(i,epoch,baseline_count)})
 }
+
 #[test]
-fn sequences_epochs_and_recovery_baselines_do_not_double_count() {
-    let report = row(10, "a", 500);
-    let mut state = WorkerState::new(&report);
-    let mut bins = BTreeMap::new();
-    state.observe(report.clone(), false, &mut bins);
-    assert!(!state.accepts(&report));
-    assert!(!state.accepts(&row(9, "a", 500)));
-    let mut next = row(20, "b", 600);
-    next["metrics"]["epoch_started_at"] = json!(DateTime::from_timestamp(1010, 0));
-    next["metrics"]["completed_samples_total"] = json!(650);
-    next["metrics"]["busy"] = json!({"elapsed_seconds":10.,"compute_seconds":2.,"io_seconds":1.});
-    assert!(state.accepts(&next));
-    state.observe(next, false, &mut bins);
+fn intervals_follow_the_stored_report_or_the_epoch_baseline() {
+    let first = contribution(None, &metrics(4, "a", 100), false);
+    let interval = first.interval.unwrap();
+    assert_eq!(interval.from, Some(1_000_000), "epoch start");
+    assert_eq!(get(&interval.v, SAMPLES), 40.);
+    assert!((get(&interval.v, COMPUTE) - 1.6).abs() < 1e-12);
+    assert_eq!(get(&interval.v, ELAPSED), 4.);
+    assert!(first.count && first.busy);
     assert_eq!(
-        serde_json::to_value(&state.all).unwrap()["accepted_samples"],
-        150.
+        timing(&first.point.unwrap(), 0),
+        (2., 5.),
+        "complete reports carry their observations"
     );
-    let mut stale = row(30, "a", 500);
-    stale["metrics"]["report_sequence"] = json!(100);
+
+    let next = contribution(Some(&stored(4, "a", 100)), &metrics(6, "a", 100), true);
+    let interval = next.interval.unwrap();
+    assert_eq!(
+        interval.from, None,
+        "previous report time, known to the server"
+    );
+    assert_eq!(get(&interval.v, SAMPLES), 40.);
+    assert_eq!(get(&interval.v, COSTS), 1.);
     assert!(
-        !state.accepts(&stale),
+        next.point.is_none(),
+        "evaluators have no sampler observations"
+    );
+
+    let mut regressed = metrics(6, "a", 100);
+    regressed["completed_samples_total"] = json!(0);
+    let broken = contribution(Some(&stored(4, "a", 100)), &regressed, false);
+    assert!(!broken.count && !broken.busy);
+    assert_eq!(get(&broken.interval.unwrap().v, SAMPLES), 0.);
+}
+
+#[test]
+fn sequences_epochs_and_identities_never_double_count() {
+    let previous = stored(10, "a", 500);
+    assert!(!accepts(Some(&previous), &metrics(10, "a", 500)));
+    assert!(!accepts(Some(&previous), &metrics(9, "a", 500)));
+    let mut next = metrics(20, "b", 600);
+    next["epoch_started_at"] = json!(DateTime::from_timestamp(1010, 0));
+    assert!(accepts(Some(&previous), &next));
+    let resumed = contribution(Some(&previous), &next, false)
+        .interval
+        .unwrap();
+    assert_eq!(resumed.from, Some(1_010_000));
+    assert_eq!(
+        get(&resumed.v, SAMPLES),
+        200.,
+        "counted from the new baseline"
+    );
+    let mut stale = metrics(30, "a", 500);
+    stale["epoch_started_at"] = json!(DateTime::from_timestamp(1000, 0));
+    let newer = json!({"created_at":DateTime::from_timestamp(1020,0),"metrics":next});
+    assert!(
+        !accepts(Some(&newer), &stale),
         "a delayed old epoch must not reopen after its successor"
     );
-}
-#[test]
-fn unequal_worker_durations_use_weights_not_percent_average() {
-    let mut totals = Measurements::default();
-    for (n, compute) in [(10, 1.), (90, 81.)] {
-        let mut last = row(n, "a", 0);
-        last["metrics"]["busy"]["compute_seconds"] = json!(compute);
-        let mut state = WorkerState::new(&last);
-        state.observe(last, false, &mut BTreeMap::new());
-        totals.combine(&state.all);
-    }
-    assert!((totals.busy[2].value().unwrap() - 82.).abs() < 1e-9);
+    assert_eq!(
+        identity(Some(&previous)),
+        json!({"epoch":"a","generation":0,"sequence":10})
+    );
+    assert_eq!(identity(None), Value::Null);
 }
 
 #[test]
 fn reports_require_identity_baselines_and_positive_sequences() {
-    let valid = row(1, "epoch", 0);
-    let state = WorkerState::new(&valid);
-    assert!(state.accepts(&valid));
+    let valid = metrics(1, "epoch", 0);
+    assert!(accepts(None, &valid));
     for field in [
         "epoch",
         "node_uuid",
@@ -76,10 +96,85 @@ fn reports_require_identity_baselines_and_positive_sequences() {
         "progress_baseline",
     ] {
         let mut missing = valid.clone();
-        missing["metrics"].as_object_mut().unwrap().remove(field);
-        assert!(!state.accepts(&missing), "accepted absent {field}");
+        missing.as_object_mut().unwrap().remove(field);
+        assert!(!accepts(None, &missing), "accepted absent {field}");
     }
     let mut invalid = valid;
-    invalid["metrics"]["report_sequence"] = json!(0);
-    assert!(!state.accepts(&invalid));
+    invalid["report_sequence"] = json!(0);
+    assert!(!accepts(None, &invalid));
+}
+
+#[test]
+fn ratios_weight_by_their_own_denominators() {
+    // 10 s at 10% and 90 s at 90% compute: 82%, not the 50% mean of percentages.
+    let mut v = vec![0.; LEN];
+    for (seconds, share) in [(10., 0.1), (90., 0.9)] {
+        v[ELAPSED] += seconds;
+        v[COMPUTE] += seconds * share;
+    }
+    assert!((busy(&v)[0].unwrap() - 82.).abs() < 1e-9);
+    assert_eq!(busy(&[])[0], None, "no busy time is unavailable, not zero");
+    assert_eq!(rate(&v), None);
+    let bin = Bin {
+        evaluator: true,
+        from: 0,
+        to: 2000,
+        v: v.clone(),
+    };
+    let half = bin.clipped([1000, 5000]).unwrap();
+    assert_eq!((half.from, half.to), (1000, 2000));
+    assert_eq!(get(&half.v, ELAPSED), 50.);
+    assert_eq!(busy(&half.v), busy(&v));
+    assert!(bin.clipped([2000, 3000]).is_none());
+}
+
+fn usage_metrics(epoch: &str, start: i64, n: u64, samples: i64) -> Value {
+    let mut m = metrics(1, "task", 0);
+    m["samples_evaluated"] = json!(samples);
+    m["database_traffic"] = json!(Report {
+        epoch: epoch.into(),
+        started_at: DateTime::from_timestamp_millis(start).unwrap(),
+        categories: [
+            Counts {
+                sent: n,
+                received: n * 2,
+                reads: n / 10,
+                writes: n / 20
+            },
+            Counts::default(),
+            Counts::default(),
+            Counts::default(),
+            Counts::default()
+        ]
+    });
+    m
+}
+
+#[test]
+fn database_usage_follows_meter_epochs() {
+    let first = usage(None, &usage_metrics("a", 500, 100, 10), true).unwrap();
+    assert_eq!(first.from, Some(500), "a new meter counts from its start");
+    assert_eq!(traffic(&first.v).totals(), [100., 200., 10., 5.]);
+    assert_eq!(get(&first.v, TRAFFIC_SAMPLES), 10.);
+    let previous = json!({"metrics":usage_metrics("a",500,100,10)});
+    let next = usage(Some(&previous), &usage_metrics("a", 500, 300, 30), true).unwrap();
+    assert_eq!(next.from, None);
+    assert_eq!(traffic(&next.v).totals()[0], 200.);
+    assert_eq!(get(&next.v, TRAFFIC_SAMPLES), 20.);
+    assert!(
+        usage(Some(&previous), &usage_metrics("a", 500, 50, 40), true).is_none(),
+        "regressed counters"
+    );
+    assert!(
+        usage(Some(&previous), &usage_metrics("old", 400, 900, 40), true).is_none(),
+        "a retired meter epoch"
+    );
+    let restarted = usage(Some(&previous), &usage_metrics("b", 900, 50, 5), true).unwrap();
+    assert_eq!(restarted.from, Some(900));
+    assert_eq!(traffic(&restarted.v).totals()[0], 50.);
+    let named = named(&restarted.v);
+    assert_eq!(
+        named["database_traffic"]["categories"]["Inputs"]["sent"],
+        50.
+    );
 }

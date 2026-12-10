@@ -16,7 +16,6 @@ import {
   ProgressPanel,
   SelectPanel,
   SelectInput,
-  SvgPanel,
   TextPanel,
   TickBreakdownPanel,
 } from "./BasicPanels";
@@ -34,16 +33,12 @@ import {
 } from "./histogramUtils";
 import {
   FULL_ZOOM,
-  HISTORY_X_AXIS_MODE_COMPLETED_SAMPLES,
-  HISTORY_X_AXIS_MODE_SAMPLER_UPTIME,
-  HISTORY_X_AXIS_MODE_WALL_TIME,
   buildDataZoom,
   extractSharedHistoryView,
   isSharedHistoryTimeseriesPanelSpec,
   mergeSharedHistoryView,
   normalizeZoomRange,
   readDataZoomRanges,
-  readHistoryXAxisModeFromPanelValue,
   readTailPinnedFromPanelValue,
   readYZoomFromPanelValue,
   readZoomFromPanelValue,
@@ -55,8 +50,11 @@ import { useHistogramBundles } from "./histogramBundles";
 import {
   baseAxisLabel,
   baseCartesianGrid,
+  buildBandSegments,
+  buildBandSeries,
   buildErrorBarSeries,
   formatAxisValue,
+  translucent,
 } from "./chartPrimitives";
 import LazyChart from "./LazyChart";
 import Image2dPanel from "./Image2dPanel";
@@ -146,10 +144,10 @@ const buildRenderablePanels = (panelSpecs, panelStates, panelValues) => {
   return renderablePanels;
 };
 
-const timeseriesXAxisLabel = (mode) => {
-  if (mode === HISTORY_X_AXIS_MODE_SAMPLER_UPTIME) return "Sampler Runner Uptime";
-  if (mode === HISTORY_X_AXIS_MODE_COMPLETED_SAMPLES) return "Completed Samples";
-  if (mode === HISTORY_X_AXIS_MODE_WALL_TIME) return "Elapsed Time";
+// `x_axis` gives the units of each point's `x`: numeric, completed_samples or wall_time.
+const timeseriesXAxisLabel = (xUnits) => {
+  if (xUnits === "completed_samples") return "Completed Samples";
+  if (xUnits === "wall_time") return "Elapsed Time";
   return "x";
 };
 const formatElapsedTime = (elapsedMs) => {
@@ -169,15 +167,13 @@ const formatAbsoluteLocalTime = (timestampMs) => {
   const date = new Date(Number(timestampMs));
   return Number.isNaN(date.getTime()) ? "n/a" : date.toLocaleString();
 };
-const formatTimeseriesXAxisValue = (value, mode, isTimestamp, originMs) => {
+const formatTimeseriesXAxisValue = (value, isTimestamp, originMs) => {
   const numeric = Number(value);
   if (!Number.isFinite(numeric)) return "n/a";
-  if (mode === HISTORY_X_AXIS_MODE_SAMPLER_UPTIME) return formatElapsedTime(numeric);
-  if (mode === HISTORY_X_AXIS_MODE_COMPLETED_SAMPLES) return formatAxisValue(numeric);
   return isTimestamp ? formatElapsedTime(numeric - originMs) : formatAxisValue(numeric);
 };
 const formatActivityPercent = (value) => `${formatDecimalSignificant(value, 3)}%`;
-const buildTimeseriesTooltipFormatter = (mode, isTimestamp, originMs, sources = [], formatValue = formatScientific, target = null) => (params) => {
+const buildTimeseriesTooltipFormatter = (isTimestamp, originMs, sources = [], formatValue = formatScientific, target = null) => (params) => {
   const seen = new Set();
   const entries = asArray(params).filter((entry) => {
     // ECharts axis tooltips can include silent custom series (range/error bars).
@@ -189,14 +185,9 @@ const buildTimeseriesTooltipFormatter = (mode, isTimestamp, originMs, sources = 
   });
   if (entries.length === 0) return "";
   const axisValue = Number(entries[0]?.axisValue);
-  const header =
-    mode === HISTORY_X_AXIS_MODE_SAMPLER_UPTIME
-      ? escapeXml(formatElapsedTime(axisValue))
-      : mode === HISTORY_X_AXIS_MODE_COMPLETED_SAMPLES
-        ? escapeXml(formatAxisValue(axisValue))
-        : isTimestamp
-          ? `${formatElapsedTime(axisValue - originMs)}<br/>${escapeXml(formatAbsoluteLocalTime(axisValue))}`
-          : escapeXml(formatAxisValue(axisValue));
+  const header = isTimestamp
+    ? `${formatElapsedTime(axisValue - originMs)}<br/>${escapeXml(formatAbsoluteLocalTime(axisValue))}`
+    : escapeXml(formatAxisValue(axisValue));
   const lines = entries.map((entry) => {
     const rawValue = Array.isArray(entry?.value) ? entry.value[1] : entry?.value;
     const label = `${entry?.marker ?? ""}${escapeXml(entry?.seriesName ?? "")}: ${rawValue != null && Number.isFinite(Number(rawValue)) ? formatValue(Number(rawValue)) : "n/a"}`;
@@ -222,35 +213,12 @@ const estimateSeriesLabel = (label, points) => {
   const estimator = estimatorCaption(points);
   return estimator ? `${label} (${estimator})` : label;
 };
-const historyXAxisValueForPoint = (point, mode, nativeAxis) => {
-  const raw = mode === nativeAxis
-    ? point?.x
-    : mode === HISTORY_X_AXIS_MODE_SAMPLER_UPTIME
-      ? point?.x_sampler_uptime_ms
-      : mode === HISTORY_X_AXIS_MODE_COMPLETED_SAMPLES
-        ? point?.x_completed_samples_total
-        : null;
-  return raw != null && Number.isFinite(Number(raw)) ? Number(raw) : null;
-};
-
-const resolveTimeseriesXAxisMode = (value, nativeAxis, points) => {
-  // Only performance histories offer alternate coordinates. Sample histories
-  // and ordinary numeric plots keep their declared units, even with stale UI state.
-  if (nativeAxis !== HISTORY_X_AXIS_MODE_WALL_TIME) return nativeAxis;
-  const supportsMode = (mode) => points.some((point) => historyXAxisValueForPoint(point, mode, nativeAxis) != null);
-  const defaultMode = supportsMode(HISTORY_X_AXIS_MODE_SAMPLER_UPTIME)
-    ? HISTORY_X_AXIS_MODE_SAMPLER_UPTIME
-    : nativeAxis;
-  const requestedMode = readHistoryXAxisModeFromPanelValue(value, defaultMode);
-  return supportsMode(requestedMode) ? requestedMode : nativeAxis;
-};
-
-const remapAndSortTimeseriesPoints = (points, mode, nativeAxis) =>
+// Points without a finite x are dropped, not plotted at 0.
+const sortTimeseriesPoints = (points) =>
   asArray(points)
-    .map((point) => ({ ...point, x: historyXAxisValueForPoint(point, mode, nativeAxis) }))
-    // A missing alternate coordinate must never be replaced with a different unit.
-    .filter((point) => point.x != null)
-    .sort((left, right) => Number(left?.x) - Number(right?.x));
+    .filter((point) => point?.x != null && Number.isFinite(Number(point.x)))
+    .map((point) => ({ ...point, x: Number(point.x) }))
+    .sort((left, right) => left.x - right.x);
 
 const lineColors = ["#00838f", "#bb3e03", "#0a9396", "#df5353", "#ca6702"];
 
@@ -268,7 +236,6 @@ const panelColumnSpan = (descriptor) => {
         case "scalar_timeseries":
         case "multi_timeseries":
         case "tick_breakdown":
-        case "svg":
         case "image2d":
         case "table":
         case "histogram":
@@ -327,9 +294,8 @@ const ScalarTimeseriesPanel = ({ title, state, value = undefined, onValueChange 
   const echartsRef = useRef(null);
   const panelId = state?.panel_id || null;
   const isHistoryPanel = useMemo(() => String(panelId || "").includes("_history"), [panelId]);
-  const nativeAxis = state?.x_axis || "numeric";
-  const historyXAxisMode = resolveTimeseriesXAxisMode(value, nativeAxis, asArray(state?.points));
-  const points = remapAndSortTimeseriesPoints(state?.points, historyXAxisMode, nativeAxis);
+  const xUnits = state?.x_axis || "numeric";
+  const points = sortTimeseriesPoints(state?.points);
   const estimatorLabel = estimatorCaption(points);
   const meanLabel = estimatorLabel ? `${title} (${estimatorLabel})` : title;
   const errorLabel = estimatorLabel ? `uncertainty (${estimatorLabel})` : "uncertainty";
@@ -341,7 +307,7 @@ const ScalarTimeseriesPanel = ({ title, state, value = undefined, onValueChange 
   const errorBarData = buildErrorBarData(points);
   const xDomain = fitXDomain(points.map((point) => point.x));
   const zoomRange = readZoomFromPanelValue(value, FULL_ZOOM);
-  const usesTimestampXAxis = historyXAxisMode === HISTORY_X_AXIS_MODE_WALL_TIME;
+  const usesTimestampXAxis = xUnits === "wall_time";
   const xAxisOriginMs = useMemo(() => (usesTimestampXAxis ? Number(xDomain[0]) : 0), [usesTimestampXAxis, xDomain]);
   const tailPinned = readTailPinnedFromPanelValue(value, isHistoryPanel);
   const visibleXRange = useMemo(() => visibleXRangeFromZoom(xDomain, zoomRange), [xDomain, zoomRange]);
@@ -351,34 +317,7 @@ const ScalarTimeseriesPanel = ({ title, state, value = undefined, onValueChange 
     uncertainty: selected[errorLabel] !== false,
     extraValues: hasTargetLine && selected.target !== false ? [targetValue - targetError, targetValue + targetError] : [],
   }), [hasTargetLine, points, targetValue, targetError, visibleXRange, selected, meanLabel, errorLabel]);
-  const bandSegments = useMemo(() => {
-    const segments = [];
-    for (let index = 1; index < points.length; index += 1) {
-      const left = points[index - 1];
-      const right = points[index];
-      if (left?.y_min == null || left?.y_max == null || right?.y_min == null || right?.y_max == null) continue;
-      const x1 = Number(left?.x);
-      const x2 = Number(right?.x);
-      const yMin1 = Number(left?.y_min);
-      const yMin2 = Number(right?.y_min);
-      const yMax1 = Number(left?.y_max);
-      const yMax2 = Number(right?.y_max);
-      if (
-        !Number.isFinite(x1) ||
-        !Number.isFinite(x2) ||
-        !Number.isFinite(yMin1) ||
-        !Number.isFinite(yMin2) ||
-        !Number.isFinite(yMax1) ||
-        !Number.isFinite(yMax2) ||
-        yMax1 < yMin1 ||
-        yMax2 < yMin2
-      ) {
-        continue;
-      }
-      segments.push([x1, yMin1, yMax1, x2, yMin2, yMax2]);
-    }
-    return segments;
-  }, [points]);
+  const bandSegments = useMemo(() => buildBandSegments(points), [points]);
   const hasUncertaintyBand = isHistoryPanel && bandSegments.length > 0;
   const showLegend = hasUncertaintyBand || errorBarData.length > 0 || hasTargetLine || estimatorLabel != null;
   useEffect(() => {
@@ -427,13 +366,13 @@ const ScalarTimeseriesPanel = ({ title, state, value = undefined, onValueChange 
         type: "value",
         min: xDomain[0],
         max: xDomain[1],
-        name: timeseriesXAxisLabel(historyXAxisMode),
+        name: timeseriesXAxisLabel(xUnits),
         nameLocation: "middle",
         nameGap: 30,
         axisLabel: {
           ...baseAxisLabel,
           formatter: (axisValue) =>
-            formatTimeseriesXAxisValue(axisValue, historyXAxisMode, usesTimestampXAxis, xAxisOriginMs),
+            formatTimeseriesXAxisValue(axisValue, usesTimestampXAxis, xAxisOriginMs),
         },
         splitLine: { show: false },
         nameTextStyle: { fontSize: 12 },
@@ -446,46 +385,13 @@ const ScalarTimeseriesPanel = ({ title, state, value = undefined, onValueChange 
       },
       tooltip: {
         trigger: "axis",
-        formatter: buildTimeseriesTooltipFormatter(historyXAxisMode, usesTimestampXAxis, xAxisOriginMs, [{ label: meanLabel, points }], formatScientific,
+        formatter: buildTimeseriesTooltipFormatter(usesTimestampXAxis, xAxisOriginMs, [{ label: meanLabel, points }], formatScientific,
           hasTargetLine ? { value: targetValue, error: targetError } : null),
       },
       dataZoom: buildDataZoom(zoomRange, true, true, yZoomRange, true),
       series: [
         ...(hasUncertaintyBand
-          ? [
-              {
-                name: errorLabel,
-                type: "custom",
-                // A long-lived history can exceed ECharts' 3,000-item threshold.
-                // Draw the band with the line, rather than 400 segments/frame.
-                progressive: 0,
-                data: bandSegments,
-                clip: true,
-                silent: true,
-                z: 1,
-                tooltip: { show: false },
-                renderItem: (params, api) => {
-                  const x1 = Number(api.value(0));
-                  const yMin1 = Number(api.value(1));
-                  const yMax1 = Number(api.value(2));
-                  const x2 = Number(api.value(3));
-                  const yMin2 = Number(api.value(4));
-                  const yMax2 = Number(api.value(5));
-                  const p1 = api.coord([x1, yMin1]);
-                  const p2 = api.coord([x1, yMax1]);
-                  const p3 = api.coord([x2, yMax2]);
-                  const p4 = api.coord([x2, yMin2]);
-                  if ([p1, p2, p3, p4].some((point) => !Number.isFinite(point?.[0]) || !Number.isFinite(point?.[1]))) {
-                    return null;
-                  }
-                  return {
-                    type: "polygon",
-                    shape: { points: [p1, p2, p3, p4] },
-                    style: api.style({ fill: "rgba(124,138,150,0.22)", stroke: "none" }),
-                  };
-                },
-              },
-            ]
+          ? [buildBandSeries({ name: errorLabel, data: bandSegments })]
           : errorBarData.length > 0
             ? [buildErrorBarSeries({ name: errorLabel, data: errorBarData })]
             : []),
@@ -524,7 +430,7 @@ const ScalarTimeseriesPanel = ({ title, state, value = undefined, onValueChange 
     [
       bandSegments,
       errorBarData,
-      historyXAxisMode,
+      xUnits,
       hasUncertaintyBand,
       meanData,
       hasTargetLine,
@@ -589,16 +495,11 @@ const MultiTimeseriesPanel = ({ title, state, value = undefined, onValueChange =
   const panelId = state?.panel_id || null;
   const percentAxis = panelId === "busy_history";
   const isHistoryPanel = useMemo(() => String(panelId || "").includes("_history"), [panelId]);
-  const nativeAxis = state?.x_axis || "numeric";
-  const historyXAxisMode = resolveTimeseriesXAxisMode(
-    value,
-    nativeAxis,
-    asArray(state?.series).flatMap((item) => asArray(item?.points)),
-  );
+  const xUnits = state?.x_axis || "numeric";
   const series = asArray(state?.series).map((item) => ({
     ...item,
     label: estimateSeriesLabel(item.label, item.points),
-    points: remapAndSortTimeseriesPoints(item?.points, historyXAxisMode, nativeAxis),
+    points: sortTimeseriesPoints(item?.points),
   }));
   const { selected, onLegendChanged } = useTimeseriesLegend(panelId, value, onValueChange);
   const points = series.flatMap((item) => item.points);
@@ -610,7 +511,7 @@ const MultiTimeseriesPanel = ({ title, state, value = undefined, onValueChange =
   // Explicit ranges (e.g. worker utilization at 0–100%) remain fixed.
   const domain = state?.y_range ?? fitTimeseriesYDomain(visibleSeries.flatMap((item) => item.points), visibleXRange);
   const tailPinned = readTailPinnedFromPanelValue(value, isHistoryPanel);
-  const usesTimestampXAxis = historyXAxisMode === HISTORY_X_AXIS_MODE_WALL_TIME;
+  const usesTimestampXAxis = xUnits === "wall_time";
   const xAxisOriginMs = useMemo(() => (usesTimestampXAxis ? Number(xDomain[0]) : 0), [usesTimestampXAxis, xDomain]);
   useEffect(() => {
     if (!isHistoryPanel || !tailPinned || typeof onValueChange !== "function" || !panelId) return;
@@ -655,13 +556,13 @@ const MultiTimeseriesPanel = ({ title, state, value = undefined, onValueChange =
         type: "value",
         min: xDomain[0],
         max: xDomain[1],
-        name: timeseriesXAxisLabel(historyXAxisMode),
+        name: timeseriesXAxisLabel(xUnits),
         nameLocation: "middle",
         nameGap: 30,
         axisLabel: {
           ...baseAxisLabel,
           formatter: (axisValue) =>
-            formatTimeseriesXAxisValue(axisValue, historyXAxisMode, usesTimestampXAxis, xAxisOriginMs),
+            formatTimeseriesXAxisValue(axisValue, usesTimestampXAxis, xAxisOriginMs),
         },
         splitLine: { show: false },
         nameTextStyle: { fontSize: 12 },
@@ -674,7 +575,7 @@ const MultiTimeseriesPanel = ({ title, state, value = undefined, onValueChange =
       },
       tooltip: {
         trigger: "axis",
-        formatter: buildTimeseriesTooltipFormatter(historyXAxisMode, usesTimestampXAxis, xAxisOriginMs, series, percentAxis ? formatActivityPercent : formatScientific),
+        formatter: buildTimeseriesTooltipFormatter(usesTimestampXAxis, xAxisOriginMs, series, percentAxis ? formatActivityPercent : formatScientific),
       },
       dataZoom: buildDataZoom(zoomRange, true, true, yZoomRange, true),
       series: series.flatMap((item, index) => {
@@ -698,12 +599,17 @@ const MultiTimeseriesPanel = ({ title, state, value = undefined, onValueChange =
             color,
           },
         };
+        // Histories share the scalar histories' uncertainty band, in the series colour.
+        const bandSegments = isHistoryPanel ? buildBandSegments(item.points) : [];
+        if (bandSegments.length > 0) {
+          return [lineSeries, buildBandSeries({ name: item.label, data: bandSegments, fill: translucent(color, 0.2) })];
+        }
         const errorBarData = buildErrorBarData(item.points);
         if (errorBarData.length === 0) return [lineSeries];
         return [buildErrorBarSeries({ name: item.label, data: errorBarData, color }), lineSeries];
       }),
     }),
-    [domain, historyXAxisMode, panelId, percentAxis, series, usesTimestampXAxis, xAxisOriginMs, xDomain, yZoomRange, zoomRange, selected],
+    [domain, isHistoryPanel, panelId, percentAxis, series, usesTimestampXAxis, xUnits, xAxisOriginMs, xDomain, yZoomRange, zoomRange, selected],
   );
   if (points.length === 0) return null;
   return (
@@ -845,9 +751,6 @@ const PanelRenderer = ({
     case "text":
       if (!state) return null;
       return <TextPanel title={descriptor.label} state={state} />;
-    case "svg":
-      if (!state) return null;
-      return <SvgPanel title={descriptor.label} state={state} />;
     default:
       return null;
   }

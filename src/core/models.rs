@@ -217,7 +217,8 @@ impl From<CompletedBatch> for FetchedBatch {
 
 #[derive(Debug, Default)]
 pub struct CompletedWindow {
-    /// All IDs in the bounded queue window, including unfinished batches.
+    /// IDs of the bounded queue window in order through its first unfinished
+    /// batch, followed by those of uncached completed batches beyond it.
     pub batch_ids: Vec<i64>,
     pub completed: Vec<FetchedBatch>,
 }

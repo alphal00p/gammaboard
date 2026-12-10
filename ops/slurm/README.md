@@ -27,6 +27,8 @@ python3 ops/slurm/slurm.py init
 For a checkout named `gammaboard`, this creates `../gammaboard-workspace/` containing
 `slurm.toml`, `gammaboard.toml` and `environment.sh`. Paths in these files are relative
 to the file containing them, so the default layout needs no path substitutions.
+`slurm.toml` must name the instance with `instance_file`; application paths, ports
+and database settings come only from that instance.
 The optional SSH target defaults to `<your-Unix-username>@login.example`. The
 username comes from the login account; the hostname is a placeholder, not a
 detected login node. Set the real target before using the printed browser tunnel.
@@ -50,8 +52,8 @@ python3 ops/slurm/slurm.py up
 ```
 
 Review account/partition/QoS and the Python module for your allocation. These live
-in `slurm.toml` and `environment.sh`. Each `slurm.toml` section also accepts
-`wckey`; UBELIX `paygo` requires one (`"wckey" = "PROJECT"`, with `"qos" = "job_cpu"`
+in `slurm.toml` and `environment.sh`. Each `slurm.toml` resource section
+(`[control]`, `[worker]`, `[build]`) also accepts `wckey`; UBELIX `paygo` requires one (`"wckey" = "PROJECT"`, with `"qos" = "job_cpu"`
 on `epyc2`). Application paths and ports live in
 `gammaboard.toml`. `access.ssh_target` can also be edited directly. Copied templates
 that specify only `access.ssh_host` infer the current login username when used.
@@ -140,9 +142,8 @@ GammaBoard. Reusing a job ID or rebuilding an image does not restore sampler dat
 
 ## Prepare native GammaLoop states
 
-The GammaBoard image includes `prepare-gammaloop` (also available through the
-`prepare-gammaloop-custom` alias) and FORM 5.0.0. The helper uses the service's
-locked GammaLoop dependency. State generation is a separate job and needs no
+The GammaBoard image includes `prepare-gammaloop` and FORM 5.0.0. The helper
+uses the service's locked GammaLoop dependency. State generation is a separate job and needs no
 running database.
 
 **Login node — copy your card tree and supporting files into the workspace's
@@ -305,7 +306,6 @@ execution, and an external sampler-container integration to pass. The separate
 provider fixture image is retained with build diagnostics, not shipped as a
 production sampler. GPU passthrough still needs a check on a GPU allocation when used.
 
-The [native preparation](../../docs/validation/2026-12-01-slurm-native-preparation.md)
-and [hybrid measurements](../../docs/validation/2026-12-02-hybrid-128-evaluators.md)
-record the images/revisions tested at the time. They are separate from the setup
-requirements and do not validate a newly built image or native state.
+The [GL638 hybrid validation](../../docs/validation/2026-12-09-ubelix-gl638-hybrid.md)
+and the [baseline](../../docs/baseline.md) record the images/revisions tested at the time.
+They are separate from the setup requirements and do not validate a newly built image or native state.

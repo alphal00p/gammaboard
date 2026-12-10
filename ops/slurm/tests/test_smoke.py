@@ -96,7 +96,7 @@ else:raise AssertionError(args)
     stub.chmod(0o755)
     (binaries / "curl").symlink_to(stub)
     (binaries / "gb").symlink_to(stub)
-    for name in ("form", "prepare-gammaloop", "prepare-gammaloop-custom"):
+    for name in ("form", "prepare-gammaloop"):
         (binaries / name).symlink_to(stub)
     work = tmp_path / "smoke"
     work.mkdir()

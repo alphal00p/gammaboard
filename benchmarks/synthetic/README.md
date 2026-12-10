@@ -139,7 +139,8 @@ explicitly. The fixture manifest hashes states, streams and external scripts.
 Build each desired revision with identical release/features/compiler settings.
 `freeze_versions ROOT --version NAME REPOSITORY RELEASE_DIRECTORY` copies the
 executable, client, process evaluator, migrations and source archive. Repeat
-`--version` for `main`, `regular` and `automatic`. It rejects dirty tracked sources
+`--version` for `main`, `regular` and `automatic` (`regular` is just the name of the
+frozen pre-selector build). It rejects dirty tracked sources
 and executable revision mismatches. Set `GAMMABOARD_GIT_REVISION` to the verified
 source commit when building detached worktrees if their Git metadata is not
 observed by Cargo's build-script cache.
@@ -152,7 +153,9 @@ python -m benchmarks.synthetic.consolidated OUTPUT --name comparison --repeats 3
 `--group core|regression|selector` and `--filter TEXT` select subsets. Use a fresh
 cohort name when inputs change. Three repetitions rotate version positions for
 each case. Forced-policy controls use
-`--arms automatic:regular,automatic:guided,automatic` on a selected subset.
+`--arms automatic:uniform,automatic:guided,automatic` on a selected subset; the part
+after the colon goes into the cards as `training_scheduling` (`auto`, `uniform` or
+`guided`), and only the `automatic` build takes one.
 `--sample-multiplier N` extends the fixed sample budget for longer controls while
 preserving windows, packet caps, seeds and inputs; give these a separate cohort name.
 
@@ -228,13 +231,10 @@ controls and reject incomplete traces before attributing small delays.
 After a paired run, `trace_report OUTPUT` validates instrumented timelines,
 `verify OUTPUT` compares scientific moments and checks cleanup, and `plots OUTPUT`
 creates static training/inference figures (NumPy/Matplotlib required). These are
-modules under `benchmarks.synthetic`. `targeted OUTPUT` adds matched packet-cap,
-straggler and large-layout traces using the already frozen binaries.
+modules under `benchmarks.synthetic`.
 
 `process_usage OUTPUT` optionally samples owned worker/process-tree CPU use on
-Linux; stop it by creating `OUTPUT/stop-process-usage`. Run `usage_report OUTPUT`
-afterward. It reports coverage and trims measurements to each task's interval,
-so incomplete earlier attempts do not enter the result. Process CPU includes work
+Linux; stop it by creating `OUTPUT/stop-process-usage`. Process CPU includes work
 on asynchronous codec threads that the dashboard's compute timer may not count.
 
 `report_data OUTPUT` writes paired-only CSV and compact Markdown tables.

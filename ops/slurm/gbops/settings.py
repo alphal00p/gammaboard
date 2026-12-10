@@ -29,9 +29,8 @@ def login_user():
     return pwd.getpwuid(os.getuid()).pw_name
 
 def ssh_target():
-    config = local_config()
-    access = config.get("access", {})
-    explicit = access.get("ssh_target") or config.get("ssh_target")
+    access = local_config().get("access", {})
+    explicit = access.get("ssh_target")
     if explicit:
         return explicit
     host = access.get("ssh_host")
@@ -100,8 +99,8 @@ def workspace_root():
 
 def instance_definition():
     value = local_config().get("instance_file")
-    if value is None:
-        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("set instance_file in the helper configuration to the GammaBoard instance file")
     path = local_path(value)
     data = copy.deepcopy(tomllib.loads(path.read_text()))
     if data.get("externally_managed") is not True:
@@ -140,12 +139,11 @@ def snapshot_helper(target):
     shutil.copy2(OPS_ROOT / "slurm.py", target / "slurm.py")
     shutil.copytree(OPS_ROOT / "gbops", target / "gbops", ignore=shutil.ignore_patterns("__pycache__"))
 
-def template_root(workspace):
-    instance = instance_definition()
-    return Path(instance["paths"]["template_dir"]) if instance else Path(workspace)/"resources/templates"
+def template_root():
+    return Path(instance_definition()["paths"]["template_dir"])
 
-def seed_templates(workspace):
-    target = template_root(workspace)
+def seed_templates():
+    target = template_root()
     if not (target / "tasks").exists():
         shutil.copytree(OPS_ROOT.parents[1] / "resources/templates/tasks", target / "tasks")
     if not (target / "nodes").exists():
@@ -153,10 +151,10 @@ def seed_templates(workspace):
         for name in ("cpu-workers.toml", "free-gpu-plus-cpu.toml"):
             shutil.copy2(OPS_ROOT / "examples" / name, target / "nodes" / name)
     if not (target / "runs").exists():
-        install_examples(workspace)
+        install_examples()
 
-def install_examples(workspace):
-    target = template_root(workspace)/"runs"
+def install_examples():
+    target = template_root()/"runs"
     common = OPS_ROOT.parents[1] / "resources/templates/runs"
     for name in PORTABLE_RUNS:
         destination = target/name

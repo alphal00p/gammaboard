@@ -180,3 +180,19 @@ test("campaign collapsed precision preserves full disclosures and raw values", (
   expect(cells[4]).toHaveTextContent("publish_result = true");
   expect(values).toEqual([123456789,0.000123456789,12.3456789,0.0023456789,1.75123456789]);
 });
+
+test("database traffic keeps the payload category beside the title and recomputes rows", () => {
+  const stats = (inputs, telemetry) => ({ categories: [[inputs, 0, 1, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [telemetry, 0, 1, 0]], samples: 10 });
+  const role = { role: "evaluator", total: stats(1024, 2048), selected: stats(1024, 2048), seconds: 1 };
+  render(<TablePanel title="Database payload traffic" state={{ panel_id: "database_payload_traffic",
+    columns: ["Role", "Worker", "Sent", "Received", "Sent rate", "Received rate", "Sent / sample", "Received / sample", "Operations", "Operations / s"],
+    rows: [], payload: { traffic: { roles: [role], workers: [] } } }} />);
+  const title = screen.getByText("Database payload traffic");
+  const category = screen.getByRole("combobox", { name: "Payload category" });
+  expect(title.parentElement).toContainElement(category);
+  expect(screen.queryByRole("button", { name: "All workers" })).toBeNull();
+  expect(screen.getByText("3 KiB")).toBeVisible();
+  fireEvent.mouseDown(category);
+  fireEvent.click(screen.getByRole("option", { name: "Telemetry / monitoring" }));
+  expect(screen.getByText("2 KiB")).toBeVisible();
+});

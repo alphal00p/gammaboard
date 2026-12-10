@@ -2,11 +2,13 @@
 use serde::{Deserialize, Deserializer};
 
 /// Database schema; checkpoint and queue formats have independent versions.
-pub const DATABASE_MODEL_VERSION: u32 = 21;
+pub const DATABASE_MODEL_VERSION: u32 = 22;
 
 pub const MODEL_VERSION: u32 = 10;
+/// `gb run performance` interval and `--since` history exports.
 pub const PERFORMANCE_SCHEMA_VERSION: u32 = 2;
-/// Existing packets retain their original format and prefetch behaviour.
+pub const PERFORMANCE_HISTORY_SCHEMA_VERSION: u32 = 3;
+/// Queue packet tags; the tag also records whether evaluators may prefetch the packet.
 pub(crate) const GUIDED_QUEUE_MAGIC: &[u8; 4] = b"GBQ\x05";
 pub(crate) const QUEUE_MAGIC: &[u8; 4] = b"GBQ\x04";
 
@@ -42,7 +44,7 @@ mod tests {
     }
 
     #[test]
-    fn guided_queue_packets_preserve_the_no_prefetch_flag_and_read_old_packets() {
+    fn queue_packet_tag_records_the_prefetch_flag() {
         use crate::{Batch, LatentBatch, Point};
         let mut work =
             LatentBatch::from_batch(&Batch::from_iter([Point::new(vec![0.5], vec![], 1.0)]))

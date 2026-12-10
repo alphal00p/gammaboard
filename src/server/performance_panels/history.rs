@@ -1,10 +1,8 @@
 //! Task history with bounded response size and viewport-dependent detail.
-use super::{
-    graphs::{DISPLAY_BINS, Graphs},
-    *,
-};
+use super::{graphs::Graphs, *};
 use crate::PgStore;
 use crate::api::ApiError;
+use crate::performance::{series, traffic};
 
 #[derive(Default, serde::Deserialize, serde::Serialize)]
 pub(in crate::server) struct RangeQuery {
@@ -43,36 +41,94 @@ impl RangeQuery {
         }
         Ok(())
     }
+
+    /// The selected interval within recorded `bounds`.
+    pub(in crate::server) fn selection(&self, bounds: [i64; 2]) -> Result<[i64; 2], ApiError> {
+        let end = self.end_ms.unwrap_or(bounds[1]).min(bounds[1]);
+        let start = self
+            .start_ms
+            .unwrap_or_else(|| {
+                self.window_seconds
+                    .map_or(bounds[0], |s| end - (s * 1000.).round().max(1.) as i64)
+            })
+            .max(bounds[0]);
+        if start >= end {
+            return Err(ApiError::BadRequest(
+                "selected range does not overlap recorded task history".into(),
+            ));
+        }
+        Ok([start, end])
+    }
+}
+
+/// One worker's accumulators for the viewed task.
+pub(in crate::server) struct WorkerRow {
+    pub evaluator: bool,
+    pub name: String,
+    pub total: Vec<f64>,
+    pub recent: Vec<f64>,
+}
+
+/// Additive sums per role (evaluators, samplers) for one selection.
+#[derive(Default)]
+pub(in crate::server) struct View {
+    pub selected: [Vec<f64>; 2],
+    pub lifetime: [Vec<f64>; 2],
+    pub workers: Vec<WorkerRow>,
+    /// Workers and child runs reporting within the selection.
+    pub reporting: [usize; 2],
+    pub reporting_children: usize,
+}
+
+impl View {
+    /// Payload-table data: role rows over the selection (`seconds` long) and,
+    /// if requested, worker rows with lifetime totals and recent-weighted rates.
+    pub(in crate::server) fn traffic(&self, seconds: f64, workers: bool) -> Value {
+        let mut rows = Vec::new();
+        for (role, evaluator) in [(0, true), (1, false)] {
+            if self.lifetime[role].is_empty() && self.selected[role].is_empty() {
+                continue;
+            }
+            rows.push(traffic::Row {
+                evaluator,
+                worker: None,
+                total: series::traffic(&self.lifetime[role]),
+                selected: series::traffic(&self.selected[role]),
+                seconds,
+            });
+        }
+        if workers {
+            for w in &self.workers {
+                rows.push(traffic::Row {
+                    evaluator: w.evaluator,
+                    worker: Some(w.name.clone()),
+                    total: series::traffic(&w.total),
+                    selected: series::traffic(&w.recent),
+                    seconds: series::get(&w.recent, series::TRAFFIC_MS) / 1000.,
+                });
+            }
+        }
+        traffic::rows(&rows)
+    }
 }
 
 pub(in crate::server) struct History {
     pub(in crate::server) bounds: Option<[i64; 2]>,
     pub(in crate::server) selection: Option<[i64; 2]>,
     pub(in crate::server) graphs: Graphs,
+    pub(in crate::server) view: View,
     pub(in crate::server) resource: Option<crate::server::resources::Metadata>,
     pub(in crate::server) not_modified: bool,
     pub(in crate::server) resolution_ms: Option<i64>,
 }
 
 impl History {
-    pub(in crate::server) fn campaign_measurements(&self) -> Value {
-        let m = &self.graphs.measurements;
-        json!({"database_traffic":crate::performance::traffic::rows(&m.traffic,self.selection.map_or(0.,|[a,b]|(b-a) as f64/1000.)),"rate":m.rate.value(), "busy":m.busy.iter().map(|v| v.value()).collect::<Vec<_>>(),
-            "selection":self.selection, "worker_seconds":m.workers.values().map(|w|w.seconds).sum::<f64>(),
-            "reporting_workers":m.workers.len(),"reporting_children":m.workers.keys().filter_map(|(_,name)|name.split(':').next()?.parse::<i32>().ok()).collect::<std::collections::BTreeSet<_>>().len()})
-    }
-
     pub(in crate::server) fn performance_response(
         &self,
         snapshot: &PerformanceSnapshot,
         selected_node: Option<&str>,
     ) -> PanelResponse {
-        build_performance_response(
-            snapshot,
-            &self.graphs.measurements,
-            self.selection,
-            selected_node,
-        )
+        build_performance_response(snapshot, &self.view, self.selection, selected_node)
     }
 
     pub(in crate::server) fn response(self) -> Result<Value, ApiError> {
@@ -87,11 +143,10 @@ impl History {
                 json!({"bounds": self.bounds, "selection": null, "panels": [], "states": [], "resource":self.resource, "poll_after_ms":poll_after_ms,"resolution_ms":self.resolution_ms}),
             );
         };
-        let cadence = serde_json::to_value(&self.graphs.cadence)
-            .map_err(|error| ApiError::Internal(error.to_string()))?;
+        let cadence = self.graphs.cadence();
         let (panels, states) = self.graphs.panels();
         Ok(json!({"bounds": self.bounds, "selection": [start, end],
-            "bin_seconds": (end - start) as f64 / DISPLAY_BINS as f64 / 1000.0,
+            "bin_seconds": self.resolution_ms.map(|ms| ms as f64 / 1000.),
             "cadence": cadence, "panels": panels, "states": states, "resource":self.resource, "poll_after_ms":poll_after_ms,"resolution_ms":self.resolution_ms, "recent_since_ms":self.bounds.map(|b| b[1]-crate::performance::WINDOW_MS)}))
     }
 }
@@ -100,24 +155,6 @@ pub(in crate::server) async fn load(
     store: &PgStore,
     run_id: i32,
     range: &RangeQuery,
-    diagnostics: bool,
 ) -> Result<History, ApiError> {
-    load_many(store, &[run_id], range, diagnostics, false).await
-}
-
-pub(in crate::server) async fn load_many(
-    store: &PgStore,
-    run_ids: &[i32],
-    range: &RangeQuery,
-    diagnostics: bool,
-    campaign: bool,
-) -> Result<History, ApiError> {
-    crate::server::resources::performance::load(
-        store,
-        run_ids,
-        range,
-        !diagnostics && !campaign,
-        campaign,
-    )
-    .await
+    crate::server::resources::performance::load(store, run_id, range).await
 }

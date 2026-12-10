@@ -492,40 +492,31 @@ mod consistency_tests {
         }
     }
     #[test]
-    fn consolidated_commands_have_one_advertised_entry_point() {
-        use clap::CommandFactory;
+    fn consolidated_commands_have_one_entry_point() {
         for args in [
             vec!["gb", "db", "status"],
             vec!["gb", "local", "db", "start"],
+            vec!["gb", "local", "check-config"],
+            vec!["gb", "local", "check-run", "card.toml"],
             vec!["gb", "run", "export", "1"],
+            vec!["gb", "run", "resume", "1"],
+            vec!["gb", "run", "results", "1", "--output", "r.json"],
+            vec!["gb", "run", "task", "inspect", "1", "2"],
+            vec!["gb", "worker", "list", "--offline"],
+            vec!["gb", "worker", "launch-request", "list"],
         ] {
-            assert!(cli::Cli::try_parse_from(args).is_err());
+            assert!(cli::Cli::try_parse_from(&args).is_err(), "{args:?}");
         }
         for args in [
             vec!["gb", "start", "db"],
             vec!["gb", "local", "config", "validate"],
             vec!["gb", "local", "run", "validate", "card.toml", "--probe"],
             vec!["gb", "run", "export", "1", "--kind", "results"],
-            vec!["gb", "worker", "list", "--state", "all"],
-            vec!["gb", "worker", "list", "--offline"],
+            vec!["gb", "worker", "list", "--state", "offline"],
+            vec!["gb", "worker", "requests", "list"],
         ] {
-            cli::Cli::try_parse_from(args).unwrap();
+            cli::Cli::try_parse_from(&args).unwrap();
         }
-        let mut tree = cli::Cli::command();
-        let help = tree
-            .find_subcommand_mut("local")
-            .unwrap()
-            .render_help()
-            .to_string();
-        assert!(!help.contains("check-run") && !help.contains("check-config"));
-        let help = tree
-            .find_subcommand_mut("run")
-            .unwrap()
-            .find_subcommand_mut("task")
-            .unwrap()
-            .render_help()
-            .to_string();
-        assert!(!help.contains("inspect"));
     }
     #[test]
     fn launch_sources_are_explicit_and_do_not_mix_contracts() {

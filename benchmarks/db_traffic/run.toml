@@ -1,0 +1,28 @@
+# Synthetic workload for the traffic measurement: each evaluator sleeps 35 ms
+# per sample in batches of 20 (about 29 samples/s each) and fills 24 sparse
+# 64-bin histograms, so the queue carries realistic observable payloads.
+name = "db-traffic"
+target = { kind = "vector", components = { real = 0.5, imag = 0.0 } }
+sampler_requirements = { traffic_sampler = 1 }
+evaluator_requirements = { traffic_evaluator = 1 }
+
+[evaluator]
+kind = "unit"
+continuous_dims = 12
+value_coordinate = 0
+cpu_iterations_per_sample = 0
+timing = { per_sample_seconds = 0.035, overhead_seconds = 0.0 }
+observables = { histograms = 24, bins = 64, filled_bins_per_sample = 1, vary_weights = true, seed = 42 }
+
+[sampler_aggregator_runner_params.queue]
+fixed_batch_size = 20
+
+[[task_queue]]
+name = "training"
+kind = "sample"
+stop_condition = { max_samples = 100000000 }
+accumulator = { config = { kind = "gammaloop" } }
+[task_queue.sampler.config]
+kind = "naive_monte_carlo"
+seed = 1234
+training_window_samples = 5000

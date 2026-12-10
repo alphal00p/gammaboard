@@ -109,7 +109,7 @@ There are two separate transport boundaries. They carry different data and shoul
 
 ### Evaluator subprocess → evaluator worker: already compact in main
 
-The evaluator process API already negotiates compact binary output. The selected-output contract uses `gammaboard-evaluation-binary-v1`; the older observable-specific path uses `gammaboard-observables-binary-v1`.
+The evaluator process API already negotiates compact binary output. The selected-output contract uses `gammaboard-evaluation-binary-v3`.
 
 These formats send the immutable histogram schema once, followed by sparse numeric records for occupied bins. They preserve counts, correlated per-sample second moments, flow bins and signed zero. Values, optional point details and diagnostics are included according to the requested channels. JSON remains an available fallback.
 
@@ -123,7 +123,7 @@ This branch reuses the same sparse histogram representation and improves layout 
 
 No evaluator-process encoding name or process protocol version changes in this pass. The wire bytes for valid data remain compatible.
 
-See [process protocol](../process_api/protocol.md), [selected-output wire format](../src/evaluation/wire.rs), [shared sparse histogram codec](../src/evaluation/observable_wire.rs), and [Python encoder](../process_api/python/src/gammaboard_process/evaluation.py).
+See [process protocol](../process_api/protocol.md), [selected-output and sparse observable wire format](../src/evaluation/wire.rs), and [Python encoder](../process_api/python/src/gammaboard_process/evaluation.py).
 
 ### Evaluator worker → PostgreSQL → sampler: new compressed batch results
 
@@ -220,11 +220,9 @@ The regular training policy applies these caps around that controller:
 
 Packet ownership remains dynamic. Two rounds do not guarantee exactly two packets per worker. `max_batch_size` and the evaluation-time target can impose smaller packets, and the last packet can be partial.
 
-<a id="selecting-regular-or-guided-training-scheduling"></a>
-
 ### Selecting uniform or guided training scheduling
 
-`training_scheduling = "auto"` starts with uniform (formerly regular) packets.
+`training_scheduling = "auto"` starts with uniform packets.
 After the initial window, three consecutive complete windows must show both more than 10% excess
 work on the busiest worker and at least 5 ms of excess work over the worker
 average. The average must be at least twice the effective useful-work floor
@@ -260,7 +258,6 @@ the same payload layout and a no-prefetch meaning. All workers must use matching
 executables when guided packets are present.
 
 Run- or task-level `training_scheduling = "uniform"` or `"guided"` forces the policy.
-Existing `"regular"` inputs remain accepted and serialize as `"uniform"`.
 Inference and explicit fixed evaluator sizes bypass this selector.
 See [the selector](../src/runners/training_schedule.rs).
 
@@ -364,43 +361,22 @@ The branch therefore does not make model training concurrent with drawing from t
 
 These are useful diagnostics: active versus waiting insertion jobs, prefetched completed batches, pending accumulator batches, database pending/claimed counts, generation/feedback timings, and the last successful checkpoint. Together they distinguish model blocking from queue starvation, a slow evaluator tail, decoding backlog or publication overhead.
 
-## 12. Compatibility and consolidation tests
+## 12. Where the guarantees are tested
 
-| Format | Main | Branch |
-|---|---|---|
-| Database model | 8 | 14, through sequential migrations |
-| Queue accumulator payload | JSON | JSON remains readable; new results use `GBAC` v1 |
-| Sampler/checkpoint envelope | 6 | 6 |
-| Sampler/evaluator process protocol | `gammaboard-jsonrpc-v10` | unchanged |
-| Selected-output evaluation binary | `gammaboard-evaluation-binary-v1` | unchanged |
-| Legacy observable binary | `gammaboard-observables-binary-v1` | unchanged |
-| Evaluator input queue envelope | `GBQ` v4 | v4 for normal packets; v5 disables input prefetch on guided packets |
-
-This table records the training-pipeline consolidation revision. The later
-[FeynKit migration](gammaloop-observables.md) changes observable ownership,
-formats and fresh-install requirements; current versions are listed in
-[compatibility](compatibility.md).
-
-The consolidation keeps the implementation and its tests organized by their guarantees:
+Current format versions are listed in [compatibility](compatibility.md).
 
 | Coverage | Location |
 |---|---|
 | Queue refill, insertion concurrency/retry, hole handling and error-safe result handoff | [queue state-machine tests](../src/runners/queue/tests.rs) |
 | Feedback-before-merge, failed merges, checkpoint joins, live tuning and sampler-call boundaries | [sampler generation tests](../src/runners/sampler_generation_tests.rs) |
-| Result visibility, mixed legacy/compact rows, shared layouts, on-demand queue counts and rollback | [PostgreSQL pipeline regressions](../tests/pg_store_integration/pipeline.rs) |
-| Lossless payloads, old/new byte representations, layout-cache invalidation and strict compressed-frame bounds | [accumulator codec tests](../src/evaluation/accumulator_payload.rs) |
-| Sparse per-sample statistics, malformed frames, selected channels and optional data | [observable codec](../src/evaluation/observable_wire.rs) and [selected-output codec](../src/evaluation/wire.rs) |
-| Python layout reuse, duplicate titles, changed metadata and signed zero | [Python observable encoding tests](../process_api/python/tests/test_observable_encoding.py) |
+| Result visibility, shared layouts, prefetch past holes, on-demand queue counts and rollback | [PostgreSQL pipeline regressions](../tests/pg_store_integration/pipeline.rs) |
+| Lossless payloads, layout-cache invalidation and strict compressed-frame bounds | [accumulator codec tests](../src/evaluation/accumulator_payload.rs) |
+| Sparse per-sample statistics, malformed frames, selected channels and optional data | [evaluation wire codec](../src/evaluation/wire.rs) |
+| Python snapshots, layout changes and FeynKit moments | [Python observable encoding tests](../process_api/python/tests/test_observable_encoding.py) |
 | Rust/Python process interoperability, selected output and checkpoint notifications | [process API integration tests](../tests/process_api.rs) |
 | Worker loss, database failures, periodic checkpoints and exact replay/accounting | [seeded recovery workflows](../tests/e2e/recovery.rs) |
 
-The public queue result accessor is retained as a thin wrapper around the normal error-safe tick, rather than maintaining another result-handoff implementation. Queue unit tests and the PostgreSQL pipeline regressions now live in dedicated modules; their behavioral assertions remain in place.
-
-The new malformed-frame regression first reproduced an accepted truncated zlib trailer, then passed with strict stream-end validation. The Python regression verifies both data round trips and that unchanged layouts are not deep-copied again. Historical benchmark instrumentation and fixed-worker routing remain in their separate artifacts, not in production or ordinary correctness tests.
-
-The [current validation record](validation/2026-12-06-branch-consolidation.md)
-records the CI rerun. Earlier results retain their dates and exact inputs in the
-[benchmark archive](benchmarks/README.md).
+The public queue result accessor is a thin wrapper around the normal error-safe tick rather than a second result-handoff implementation.
 
 ## 13. What the performance evidence establishes
 
@@ -418,8 +394,8 @@ Process-evaluator transport and process-sampler training are also distinct paths
 Codec correctness does not establish a particular end-to-end compression speedup.
 
 Use the [consolidated suite](../benchmarks/synthetic/README.md#consolidated-fixed-work-comparison)
-for new measurements and the [benchmark index](benchmarks/README.md) for the initial
-run-82 investigation, counter removal and rejected scheduling experiments. Task
+for new measurements; [the baseline](baseline.md) lists what is measured on the
+current build and what is carried over from earlier ones. Task
 performance storage and campaign loading have their own
 [dashboard comparisons](../benchmarks/dashboard/README.md); those are request and
 controller measurements, not sampler/evaluator throughput results.

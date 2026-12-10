@@ -55,7 +55,6 @@ enum Command {
     Start(local::StartArgs),
     Restart(gammaboard_client::cli::StartupOptions),
     Db(db::DbArgs),
-    #[command(alias = "worker")]
     Node {
         #[command(subcommand)]
         command: NodeCommand,

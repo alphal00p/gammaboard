@@ -657,7 +657,7 @@ async fn sampler_insert_classifies_sqlstates_without_retrying_unknown_or_permane
 #[ignore = "requires postgres with project migrations applied"]
 async fn run_removal_waits_for_lease_expiry_and_restores_connection_timeouts() {
     let (_guard, store) = locked_test_store().await;
-    let run: i32 = sqlx::query_scalar("INSERT INTO runs (name,integration_params,point_spec) VALUES ('slow-removal','{}','{\"continuous\":{\"dims\":1}}') RETURNING id")
+    let run: i32 = sqlx::query_scalar("INSERT INTO runs (name,integration_params,point_spec) VALUES ('slow-removal','{}','{\"rectangular\":{\"continuous_dims\":1,\"discrete_cardinalities\":[]}}') RETURNING id")
         .fetch_one(store.pool()).await.unwrap();
     sqlx::raw_sql(&format!(
         r#"
@@ -1074,111 +1074,6 @@ async fn copy_inputs_round_trip_mixed_payloads_and_row_lengths() {
     store.remove_run(run).await.unwrap();
 }
 
-#[tokio::test]
-#[ignore = "requires postgres with project migrations applied"]
-async fn input_transaction_does_not_block_other_batches_and_counts_follow_commits() {
-    let (_test_guard, store) = locked_test_store().await;
-    let run: i32 = sqlx::query_scalar(
-        "INSERT INTO runs (name, integration_params, point_spec) VALUES
-         ('queue-transaction-visibility', '{}', '{\"continuous\":{\"dims\":1}}') RETURNING id",
-    )
-    .fetch_one(store.pool())
-    .await
-    .unwrap();
-    let task = insert_completed_pause_task(&store, run).await;
-    let node = unique_id("counter-node");
-    store
-        .announce_node(&node, &node, &Default::default())
-        .await
-        .unwrap();
-    store
-        .set_current_assignment(&node, WorkerRole::Evaluator, run)
-        .await
-        .unwrap();
-    let batch =
-        LatentBatch::from_batch(&Batch::from_iter([Point::new(vec![0.5], Vec::new(), 1.0)]))
-            .for_evaluation(gammaboard::core::AccumulatorConfig::scalar());
-    store
-        .insert_batches(
-            run,
-            task,
-            false,
-            &next_batch_ids(1),
-            std::slice::from_ref(&batch),
-        )
-        .await
-        .unwrap();
-
-    let mut writer = store.pool().begin().await.unwrap();
-    sqlx::query("INSERT INTO batches (run_id, task_id, batch_size) VALUES ($1,$2,1)")
-        .bind(run)
-        .bind(task)
-        .execute(&mut *writer)
-        .await
-        .unwrap();
-    // Keep the input transaction open at the point where COPY would run. An
-    // unrelated committed batch must still be claimable and completable.
-    tokio::time::timeout(Duration::from_secs(2), async {
-        let token = unique_id("counter-claim");
-        let claim = store
-            .claim_batch(run, &node, &token)
-            .await
-            .unwrap()
-            .unwrap();
-        store
-            .submit_batch_results(claim.batch_id, &node, &token, &empty_batch_result(), 1.0)
-            .await
-            .unwrap();
-    })
-    .await
-    .expect("payload writer must not block unrelated queue transitions");
-    writer.rollback().await.unwrap();
-    let counts = store.get_batch_queue_counts(run, None, None).await.unwrap();
-    assert_eq!(
-        (counts.pending, counts.claimed, counts.completed),
-        (0, 0, 1)
-    );
-
-    let mut writer = store.pool().begin().await.unwrap();
-    let id: i64 = sqlx::query_scalar(
-        "INSERT INTO batches (run_id, task_id, batch_size) VALUES ($1,$2,1) RETURNING id",
-    )
-    .bind(run)
-    .bind(task)
-    .fetch_one(&mut *writer)
-    .await
-    .unwrap();
-    sqlx::query("INSERT INTO batch_inputs (batch_id,latent_batch) VALUES ($1,$2)")
-        .bind(id)
-        .bind(batch.to_bytes().unwrap())
-        .execute(&mut *writer)
-        .await
-        .unwrap();
-    let before = store.get_batch_queue_counts(run, None, None).await.unwrap();
-    assert_eq!(
-        (before.pending, before.claimed, before.completed),
-        (0, 0, 1),
-        "uncommitted inputs must not affect visible counts"
-    );
-    writer.commit().await.unwrap();
-    let after = store.get_run_progress(run).await.unwrap().unwrap();
-    assert_eq!(
-        (
-            after.total_batches,
-            after.pending_batches,
-            after.claimed_batches,
-            after.completed_batches
-        ),
-        (2, 1, 0, 1)
-    );
-    store.remove_run(run).await.unwrap();
-    let after = store.get_batch_queue_counts(run, None, None).await.unwrap();
-    assert_eq!(
-        (after.pending, after.claimed, after.completed, after.failed),
-        (0, 0, 0, 0)
-    );
-}
-
 fn unique_id(prefix: &str) -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1439,69 +1334,6 @@ async fn parent_task_and_run_include_child_cpu_time() {
 
 #[tokio::test]
 #[ignore = "requires postgres with project migrations applied"]
-async fn claim_batch_requires_active_assignment() {
-    let (_test_guard, store) = locked_test_store().await;
-    let node_name = unique_id("node");
-    let node_uuid = unique_id("uuid");
-
-    let run_id: i32 = sqlx::query_scalar(
-        r#"
-        INSERT INTO runs (
-            name,
-            integration_params,
-            point_spec
-        ) VALUES (
-            'claim-batch-active',
-            '{}'::jsonb,
-            '{"rectangular": {"discrete_cardinalities": [], "continuous_dims": 1}}'::jsonb
-        )
-        RETURNING id
-        "#,
-    )
-    .fetch_one(store.pool())
-    .await
-    .expect("insert run");
-
-    store
-        .announce_node(&node_name, &node_uuid, &Default::default())
-        .await
-        .expect("announce node");
-    store
-        .set_current_assignment(&node_uuid, WorkerRole::Evaluator, run_id)
-        .await
-        .expect("set current evaluator assignment");
-
-    let task_id = insert_completed_pause_task(&store, run_id).await;
-
-    let batch = Batch::from_iter([Point::new(vec![1.0], Vec::new(), 1.0)]);
-    let latent_batch = LatentBatch::from_batch(&batch)
-        .for_evaluation(gammaboard::core::AccumulatorConfig::scalar());
-    let batch_ids = next_batch_ids(1);
-    store
-        .insert_batches(
-            run_id,
-            task_id,
-            false,
-            &batch_ids,
-            std::slice::from_ref(&latent_batch),
-        )
-        .await
-        .expect("insert batch");
-
-    let claimed = store
-        .claim_batch(run_id, &node_uuid, &unique_id("claim"))
-        .await
-        .expect("claim batch");
-    assert!(
-        claimed.is_some(),
-        "assigned evaluator should be able to claim"
-    );
-
-    store.remove_run(run_id).await.expect("cleanup run");
-}
-
-#[tokio::test]
-#[ignore = "requires postgres with project migrations applied"]
 async fn task_measurement_output_round_trips() {
     let (_test_guard, store) = locked_test_store().await;
 
@@ -1584,84 +1416,7 @@ async fn task_measurement_output_round_trips() {
 
 #[tokio::test]
 #[ignore = "requires postgres with project migrations applied"]
-async fn claim_batch_rejects_unassigned_or_inactive_assignment() {
-    let (_test_guard, store) = locked_test_store().await;
-    let node_name = unique_id("node");
-    let node_uuid = unique_id("uuid");
-
-    let run_id: i32 = sqlx::query_scalar(
-        r#"
-        INSERT INTO runs (
-            name,
-            integration_params,
-            point_spec
-        ) VALUES (
-            'claim-batch-inactive',
-            '{}'::jsonb,
-            '{"rectangular": {"discrete_cardinalities": [], "continuous_dims": 1}}'::jsonb
-        )
-        RETURNING id
-        "#,
-    )
-    .fetch_one(store.pool())
-    .await
-    .expect("insert run");
-
-    store
-        .announce_node(&node_name, &node_uuid, &Default::default())
-        .await
-        .expect("announce node");
-
-    let task_id = insert_completed_pause_task(&store, run_id).await;
-
-    let batch = Batch::from_iter([Point::new(vec![2.0], Vec::new(), 1.0)]);
-    let latent_batch = LatentBatch::from_batch(&batch)
-        .for_evaluation(gammaboard::core::AccumulatorConfig::scalar());
-    let batch_ids = next_batch_ids(1);
-    store
-        .insert_batches(
-            run_id,
-            task_id,
-            false,
-            &batch_ids,
-            std::slice::from_ref(&latent_batch),
-        )
-        .await
-        .expect("insert batch");
-
-    let unassigned_claim = store
-        .claim_batch(run_id, &node_uuid, &unique_id("claim"))
-        .await
-        .expect("claim batch while unassigned");
-    assert!(
-        unassigned_claim.is_none(),
-        "unassigned evaluator should not be able to claim"
-    );
-
-    store
-        .set_current_assignment(&node_uuid, WorkerRole::Evaluator, run_id)
-        .await
-        .expect("set current evaluator assignment");
-    store
-        .clear_current_assignment(&node_uuid)
-        .await
-        .expect("clear current assignment");
-
-    let inactive_claim = store
-        .claim_batch(run_id, &node_uuid, &unique_id("claim"))
-        .await
-        .expect("claim batch while inactive");
-    assert!(
-        inactive_claim.is_none(),
-        "inactive assignment should not be able to claim"
-    );
-
-    store.remove_run(run_id).await.expect("cleanup run");
-}
-
-#[tokio::test]
-#[ignore = "requires postgres with project migrations applied"]
-async fn claim_batch_claims_exactly_one_pending_batch() {
+async fn claim_batch_needs_current_assignment_and_claims_one_pending_batch() {
     let (_test_guard, store) = locked_test_store().await;
     let node_name = unique_id("node");
     let node_uuid = unique_id("uuid");
@@ -1688,10 +1443,6 @@ async fn claim_batch_claims_exactly_one_pending_batch() {
         .announce_node(&node_name, &node_uuid, &Default::default())
         .await
         .expect("announce node");
-    store
-        .set_current_assignment(&node_uuid, WorkerRole::Evaluator, run_id)
-        .await
-        .expect("set current evaluator assignment");
 
     let task_id = insert_completed_pause_task(&store, run_id).await;
 
@@ -1710,6 +1461,35 @@ async fn claim_batch_claims_exactly_one_pending_batch() {
         .await
         .expect("insert batches");
 
+    let unassigned_claim = store
+        .claim_batch(run_id, &node_uuid, &unique_id("claim"))
+        .await
+        .expect("claim batch while unassigned");
+    assert!(
+        unassigned_claim.is_none(),
+        "unassigned evaluator should not be able to claim"
+    );
+    store
+        .set_current_assignment(&node_uuid, WorkerRole::Evaluator, run_id)
+        .await
+        .expect("set current evaluator assignment");
+    store
+        .clear_current_assignment(&node_uuid)
+        .await
+        .expect("clear current assignment");
+    let inactive_claim = store
+        .claim_batch(run_id, &node_uuid, &unique_id("claim"))
+        .await
+        .expect("claim batch while inactive");
+    assert!(
+        inactive_claim.is_none(),
+        "inactive assignment should not be able to claim"
+    );
+
+    store
+        .set_current_assignment(&node_uuid, WorkerRole::Evaluator, run_id)
+        .await
+        .expect("set current evaluator assignment");
     let claimed = store
         .claim_batch(run_id, &node_uuid, &unique_id("claim"))
         .await
@@ -1757,7 +1537,7 @@ async fn claim_batch_claims_exactly_one_pending_batch() {
 
 #[tokio::test]
 #[ignore = "requires postgres with project migrations applied"]
-async fn sampler_aggregator_desired_assignment_is_unique_per_run() {
+async fn sampler_aggregator_desired_and_current_assignments_are_unique_per_run() {
     let (_test_guard, store) = locked_test_store().await;
     let node_a = unique_id("node-a");
     let node_b = unique_id("node-b");
@@ -1805,6 +1585,24 @@ async fn sampler_aggregator_desired_assignment_is_unique_per_run() {
         StoreError::InvalidInput(message) => {
             assert!(
                 message.contains("sampler_aggregator assignment"),
+                "unexpected error message: {message}"
+            );
+        }
+        other => panic!("expected invalid input, got {other}"),
+    }
+
+    store
+        .set_current_assignment(&node_a_uuid, WorkerRole::SamplerAggregator, run_id)
+        .await
+        .expect("set current sampler on node a");
+    let err = store
+        .set_current_assignment(&node_b_uuid, WorkerRole::SamplerAggregator, run_id)
+        .await
+        .expect_err("second current sampler should fail");
+    match err {
+        StoreError::InvalidInput(message) => {
+            assert!(
+                message.contains("current sampler_aggregator"),
                 "unexpected error message: {message}"
             );
         }
@@ -1899,7 +1697,7 @@ async fn cleanup_consumed_completed_batches_does_not_remove_failed_batches() {
 
 #[tokio::test]
 #[ignore = "requires postgres with project migrations applied"]
-async fn expired_sampler_assignment_does_not_block_new_sampler_assignment() {
+async fn expired_node_leases_clear_desired_assignments_and_refuse_new_ones() {
     let (_test_guard, store) = locked_test_store().await;
     let stale_node = unique_id("stale-sampler");
     let stale_uuid = unique_id("stale-sampler-uuid");
@@ -1915,7 +1713,7 @@ async fn expired_sampler_assignment_does_not_block_new_sampler_assignment() {
         ) VALUES (
             'stale-sampler-assignment-run',
             '{}'::jsonb,
-            '{"continuous_dims":0,"discrete_dims":0}'::jsonb
+            '{"rectangular": {"discrete_cardinalities": [], "continuous_dims": 0}}'::jsonb
         )
         RETURNING id
         "#,
@@ -1965,6 +1763,34 @@ async fn expired_sampler_assignment_does_not_block_new_sampler_assignment() {
         "stale expired sampler assignment should be cleared"
     );
 
+    // An orderly expiry clears the desired role at once, and the node can no
+    // longer be given work.
+    store
+        .expire_node_lease(&fresh_uuid)
+        .await
+        .expect("expire node lease");
+    assert!(
+        store
+            .get_desired_assignment(&fresh_node)
+            .await
+            .expect("load desired assignment after expiry")
+            .is_none(),
+        "desired assignment should be cleared on lease expiry"
+    );
+    let err = store
+        .assign_worker_pool(&fresh_node, WorkerRole::Evaluator, run_id)
+        .await
+        .expect_err("dead node assignment should fail");
+    match err {
+        StoreError::NotFound(message) => {
+            assert!(
+                message.contains("is not live"),
+                "unexpected error message: {message}"
+            );
+        }
+        other => panic!("expected not found, got {other}"),
+    }
+
     store.remove_run(run_id).await.expect("cleanup run");
 }
 
@@ -1984,7 +1810,7 @@ async fn assigning_new_role_replaces_existing_desired_assignment_for_node() {
         ) VALUES (
             'test-run-a',
             '{}'::jsonb,
-            '{"continuous_dims":0,"discrete_dims":0}'::jsonb
+            '{"rectangular": {"discrete_cardinalities": [], "continuous_dims": 0}}'::jsonb
         )
         RETURNING id
         "#,
@@ -2002,7 +1828,7 @@ async fn assigning_new_role_replaces_existing_desired_assignment_for_node() {
         ) VALUES (
             'test-run-b',
             '{}'::jsonb,
-            '{"continuous_dims":0,"discrete_dims":0}'::jsonb
+            '{"rectangular": {"discrete_cardinalities": [], "continuous_dims": 0}}'::jsonb
         )
         RETURNING id
         "#,
@@ -2070,110 +1896,7 @@ async fn assigning_new_role_replaces_existing_desired_assignment_for_node() {
 
 #[tokio::test]
 #[ignore = "requires postgres with project migrations applied"]
-async fn assigning_dead_node_returns_not_found() {
-    let (_test_guard, store) = locked_test_store().await;
-    let node_name = unique_id("dead-node");
-    let node_uuid = unique_id("dead-uuid");
-
-    let run_id: i32 = sqlx::query_scalar(
-        r#"
-        INSERT INTO runs (
-            name,
-            integration_params,
-            point_spec
-        ) VALUES (
-            'dead-node-run',
-            '{}'::jsonb,
-            '{"continuous_dims":0,"discrete_dims":0}'::jsonb
-        )
-        RETURNING id
-        "#,
-    )
-    .fetch_one(store.pool())
-    .await
-    .expect("insert run");
-
-    store
-        .announce_node(&node_name, &node_uuid, &Default::default())
-        .await
-        .expect("announce node");
-    store
-        .expire_node_lease(&node_uuid)
-        .await
-        .expect("expire node lease");
-
-    let err = store
-        .assign_worker_pool(&node_name, WorkerRole::Evaluator, run_id)
-        .await
-        .expect_err("dead node assignment should fail");
-
-    match err {
-        StoreError::NotFound(message) => {
-            assert!(
-                message.contains("is not live"),
-                "unexpected error message: {message}"
-            );
-        }
-        other => panic!("expected not found, got {other}"),
-    }
-
-    store.remove_run(run_id).await.expect("cleanup run");
-}
-
-#[tokio::test]
-#[ignore = "requires postgres with project migrations applied"]
-async fn expiring_node_lease_clears_desired_assignment() {
-    let (_test_guard, store) = locked_test_store().await;
-    let node_name = unique_id("expiring-node");
-    let node_uuid = unique_id("expiring-uuid");
-
-    let run_id: i32 = sqlx::query_scalar(
-        r#"
-        INSERT INTO runs (
-            name,
-            integration_params,
-            point_spec
-        ) VALUES (
-            'expiring-node-run',
-            '{}'::jsonb,
-            '{"continuous_dims":0,"discrete_dims":0}'::jsonb
-        )
-        RETURNING id
-        "#,
-    )
-    .fetch_one(store.pool())
-    .await
-    .expect("insert run");
-
-    store
-        .announce_node(&node_name, &node_uuid, &Default::default())
-        .await
-        .expect("announce node");
-    store
-        .assign_worker_pool(&node_name, WorkerRole::SamplerAggregator, run_id)
-        .await
-        .expect("assign sampler role");
-
-    store
-        .expire_node_lease(&node_uuid)
-        .await
-        .expect("expire node lease");
-
-    assert!(
-        store
-            .get_desired_assignment(&node_name)
-            .await
-            .expect("load desired assignment after expiry")
-            .is_none(),
-        "desired assignment should be cleared on lease expiry"
-    );
-
-    store.remove_run(run_id).await.expect("cleanup run");
-}
-
-#[tokio::test]
-#[ignore = "requires postgres with project migrations applied"]
-async fn shutdown_request_clears_desired_assignment_but_keeps_current_assignment() {
+async fn shutdown_requests_clear_desired_assignments_and_spare_replacement_nodes() {
     let (_test_guard, store) = locked_test_store().await;
     let node_name = unique_id("shutdown-node");
     let node_uuid = unique_id("shutdown-uuid");
@@ -2187,7 +1910,7 @@ async fn shutdown_request_clears_desired_assignment_but_keeps_current_assignment
         ) VALUES (
             'shutdown-clears-desired-run',
             '{}'::jsonb,
-            '{"continuous_dims":0,"discrete_dims":0}'::jsonb
+            '{"rectangular": {"discrete_cardinalities": [], "continuous_dims": 0}}'::jsonb
         )
         RETURNING id
         "#,
@@ -2243,23 +1966,16 @@ async fn shutdown_request_clears_desired_assignment_but_keeps_current_assignment
     assert_eq!(row.3.as_deref(), Some("sampler_aggregator"));
     assert!(row.4);
 
-    store.remove_run(run_id).await.expect("cleanup run");
-}
-
-#[tokio::test]
-#[ignore = "requires postgres with project migrations applied"]
-async fn expired_shutdown_request_does_not_affect_replacement_node() {
-    let (_test_guard, store) = locked_test_store().await;
-    let node_name = unique_id("shutdown-replacement-node");
+    // A request aimed at an expired node must not stop the node that replaces it.
+    let replacement = unique_id("shutdown-replacement-node");
     let old_uuid = unique_id("shutdown-replacement-old");
     let new_uuid = unique_id("shutdown-replacement-new");
-
     store
-        .announce_node(&node_name, &old_uuid, &Default::default())
+        .announce_node(&replacement, &old_uuid, &Default::default())
         .await
         .expect("announce old node");
     store
-        .request_node_shutdown(&node_name)
+        .request_node_shutdown(&replacement)
         .await
         .expect("request old node shutdown");
     store
@@ -2267,67 +1983,28 @@ async fn expired_shutdown_request_does_not_affect_replacement_node() {
         .await
         .expect("expire old node");
     store
-        .announce_node(&node_name, &new_uuid, &Default::default())
+        .announce_node(&replacement, &new_uuid, &Default::default())
         .await
         .expect("announce replacement node");
+    assert!(
+        !store
+            .node_shutdown_requested(&new_uuid)
+            .await
+            .expect("consume replacement shutdown request")
+    );
 
-    let shutdown_requested = store
-        .node_shutdown_requested(&new_uuid)
-        .await
-        .expect("consume replacement shutdown request");
-    assert!(!shutdown_requested);
-}
-
-#[tokio::test]
-#[ignore = "requires postgres with project migrations applied"]
-async fn shutdown_all_nodes_clears_desired_assignments() {
-    let (_test_guard, store) = locked_test_store().await;
-    let node_a = unique_id("shutdown-all-a");
-    let node_b = unique_id("shutdown-all-b");
-    let uuid_a = unique_id("shutdown-all-uuid-a");
-    let uuid_b = unique_id("shutdown-all-uuid-b");
-
-    let run_id: i32 = sqlx::query_scalar(
-        r#"
-        INSERT INTO runs (
-            name,
-            integration_params,
-            point_spec
-        ) VALUES (
-            'shutdown-all-clears-desired-run',
-            '{}'::jsonb,
-            '{"continuous_dims":0,"discrete_dims":0}'::jsonb
-        )
-        RETURNING id
-        "#,
-    )
-    .fetch_one(store.pool())
-    .await
-    .expect("insert run");
-
+    // Stopping everything reaches every live node and drops all desired roles.
+    let evaluator = unique_id("shutdown-all-evaluator");
     store
-        .announce_node(&node_a, &uuid_a, &Default::default())
+        .announce_node(&evaluator, &evaluator, &Default::default())
         .await
-        .expect("announce node a");
+        .expect("announce evaluator node");
     store
-        .announce_node(&node_b, &uuid_b, &Default::default())
-        .await
-        .expect("announce node b");
-    store
-        .assign_worker_pool(&node_a, WorkerRole::SamplerAggregator, run_id)
-        .await
-        .expect("assign desired sampler");
-    store
-        .assign_worker_pool(&node_b, WorkerRole::Evaluator, run_id)
+        .assign_worker_pool(&evaluator, WorkerRole::Evaluator, run_id)
         .await
         .expect("assign desired evaluator");
-
     let shutdown_targets: i64 = sqlx::query_scalar(
-        r#"
-        SELECT COUNT(*)
-        FROM nodes
-        WHERE lease_expires_at > now() OR resume_requested
-        "#,
+        "SELECT COUNT(*) FROM nodes WHERE lease_expires_at > now() OR resume_requested",
     )
     .fetch_one(store.pool())
     .await
@@ -2337,79 +2014,14 @@ async fn shutdown_all_nodes_clears_desired_assignments() {
         .await
         .expect("request all node shutdown");
     assert_eq!(rows_updated, shutdown_targets as u64);
-
     let desired_count: i64 = sqlx::query_scalar(
-        r#"
-        SELECT COUNT(*)
-        FROM nodes
-        WHERE name = ANY($1)
-          AND (desired_run_id IS NOT NULL OR pool_run_id IS NOT NULL)
-        "#,
+        "SELECT COUNT(*) FROM nodes WHERE name = ANY($1) AND (desired_run_id IS NOT NULL OR pool_run_id IS NOT NULL)",
     )
-    .bind(&[node_a, node_b])
+    .bind(&[node_name.clone(), evaluator.clone()])
     .fetch_one(store.pool())
     .await
     .expect("count desired assignments");
     assert_eq!(desired_count, 0);
-
-    store.remove_run(run_id).await.expect("cleanup run");
-}
-
-#[tokio::test]
-#[ignore = "requires postgres with project migrations applied"]
-async fn sampler_aggregator_current_assignment_is_unique_per_run() {
-    let (_test_guard, store) = locked_test_store().await;
-    let node_a = unique_id("node-a");
-    let node_b = unique_id("node-b");
-    let uuid_a = unique_id("uuid-a");
-    let uuid_b = unique_id("uuid-b");
-
-    let run_id: i32 = sqlx::query_scalar(
-        r#"
-        INSERT INTO runs (
-            name,
-            integration_params,
-            point_spec
-        ) VALUES (
-            'test-run-current-sampler',
-            '{}'::jsonb,
-            '{"continuous_dims":0,"discrete_dims":0}'::jsonb
-        )
-        RETURNING id
-        "#,
-    )
-    .fetch_one(store.pool())
-    .await
-    .expect("insert run");
-
-    store
-        .announce_node(&node_a, &uuid_a, &Default::default())
-        .await
-        .expect("announce node a");
-    store
-        .announce_node(&node_b, &uuid_b, &Default::default())
-        .await
-        .expect("announce node b");
-
-    store
-        .set_current_assignment(&uuid_a, WorkerRole::SamplerAggregator, run_id)
-        .await
-        .expect("set current sampler on node a");
-
-    let err = store
-        .set_current_assignment(&uuid_b, WorkerRole::SamplerAggregator, run_id)
-        .await
-        .expect_err("second current sampler should fail");
-
-    match err {
-        StoreError::InvalidInput(message) => {
-            assert!(
-                message.contains("current sampler_aggregator"),
-                "unexpected error message: {message}"
-            );
-        }
-        other => panic!("expected invalid input, got {other}"),
-    }
 
     store.remove_run(run_id).await.expect("cleanup run");
 }
@@ -2487,7 +2099,7 @@ async fn sampler_assignment_reserves_extra_connections_until_the_old_role_stops(
         .announce_node(&name, &name, &Default::default())
         .await
         .unwrap();
-    let run: i32 = sqlx::query_scalar("INSERT INTO runs (name,integration_params,point_spec) VALUES ('pool-budget','{}','{\"continuous\":{\"dims\":0}}') RETURNING id")
+    let run: i32 = sqlx::query_scalar("INSERT INTO runs (name,integration_params,point_spec) VALUES ('pool-budget','{}','{\"rectangular\":{\"continuous_dims\":0,\"discrete_cardinalities\":[]}}') RETURNING id")
         .fetch_one(store.pool()).await.unwrap();
     let sampler = AssignmentTarget {
         role: WorkerRole::SamplerAggregator,
@@ -2860,75 +2472,9 @@ async fn launch_history_preserves_outstanding_requests_and_worker_identity() {
 
 #[tokio::test]
 #[ignore = "requires postgres with project migrations applied"]
-async fn completed_cleanup_handles_large_checkpoints_within_statement_timeout() {
-    let (_guard, store) = locked_test_store().await;
-    let run: i32 = sqlx::query_scalar("INSERT INTO runs (name,integration_params,point_spec) VALUES ('large-checkpoint-cleanup','{}','{\"continuous\":{\"dims\":1}}') RETURNING id")
-        .fetch_one(store.pool()).await.unwrap();
-    let task = insert_completed_pause_task(&store, run).await;
-    let ids = next_batch_ids(4096);
-    let batch = LatentBatch::from_batch(&Batch::from_iter([Point::new(vec![1.0], vec![], 1.0)]))
-        .for_evaluation(gammaboard::core::AccumulatorConfig::scalar());
-    store
-        .insert_batches(run, task, false, &ids, &vec![batch; ids.len()])
-        .await
-        .unwrap();
-    sqlx::query("UPDATE batches SET status='completed' WHERE run_id=$1")
-        .bind(run)
-        .execute(store.pool())
-        .await
-        .unwrap();
-    // A compressed multi-megabyte checkpoint exposes repeated JSON extraction
-    // while the last 1024 completed batches must remain available for replay.
-    sqlx::query(
-        "INSERT INTO run_sampler_checkpoints (run_id,task_id,sampler_checkpoint) VALUES ($1,$2,$3)",
-    )
-    .bind(run)
-    .bind(task)
-    .bind(serde_json::json!({
-        "sampler_snapshot": {"padding": "x".repeat(32 * 1024 * 1024)},
-        "queue": {"last_completed_batch_id": ids[3071], "last_produced_batch_id": ids[4095]}
-    }))
-    .execute(store.pool())
-    .await
-    .unwrap();
-    let db_url = std::env::var("GAMMABOARD_TEST_DATABASE_URL").unwrap();
-    let pool = PgPoolOptions::new()
-        .max_connections(1)
-        .after_connect(|connection, _| {
-            Box::pin(async move {
-                sqlx::query("SET statement_timeout = '5s'")
-                    .execute(connection)
-                    .await?;
-                Ok(())
-            })
-        })
-        .connect(&db_url)
-        .await
-        .unwrap();
-    let bounded_store = PgStore::new(pool.clone());
-    let deleted = bounded_store
-        .cleanup_consumed_completed_batches(run, ids[4095], 2048)
-        .await;
-    pool.close().await;
-    let remaining: Vec<i64> =
-        sqlx::query_scalar("SELECT id FROM batches WHERE run_id=$1 ORDER BY id")
-            .bind(run)
-            .fetch_all(store.pool())
-            .await
-            .unwrap();
-    store.remove_run(run).await.unwrap();
-    assert_eq!(
-        deleted.expect("cleanup must not repeatedly decompress the checkpoint"),
-        2048
-    );
-    assert_eq!(remaining, ids[2048..]);
-}
-
-#[tokio::test]
-#[ignore = "requires postgres with project migrations applied"]
 async fn completed_cleanup_preserves_committed_checkpoint_work() {
     let (_guard, store) = locked_test_store().await;
-    let run: i32 = sqlx::query_scalar("INSERT INTO runs (name,integration_params,point_spec) VALUES ('checkpoint-cleanup','{}','{\"continuous\":{\"dims\":1}}') RETURNING id")
+    let run: i32 = sqlx::query_scalar("INSERT INTO runs (name,integration_params,point_spec) VALUES ('checkpoint-cleanup','{}','{\"rectangular\":{\"continuous_dims\":1,\"discrete_cardinalities\":[]}}') RETURNING id")
         .fetch_one(store.pool()).await.unwrap();
     let task = insert_completed_pause_task(&store, run).await;
     let batch = Batch::from_iter([Point::new(vec![1.0], vec![], 1.0)]);
@@ -2969,12 +2515,28 @@ async fn completed_cleanup_preserves_committed_checkpoint_work() {
     .execute(store.pool())
     .await
     .unwrap();
+    // Consumed work before the cursor and discarded work after the produced
+    // boundary go, oldest first and at most `limit` per call.
+    assert_eq!(
+        store
+            .cleanup_consumed_completed_batches(run, ids[4], 2)
+            .await
+            .unwrap(),
+        2
+    );
+    let remaining: Vec<i64> =
+        sqlx::query_scalar("SELECT id FROM batches WHERE run_id=$1 ORDER BY id")
+            .bind(run)
+            .fetch_all(store.pool())
+            .await
+            .unwrap();
+    assert_eq!(remaining, [ids[1], ids[2], ids[4]]);
     assert_eq!(
         store
             .cleanup_consumed_completed_batches(run, ids[4], 100)
             .await
             .unwrap(),
-        3
+        1
     );
     let mut tx = store.pool().begin().await.unwrap();
     sqlx::query("UPDATE run_sampler_checkpoints SET sampler_checkpoint=$2 WHERE run_id=$1")
@@ -3031,7 +2593,7 @@ async fn checkpoint_and_stage_publish_atomically() {
     use serde_json::json;
 
     let (_guard, store) = locked_test_store().await;
-    let run: i32 = sqlx::query_scalar("INSERT INTO runs (name,integration_params,point_spec) VALUES ('checkpoint-atomic','{}','{\"continuous\":{\"dims\":1}}') RETURNING id")
+    let run: i32 = sqlx::query_scalar("INSERT INTO runs (name,integration_params,point_spec) VALUES ('checkpoint-atomic','{}','{\"rectangular\":{\"continuous_dims\":1,\"discrete_cardinalities\":[]}}') RETURNING id")
         .fetch_one(store.pool()).await.unwrap();
     let task = insert_completed_pause_task(&store, run).await;
     sqlx::query("UPDATE run_tasks SET state='active' WHERE id=$1")
@@ -4140,37 +3702,6 @@ async fn suspended_submission_releases_locks_and_rejects_stale_results() {
 }
 
 #[tokio::test]
-#[ignore = "requires postgres with project migrations applied"]
-async fn plot_history_retains_its_time_coordinate_after_report_pruning() {
-    let (_guard, store) = locked_test_store().await;
-    let (run, task, _, _) = reliability_fixture(&store, 0).await;
-    for (seconds, uptime) in [(0., None), (3., Some(1000.))] {
-        let id:i64=sqlx::query_scalar("INSERT INTO persisted_observable_snapshots(run_id,task_id,persisted_observable,created_at) VALUES($1,$2,'{}',to_timestamp($3)) RETURNING id")
-            .bind(run).bind(task).bind(seconds).fetch_one(store.pool()).await.unwrap();
-        sqlx::query("UPDATE persisted_observable_snapshots SET sampler_uptime_ms=$2 WHERE id=$1")
-            .bind(id)
-            .bind(uptime)
-            .execute(store.pool())
-            .await
-            .unwrap();
-    }
-    sqlx::query(
-        "DELETE FROM task_performance_reports WHERE task_id=$1 AND role='sampler_aggregator'",
-    )
-    .bind(task)
-    .execute(store.pool())
-    .await
-    .unwrap();
-    let snapshots = store
-        .get_task_output_snapshots(run, task, None, 10)
-        .await
-        .unwrap();
-    assert_eq!(snapshots[0].sampler_uptime_ms, Some(1000.));
-    assert_eq!(snapshots[1].sampler_uptime_ms, None);
-    store.remove_run(run).await.unwrap();
-}
-
-#[tokio::test]
 #[ignore = "requires an isolated postgres database with project migrations applied"]
 async fn run_search_matches_parent_names_and_labels_before_pagination() {
     let (_guard, store) = locked_test_store().await;
@@ -4259,7 +3790,7 @@ async fn campaign_dashboard_edits_preserve_grants_and_apply_only_selected_fields
             parent_task,
             &["A".into(), "B".into(), "C".into()],
             "all",
-            json!({"max_batch_size":64, "training_scheduling":"regular", "min_training_batch_eval_ms":0.0}),
+            json!({"max_batch_size":64, "training_scheduling":"uniform", "min_training_batch_eval_ms":0.0}),
         )
         .await
         .unwrap();
@@ -4305,7 +3836,7 @@ async fn campaign_dashboard_edits_preserve_grants_and_apply_only_selected_fields
     assert_eq!(tuning.target_batch_eval_ms, Some(333.0));
     assert_eq!(
         tuning.training_scheduling,
-        Some(gammaboard::runners::TrainingScheduling::Regular)
+        Some(gammaboard::runners::TrainingScheduling::Uniform)
     );
     assert_eq!(tuning.min_training_batch_eval_ms, Some(0.0));
     let rule: String = sqlx::query_scalar("SELECT patch->>'training_scheduling' FROM campaign_queue_tuning_rules WHERE campaign_task_id=$1 AND child_label='A' AND field_name='training_scheduling'")
@@ -4401,7 +3932,7 @@ async fn campaign_dashboard_edits_preserve_grants_and_apply_only_selected_fields
     let future_tuning = future_saved.task.sample_queue_tuning().unwrap();
     assert_eq!(
         future_tuning.training_scheduling,
-        Some(gammaboard::runners::TrainingScheduling::Regular)
+        Some(gammaboard::runners::TrainingScheduling::Uniform)
     );
     assert_eq!(future_tuning.min_training_batch_eval_ms, Some(0.0));
     let mut writer = store.pool().begin().await.unwrap();

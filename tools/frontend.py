@@ -68,9 +68,9 @@ def prepare(repo, instance, args):
         return  # The CLI owns the process gate; never run npm before it.
     source = repo / 'dashboard'
     server = config.get('server', {})
-    if not isinstance(server, dict) or not isinstance(server.get('frontend', {}), dict):
-        raise TypeError('server and server.frontend must be TOML tables.')
-    directory = server.get('dashboard_dir', server.get('frontend', {}).get('build_dir', 'dashboard/build'))
+    if not isinstance(server, dict):
+        raise TypeError('server must be a TOML table.')
+    directory = server.get('dashboard_dir', 'dashboard/build')
     if not isinstance(directory, str) or not directory.strip():
         raise RuntimeError('server.dashboard_dir must be a nonempty path string.')
     output = (instance.parent / directory).resolve()

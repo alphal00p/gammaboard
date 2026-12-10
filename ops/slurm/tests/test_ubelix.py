@@ -12,7 +12,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import slurm as u
-from gbops.deployment import Deployments, tag, job_name, write_json, toml_dump, merge
+from gbops.deployment import Deployments, tag, job_name, write_json, toml_dump
 from gbops.slurm import Job, Slurm, SchedulerError, parse_jobs
 from gbops import runtime, settings
 
@@ -33,10 +33,31 @@ def test_old_python_reports_setup_instructions_before_importing_helpers(monkeypa
         runpy.run_path(str(ROOT / "slurm.py"), run_name="__main__")
 
 
+def merge(base, override):
+    result = dict(base)
+    for key, value in override.items():
+        result[key] = (
+            merge(result[key], value)
+            if isinstance(value, dict) and isinstance(result.get(key), dict)
+            else value
+        )
+    return result
+
+
 def configure(**values):
     path = settings.config_path()
     path.write_text(toml_dump(merge(settings.local_config(), values)))
     return path
+
+
+def write_helper(workspace):
+    """Helper configuration in its only form: an explicit instance file."""
+    instance = workspace / "gammaboard.toml"
+    instance.write_text((settings.OPS_ROOT / "examples/gammaboard.toml").read_text())
+    settings.config_path().write_text(
+        toml_dump({"workspace_root": str(workspace), "instance_file": str(instance)})
+    )
+    return instance
 
 
 @pytest.fixture
@@ -50,7 +71,7 @@ def workspace(tmp_path, monkeypatch):
     workspace = tmp_path / "state"
     workspace.mkdir()
     settings.config_path().parent.mkdir()
-    settings.config_path().write_text(toml_dump({"workspace_root": str(workspace)}))
+    write_helper(workspace)
     image = workspace / "images/gammaboard.sif"
     image.parent.mkdir(parents=True)
     image.write_bytes(b"first image")
@@ -106,9 +127,9 @@ class FakeSlurm(Slurm):
             self.jobs[identifier] = Job(j.id, j.name, "CANCELLED", j.node, j.comment)
 
 
-def create_manifest(workspace, offset=0):
-    store = Deployments(workspace, offset)
-    return store.create(store.image(), store.configuration(False, 8080), False, False)
+def create_manifest(workspace):
+    store = Deployments(workspace)
+    return store.create(store.image(), store.configuration(), False)
 
 
 def test_templates_are_seeded_once_and_dashboard_edits_survive_new_deployments(workspace):
@@ -127,7 +148,7 @@ def test_templates_are_seeded_once_and_dashboard_edits_survive_new_deployments(w
     (templates / "nodes/cpu-workers.toml").unlink()
     edited = templates / "runs/installation-smoke.toml"
     edited.write_text('name="custom"\n')
-    create_manifest(workspace, 10)
+    create_manifest(workspace)
     assert not (templates / "nodes/cpu-workers.toml").exists()
     assert edited.read_text() == 'name="custom"\n'
     private = templates / "runs/private.toml"
@@ -148,7 +169,7 @@ def control(manifest, scheduler, state="RUNNING"):
     )
     scheduler.jobs[j.id] = j
     manifest["control_job_id"], manifest["control_submission"] = j.id, "submitted"
-    Deployments(manifest["workspace"], manifest["port_offset"]).save(manifest)
+    Deployments(manifest["workspace"]).save(manifest)
     return j
 
 
@@ -157,22 +178,18 @@ def fake_ready(manifest, *_):
     return "compute-a", None
 
 
-def test_workspace_and_offset_are_separate_and_pending_down_never_calls_api(workspace, monkeypatch):
+def test_workspaces_are_separate_and_pending_down_never_calls_api(workspace, monkeypatch):
     scheduler = FakeSlurm()
     monkeypatch.setattr(u, "wait_ready", fake_ready)
     u.up(u.parser().parse_args(["up"]), scheduler)
-    first = Deployments(workspace, 0).load()
-    u.up(u.parser().parse_args(["up", "--port-offset", "10"]), scheduler)
-    second = Deployments(workspace, 10).load()
-    assert first["id"] != second["id"]
-    assert len(scheduler.submissions) == 2
+    first = Deployments(workspace).load()
+    assert len(scheduler.submissions) == 1
     monkeypatch.setattr(u, "Api", Mock(side_effect=AssertionError("pending jobs have no API")))
-    u.down(u.parser().parse_args(["down", "--port-offset", "10"]), scheduler)
-    assert scheduler.canceled == [second["control_job_id"]]
-    assert not scheduler.jobs[first["control_job_id"]].terminal
+    u.down(u.parser().parse_args(["down"]), scheduler)
+    assert scheduler.canceled == [first["control_job_id"]]
     other = workspace / "other"
     other.mkdir()
-    assert Deployments(other, 0).slot != Deployments(workspace, 0).slot
+    assert Deployments(other).slot != Deployments(workspace).slot
 
 
 def test_control_submission_is_recovered_without_resubmitting(workspace, monkeypatch):
@@ -181,16 +198,16 @@ def test_control_submission_is_recovered_without_resubmitting(workspace, monkeyp
     monkeypatch.setattr(u, "wait_ready", fake_ready)
     with pytest.raises(KeyboardInterrupt):
         u.up(u.parser().parse_args(["up"]), scheduler)
-    assert Deployments(workspace, 0).load()["control_submission"] == "submitting"
+    assert Deployments(workspace).load()["control_submission"] == "submitting"
     u.up(u.parser().parse_args(["up"]), scheduler)
     assert len(scheduler.submissions) == 1
-    assert Deployments(workspace, 0).load()["control_job_id"] == "100"
+    assert Deployments(workspace).load()["control_job_id"] == "100"
 
 
 def test_unknown_control_or_scheduler_error_never_creates_replacement(workspace, monkeypatch):
     manifest = create_manifest(workspace)
     manifest["control_submission"] = "submitting"
-    Deployments(workspace, 0).save(manifest)
+    Deployments(workspace).save(manifest)
     scheduler = FakeSlurm()
     with pytest.raises(RuntimeError, match="uncertain"):
         u.up(u.parser().parse_args(["up"]), scheduler)
@@ -226,7 +243,7 @@ def test_running_down_only_cancels_its_own_jobs(workspace, monkeypatch):
 
 def test_deployment_freezes_scripts_and_detects_manual_image_replacement(workspace, monkeypatch):
     manifest = create_manifest(workspace)
-    launcher = workspace / "deployments" / manifest["id"] / "launcher/slurm.py"
+    launcher = runtime.directory(manifest) / "launcher/slurm.py"
     original = launcher.read_text()
     (settings.OPS_ROOT / "slurm.py").write_text("# changed by git pull\n")
     assert launcher.read_text() == original
@@ -240,31 +257,33 @@ def test_deployment_freezes_scripts_and_detects_manual_image_replacement(workspa
         u.container_command(manifest, ["gammaboard", "build-info"])
 
 
-def test_custom_tunnel_origin_and_private_configuration_are_snapshotted(workspace):
-    private = configure(
-        access={"ssh_target":"user@login.example"},
-        server={
-            "name": "private",
-            "auth": {"admin_password_hash": "hash", "session_secret": "secret"},
-        }
-    )
-    store = Deployments(workspace, 10)
-    config = store.configuration(False, 9000)
-    manifest = store.create(store.image(), config, False, False, password="private-password")
-    assert manifest["origins"] == []
-    assert store.configuration(False, 8080)["hash"] == config["hash"]
-    assert "private" in Path(manifest["server_config"]).read_text()
-    assert "9000:compute-a:4010" in u.tunnel_command("compute-a", 9000, 10)
+def test_custom_tunnel_and_private_instance_are_snapshotted(workspace):
+    import tomllib
+    private = configure(access={"ssh_target": "user@login.example"})
+    source = Path(settings.local_config()["instance_file"])
+    instance = tomllib.loads(source.read_text())
+    instance["name"] = "private"
+    instance["server"].update(api_port=4010, auth={"admin_password_hash": "hash", "session_secret": "secret"})
+    source.write_text(toml_dump(instance))
+    store = Deployments(workspace)
+    config = store.configuration()
+    with pytest.raises(ValueError, match="admin_password"):
+        store.create(store.image(), config, False)
+    manifest = store.create(store.image(), config, False, password="private-password")
+    assert store.configuration()["hash"] == config["hash"]
+    assert "private" in Path(manifest["instance_file"]).read_text()
+    assert "9000:compute-a:4010" in u.tunnel_command("compute-a", 9000, manifest["api_port"])
     credentials = runtime.directory(manifest) / "launcher-auth.json"
     assert credentials.stat().st_mode & 0o777 == 0o600
     assert "private-password" not in json.dumps(manifest)
-    configure(server={"name": "changed"})
+    instance["name"] = "changed"
+    source.write_text(toml_dump(instance))
     private.unlink()  # Workers do not need the checkout or its local configuration.
     command, env = u.container_command(manifest, ["gammaboard", "build-info"])
     assert manifest["image"]["path"] in command
     assert env["APPTAINERENV_GAMMABOARD_DEPLOYMENT_ID"] == manifest["id"]
-    assert "changed" not in Path(manifest["server_config"]).read_text()
-    Path(manifest["server_config"]).write_text('name="tampered"')
+    assert "changed" not in Path(manifest["instance_file"]).read_text()
+    Path(manifest["instance_file"]).write_text('name="tampered"')
     with pytest.raises(RuntimeError, match="snapshot"):
         u.container_command(manifest, [])
 
@@ -391,14 +410,20 @@ def test_expired_lease_stops_further_mutation():
     assert not any(path.endswith("progress") for path, _ in api.calls)
 
 
-def test_typed_gpu_uses_server_capabilities_and_enables_nv(workspace):
+def test_typed_gpu_uses_server_capabilities_and_enables_nv(workspace, monkeypatch):
     request = FakeApi(1).request_data
     spec = u.launch_groups_for_request(request)["w-0"]
     assert u.sbatch_args_from_config(spec["config"]) == ["--partition=gpu", "--gpus=h100:1"]
-    command, _ = u.container_command(
-        create_manifest(workspace), ["gammaboard"], gpu=spec["capabilities"]["gpu"] > 0
-    )
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1,3")
+    monkeypatch.setenv("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
+    monkeypatch.delenv("APPTAINERENV_CUDA_VISIBLE_DEVICES", raising=False)
+    manifest = create_manifest(workspace)
+    command, env = u.container_command(manifest, ["gammaboard"], gpu=spec["capabilities"]["gpu"] > 0)
     assert "--nv" in command
+    assert env["APPTAINERENV_CUDA_VISIBLE_DEVICES"] == "1,3"
+    assert env["APPTAINERENV_CUDA_DEVICE_ORDER"] == "PCI_BUS_ID"
+    _, env = u.container_command(manifest, ["gammaboard"])
+    assert "APPTAINERENV_CUDA_VISIBLE_DEVICES" not in env
     for invalid in [
         {"requested_count": 2, "args": {"node_names": ["old"]}},
         {"args": {"groups": []}},
@@ -414,7 +439,7 @@ def test_scheduler_outage_does_not_terminate_worker(workspace, monkeypatch):
     recipe.write_text(
         json.dumps(
             {
-                "manifest": str(workspace / "deployments" / manifest["id"] / "manifest.json"),
+                "manifest": str(runtime.directory(manifest) / "manifest.json"),
                 "database_node": "compute-a",
                 "node_name": "worker",
                 "max_start_failures": 3,
@@ -423,7 +448,7 @@ def test_scheduler_outage_does_not_terminate_worker(workspace, monkeypatch):
         )
     )
     # Persist the control id and simulate one outage followed by natural worker exit.
-    Deployments(workspace, 0).save(manifest)
+    Deployments(workspace).save(manifest)
     worker = Mock()
     worker.poll.side_effect = [None, 0, 0, 0]
     worker.returncode = 0
@@ -464,17 +489,17 @@ def test_down_cancels_stranded_workers_and_records_completed_shutdown(
     monkeypatch.setattr(u, "Api", Mock(side_effect=AssertionError("no reachable API")))
     u.down(u.parser().parse_args(["down"]), scheduler)
     assert "20" in scheduler.canceled
-    assert Deployments(workspace, 0).load()["state"] == "stopped"
+    assert Deployments(workspace).load()["state"] == "stopped"
     scheduler.jobs.clear()
     monkeypatch.setattr(u, "wait_ready", fake_ready)
     u.up(u.parser().parse_args(["up"]), scheduler)
-    assert Deployments(workspace, 0).load()["id"] != manifest["id"]
+    assert Deployments(workspace).load()["id"] != manifest["id"]
 
 
 def test_shutdown_blocks_watchers_from_submitting_more_workers(workspace):
     manifest = create_manifest(workspace)
     manifest["state"] = "stopping"
-    Deployments(workspace, 0).save(manifest)
+    Deployments(workspace).save(manifest)
     api = FakeApi()
     scheduler = FakeSlurm()
     with pytest.raises(RuntimeError, match="stopping"):
@@ -520,7 +545,7 @@ def test_force_down_works_without_api_and_waits_for_workers_before_control(works
     with pytest.raises(RuntimeError, match="down --force"):
         u.down(u.parser().parse_args(["down"]), scheduler)
     assert scheduler.canceled == []
-    assert Deployments(workspace, 0).load()["state"] == "stopping"
+    assert Deployments(workspace).load()["state"] == "stopping"
     cancel = scheduler.cancel
 
     def ordered_cancel(ids):
@@ -532,7 +557,7 @@ def test_force_down_works_without_api_and_waits_for_workers_before_control(works
     u.down(u.parser().parse_args(["down", "--force"]), scheduler)
     assert scheduler.canceled == ["20", "10"]
     assert not scheduler.jobs["30"].terminal
-    assert Deployments(workspace, 0).load()["state"] == "stopped"
+    assert Deployments(workspace).load()["state"] == "stopped"
 
 
 def test_force_down_refuses_unknown_or_foreign_control(workspace):
@@ -548,41 +573,42 @@ def test_force_down_refuses_unknown_or_foreign_control(workspace):
     assert not scheduler.canceled
 
 
-def test_worker_uses_pinned_instance_and_does_not_double_apply_offset(workspace):
-    manifest = create_manifest(workspace, 10)
+def test_worker_uses_pinned_instance(workspace):
+    manifest = create_manifest(workspace)
     u.publish_client_instance(manifest,"compute-a")
     command = runtime.runtime_command(manifest, "compute-a")
     assert command[command.index("--instance") + 1] == manifest["worker_instance_file"]
     import tomllib
     worker=tomllib.loads(Path(manifest["worker_instance_file"]).read_text())
-    assert worker["database"]["url"] == "postgresql://postgres@compute-a:5410/gammaboard_db"
-    assert "--port-offset" not in command
+    assert worker["database"]["url"] == "postgresql://postgres@compute-a:5400/gammaboard"
 
 
-def test_database_reset_requires_shutdown_and_is_scoped_to_offset(workspace):
+def test_database_reset_requires_shutdown_and_is_scoped_to_the_instance_database(workspace):
     from gbops.maintenance import reset_database
 
-    manifest = create_manifest(workspace, 10)
+    manifest = create_manifest(workspace)
     paths = manifest["database_paths"]
     data = Path(paths["data_dir"])
+    assert data == workspace / "resources/db/postgres"
     data.mkdir(parents=True)
     (data / "PG_VERSION").write_text("15")
-    (workspace / "resources/db/postgres").mkdir()
-    (workspace / "resources/db/postgres/keep").write_text("other offset")
+    (workspace / "resources/db/other").mkdir()
+    (workspace / "resources/db/other/keep").write_text("other database")
     physics = workspace / "resources/states/private"
     physics.mkdir(parents=True)
     (physics / "keep").write_text("physics")
     scheduler = FakeSlurm()
     control(manifest, scheduler)
-    deployments = Deployments(workspace, 10)
+    deployments = Deployments(workspace)
     with pytest.raises(RuntimeError, match="Slurm jobs"):
         reset_database(deployments, scheduler, discard=True)
     scheduler.cancel(["10"])
     result = reset_database(deployments, scheduler)
     assert Path(result["archive"]).is_dir()
     assert list(Path(result["archive"]).rglob("PG_VERSION"))
+    assert (Path(result["archive"]) / "instance.toml").is_file()
     assert not data.exists()
-    assert (workspace / "resources/db/postgres/keep").read_text() == "other offset"
+    assert (workspace / "resources/db/other/keep").read_text() == "other database"
     assert (physics / "keep").read_text() == "physics"
     data.mkdir()
     (data / "PG_VERSION").write_text("15")
@@ -601,13 +627,13 @@ def test_database_preflight_rejects_old_model_and_reset_rejects_escape(workspace
     marker = Path(manifest["database_paths"]["marker"])
     marker.write_text('{"model_version":3}')
     with pytest.raises(ValueError, match="reset-db"):
-        preflight_database(workspace, {}, 0, manifest["image"])
+        preflight_database(settings.instance_definition(), manifest["image"])
     manifest["state"] = "stopped"
-    Deployments(workspace, 0).save(manifest)
+    Deployments(workspace).save(manifest)
     shutil.rmtree(data)
     data.symlink_to(workspace / "images", target_is_directory=True)
     with pytest.raises(ValueError, match="strictly inside"):
-        reset_database(Deployments(workspace, 0), FakeSlurm(), discard=True)
+        reset_database(Deployments(workspace), FakeSlurm(), discard=True)
     assert (workspace / "images/gammaboard.sif").exists()
 
 
@@ -657,17 +683,26 @@ def test_shared_control_status_avoids_per_worker_slurm_polls(workspace):
     assert scheduler.lookup.call_count == 1
 
 
-def test_scheduler_snapshot_batches_queries():
+def test_scheduler_snapshot_batches_queue_and_accounting_queries():
+    # One squeue for live jobs, then one sacct for everything that is not live.
     runner = Mock(
-        return_value=subprocess.CompletedProcess(
-            [], 0, "10|gb-d-control|RUNNING|compute-a|gb:d:control\n", ""
-        )
+        side_effect=[
+            subprocess.CompletedProcess(
+                [], 0, "10|gb-d-control|RUNNING|compute-a|gb:d:control\n", ""
+            ),
+            subprocess.CompletedProcess(
+                [], 0, "11|gb-d-worker|COMPLETED|compute-a|gb:d:worker\n", ""
+            ),
+        ]
     )
     scheduler = Slurm(runner)
     with scheduler.snapshot():
         for _ in range(20):
             assert scheduler.lookup("10", "2026-10-29").id == "10"
-    assert runner.call_count == 1
+        assert scheduler.lookup("11", "2026-10-29").terminal
+        for identifier in ["12", "13"]:
+            assert scheduler.lookup(identifier, "2026-10-29") is None
+    assert runner.call_count == 2
 
 
 def test_control_supervises_launcher_and_cleans_its_workers_on_exit(workspace, monkeypatch):
@@ -720,23 +755,6 @@ def test_custom_capabilities_and_memory_override_survive_profile_defaults(worksp
     assert saved["capabilities"] == {"custom_feature": 1, "cpus": 2}
 
 
-def test_scheduler_snapshot_batches_accounting_queries_too():
-    runner = Mock(
-        side_effect=[
-            subprocess.CompletedProcess([], 0, "", ""),
-            subprocess.CompletedProcess(
-                [], 0, "10|gb-d-control|COMPLETED|compute-a|gb:d:control\n", ""
-            ),
-        ]
-    )
-    scheduler = Slurm(runner)
-    with scheduler.snapshot():
-        assert scheduler.lookup("10", "2026-10-29").terminal
-        for identifier in ["11", "12", "13"]:
-            assert scheduler.lookup(identifier, "2026-10-29") is None
-    assert runner.call_count == 2
-
-
 def test_stopping_launcher_records_inflight_receipt_but_stops_next_submission(workspace):
     import threading
 
@@ -770,31 +788,34 @@ def test_unconfirmed_worker_cancellation_keeps_control_and_blocks_reset(workspac
         u.down(u.parser().parse_args(["down", "--force", "--cancel-timeout", "1"]), scheduler)
     assert scheduler.canceled == ["20"]
     with pytest.raises(RuntimeError, match="Slurm jobs"):
-        reset_database(Deployments(workspace, 0), scheduler, discard=True)
+        reset_database(Deployments(workspace), scheduler, discard=True)
 
 
-def test_reset_refuses_modified_runtime_snapshot(workspace):
+def test_reset_refuses_modified_instance_snapshot(workspace):
+    import tomllib
     from gbops.maintenance import reset_database
 
     manifest = create_manifest(workspace)
-    Path(manifest["runtime_config"]).write_text('[local_postgres]\ndata_dir="db/other"\n')
+    snapshot = Path(manifest["instance_file"])
+    instance = tomllib.loads(snapshot.read_text())
+    instance["database"]["data_dir"] = str(workspace / "resources/db/other")
+    snapshot.write_text(toml_dump(instance))
     with pytest.raises(ValueError, match="snapshot was modified"):
-        reset_database(Deployments(workspace, 0), FakeSlurm(), discard=True)
+        reset_database(Deployments(workspace), FakeSlurm(), discard=True)
 
 
-def test_reset_refuses_active_other_offset_with_overlapping_data(workspace):
+def test_reset_refuses_while_an_earlier_deployment_still_has_jobs(workspace):
     from gbops.maintenance import reset_database
 
-    other = create_manifest(workspace, 10)
-    data = Path(other["database_paths"]["data_dir"])
+    earlier = create_manifest(workspace)
+    data = Path(earlier["database_paths"]["data_dir"])
     data.mkdir(parents=True)
     (data / "PG_VERSION").write_text("15")
-    configure(runtime={"local_postgres": {"data_dir": "db/postgres-10"}})
-    create_manifest(workspace, 0)
     scheduler = FakeSlurm()
-    control(other, scheduler)
+    control(earlier, scheduler)
+    create_manifest(workspace)
     with pytest.raises(RuntimeError, match="Slurm jobs"):
-        reset_database(Deployments(workspace, 0), scheduler, discard=True)
+        reset_database(Deployments(workspace), scheduler, discard=True)
     assert (data / "PG_VERSION").exists()
 
 
@@ -809,7 +830,7 @@ def test_explicit_instance_and_environment_are_frozen_and_client_is_external(wor
                   "temp_dir": str(workspace / "tmp"), "template_dir": str(workspace / "resources/templates")},
         "database": {"mode": "managed", "tuning":{"listen_addresses":"0.0.0.0"}, "host": "127.0.0.1", "port": 5544, "name": "portable", "user": "postgres",
                      "data_dir": str(workspace / "resources/db/postgres"), "socket_dir": str(workspace / "resources/db/socket")},
-        "server": {"host": "0.0.0.0", "api_port": 4044, "dashboard_port": 8044,
+        "server": {"host": "0.0.0.0", "api_port": 4044,
                    "dashboard_dir": "/usr/local/share/gammaboard/dashboard"},
     }
     instance_path.write_text(toml_dump(instance))
@@ -818,12 +839,12 @@ def test_explicit_instance_and_environment_are_frozen_and_client_is_external(wor
                                       "access": {"ssh_target": "user@login.example"}}))
     monkeypatch.setattr(settings, "CONFIG_PATH", configuration)
     monkeypatch.chdir(workspace)
-    store = Deployments(workspace, 0)
-    config = store.configuration(False, 9000)
-    manifest = store.create(store.image(), config, False, False)
+    store = Deployments(workspace)
+    config = store.configuration()
+    manifest = store.create(store.image(), config, False)
     assert Path(manifest["instance_file"]).is_relative_to(workspace / "control/deployments")
     assert manifest["api_port"] == 4044 and manifest["database_port"] == 5544
-    assert config["runtime"]["externally_managed"] is True
+    assert config["instance"]["externally_managed"] is True
     env_path.write_text("export TEST_ENV=changed\n")
     assert Path(manifest["job_env_file"]).read_text() == "export TEST_ENV=original\n"
     assert "--allow-local-processes" in runtime.runtime_command(manifest)
@@ -845,10 +866,19 @@ def test_explicit_instance_and_environment_are_frozen_and_client_is_external(wor
 def test_environment_path_is_explicit_and_missing_file_fails(workspace):
     configure(job_env_file="does-not-exist.sh")
     with pytest.raises(FileNotFoundError):
-        Deployments(workspace, 0).configuration(False, 8080)
+        Deployments(workspace).configuration()
     script = settings.OPS_ROOT / "jobs/job.sbatch"
     assert "${HOME}" not in script.read_text()
     assert "GAMMABOARD_JOB_ENV_FILE" in script.read_text()
+
+
+def test_helper_configuration_requires_an_instance_file(workspace):
+    helper = settings.local_config()
+    del helper["instance_file"]
+    settings.config_path().write_text(toml_dump(helper))
+    for command in (["up"], ["install-examples"]):
+        with pytest.raises(SystemExit, match="set instance_file"):
+            u.main(command)
 
 
 def test_database_requested_cleanup_cancels_only_owned_jobs_then_acknowledges(workspace, monkeypatch):
@@ -912,11 +942,9 @@ def test_control_signal_keeps_cleanup_handshake_alive(workspace, monkeypatch):
 
 
 @pytest.fixture
-def explicit_workspace(workspace, monkeypatch):
-    path = workspace / "instance.toml"
-    path.write_text((settings.OPS_ROOT / "examples/gammaboard.toml").read_text())
-    configure(instance_file=str(path), access={"ssh_target": "user@login.example"})
-    return workspace, path
+def explicit_workspace(workspace):
+    configure(access={"ssh_target": "user@login.example"})
+    return workspace, Path(settings.local_config()["instance_file"])
 
 
 def test_forwarded_port_changes_reuse_the_same_deployment(explicit_workspace, monkeypatch):
@@ -924,15 +952,15 @@ def test_forwarded_port_changes_reuse_the_same_deployment(explicit_workspace, mo
     scheduler = FakeSlurm()
     monkeypatch.setattr(u, "wait_ready", fake_ready)
     u.up(u.parser().parse_args(["up", "--local-port", "8080"]), scheduler)
-    first = Deployments(workspace, 0).load()
+    first = Deployments(workspace).load()
     u.up(u.parser().parse_args(["up", "--local-port", "45678"]), scheduler)
-    assert Deployments(workspace, 0).load()["id"] == first["id"]
+    assert Deployments(workspace).load()["id"] == first["id"]
     assert len(scheduler.submissions) == 1
     import tomllib
     instance = tomllib.loads(path.read_text())
     instance["server"].update(allow_loopback_origins=False, allowed_origins=["http://localhost:8080"])
     path.write_text(toml_dump(instance))
-    config = Deployments(workspace, 0).configuration(False, 45678)
+    config = Deployments(workspace).configuration()
     assert config["instance"]["server"]["allowed_origins"] == ["http://localhost:8080"]
     assert config["hash"] == first["config_hash"]
 
@@ -999,16 +1027,16 @@ def test_helper_commands_leave_worker_management_to_gb():
     for command in ["submit-workers", "watch-requests"]:
         with pytest.raises(SystemExit):
             u.parser().parse_args([command])
-    for args in [["up", "--single-node"], ["up", "--fresh-db"], ["down", "--worker-timeout", "0"]]:
+    for args in [["up", "--fresh-db"], ["down", "--worker-timeout", "0"]]:
         with pytest.raises(SystemExit):
             u.parser().parse_args(args)
     assert u.parser().parse_args(["up", "--restore-workers"]).resume_workers
 
 
 def test_seeding_an_existing_empty_template_directory(workspace):
-    target = settings.template_root(workspace)
+    target = settings.template_root()
     target.mkdir(parents=True)
-    settings.seed_templates(workspace)
+    settings.seed_templates()
     assert (target / "nodes/cpu-workers.toml").is_file()
     assert (target / "runs/tetrahedron-unstratified.toml").is_file()
     assert any((target / "tasks").iterdir())
@@ -1019,7 +1047,12 @@ def test_environment_selects_config_and_explicit_flag_wins(workspace, monkeypatc
     default_config = settings.config_path()
     selected = tmp_path / "config directory" / "slurm.toml"
     selected.parent.mkdir()
-    selected.write_text(toml_dump({"workspace_root": "../environment-state"}))
+    (tmp_path / "environment-state").mkdir()
+    (tmp_path / "environment-state/gammaboard.toml").write_text(
+        (settings.OPS_ROOT / "examples/gammaboard.toml").read_text()
+    )
+    selected.write_text(toml_dump({"workspace_root": "../environment-state",
+                                   "instance_file": "../environment-state/gammaboard.toml"}))
     monkeypatch.setenv("GAMMABOARD_SLURM_CONFIG", str(selected))
     monkeypatch.chdir(tmp_path)
     u.main(["install-examples"])
@@ -1116,10 +1149,10 @@ def test_init_defaults_are_sibling_relative_and_infer_the_login(uninitialized_ch
     assert instance["externally_managed"] is True
     assert all(path.stat().st_mode & 0o777 == 0o600 for path in expected.iterdir())
     assert settings.workspace_root() == expected
-    config = Deployments(expected, 0).configuration(False, 8080)
+    config = Deployments(expected).configuration()
     assert config["binds"] == [str(expected)]
     assert config["instance"]["paths"]["state_dir"] == str(expected / "control")
-    assert config["runtime"]["local_postgres"]["data_dir"] == str(expected / "resources/db/postgres")
+    assert config["instance"]["database"]["data_dir"] == str(expected / "resources/db/postgres")
     before = {p.name: p.read_bytes() for p in expected.iterdir()}
     with pytest.raises(SystemExit, match="refusing to overwrite"):
         u.main(["init"])
@@ -1129,8 +1162,8 @@ def test_init_defaults_are_sibling_relative_and_infer_the_login(uninitialized_ch
     del helper["access"]["ssh_target"]
     (expected / "slurm.toml").write_text(toml_dump(helper))
     assert settings.ssh_target() is None
-    assert "Set access.ssh_target" in u.tunnel_command("compute-a", 8080, 0)
-    assert Deployments(expected, 0).configuration(False, 8080)["instance"] == config["instance"]
+    assert "Set access.ssh_target" in u.tunnel_command("compute-a", 8080, 4000)
+    assert Deployments(expected).configuration()["instance"] == config["instance"]
 
 
 def test_init_overrides_workspace_config_and_username(uninitialized_checkout, tmp_path, monkeypatch):

@@ -36,24 +36,12 @@ BEGIN
     PERFORM campaign_resource_changed(parent,child,resource,publisher);
 END $$;
 
-CREATE FUNCTION public.campaign_cpu_change() RETURNS trigger
-    LANGUAGE plpgsql
-    AS $$
-DECLARE rowdata record; child integer;
-BEGIN
-    IF TG_OP='DELETE' THEN rowdata:=OLD; ELSE rowdata:=NEW; END IF;
-    SELECT run_id INTO child FROM run_tasks WHERE id=rowdata.task_id;
-    PERFORM campaign_child_changed(child,'performance','cpu:'||rowdata.task_id||':'||rowdata.node_uuid);
-    RETURN NULL;
-END $$;
-
 CREATE FUNCTION public.campaign_performance_change() RETURNS trigger
     LANGUAGE plpgsql
     AS $$
 DECLARE rowdata record;
 BEGIN
     IF TG_OP='DELETE' THEN rowdata:=OLD; ELSE rowdata:=NEW; END IF;
-    PERFORM campaign_resource_changed(rowdata.campaign_task_id,rowdata.run_id,'performance','worker:'||rowdata.task_id||':'||rowdata.role||':'||rowdata.worker_id);
     IF rowdata.role='sampler_aggregator' THEN
         PERFORM campaign_resource_changed(rowdata.campaign_task_id,rowdata.run_id,'result','worker:'||rowdata.task_id||':'||rowdata.worker_id);
     END IF;
@@ -85,17 +73,18 @@ CREATE FUNCTION public.campaign_resource_run_change() RETURNS trigger
 DECLARE child integer; parent bigint; resource text;
 BEGIN
     IF TG_OP<>'INSERT' AND OLD.spawn_kind='integration_campaign' THEN
-        FOREACH resource IN ARRAY ARRAY['result','diagnostics','performance'] LOOP
+        FOREACH resource IN ARRAY ARRAY['result','diagnostics'] LOOP
             PERFORM campaign_resource_changed(OLD.parent_task_id,OLD.id,resource,'run:'||OLD.id);
         END LOOP;
     END IF;
     IF TG_OP<>'DELETE' AND NEW.spawn_kind='integration_campaign' THEN
-        FOREACH resource IN ARRAY ARRAY['result','diagnostics','performance'] LOOP
+        FOREACH resource IN ARRAY ARRAY['result','diagnostics'] LOOP
             PERFORM campaign_resource_changed(NEW.parent_task_id,NEW.id,resource,'run:'||NEW.id);
         END LOOP;
     END IF;
     IF TG_OP='UPDATE' AND (OLD.parent_task_id,OLD.spawn_kind) IS DISTINCT FROM (NEW.parent_task_id,NEW.spawn_kind) THEN
         UPDATE task_performance_workers SET campaign_task_id=CASE WHEN NEW.spawn_kind='integration_campaign' THEN NEW.parent_task_id END WHERE run_id=NEW.id;
+        PERFORM campaign_performance_reparent(NEW.id,CASE WHEN NEW.spawn_kind='integration_campaign' THEN NEW.parent_task_id END);
     END IF;
     RETURN NULL;
 END $$;
@@ -125,7 +114,7 @@ CREATE FUNCTION public.campaign_resource_task_change() RETURNS trigger
 DECLARE rowdata record; resource text; child record;
 BEGIN
     IF TG_OP='DELETE' THEN rowdata:=OLD; ELSE rowdata:=NEW; END IF;
-    FOREACH resource IN ARRAY ARRAY['result','diagnostics','performance'] LOOP
+    FOREACH resource IN ARRAY ARRAY['result','diagnostics'] LOOP
         PERFORM campaign_child_changed(rowdata.run_id,resource,'task:'||rowdata.id);
     END LOOP;
     IF TG_OP<>'DELETE' AND NEW.task->>'kind'='integration_campaign' AND (TG_OP='INSERT' OR NEW.task IS DISTINCT FROM OLD.task) THEN
@@ -643,7 +632,9 @@ CREATE TABLE public.run_sampler_checkpoints (
     task_id bigint NOT NULL,
     sampler_checkpoint jsonb NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
-    performance_snapshot jsonb
+    -- Plot history is shared with the live rows until the first later
+    -- publication copies it to task_plot_checkpoints.
+    plot_snapshot_shared boolean NOT NULL DEFAULT true
 );
 
 CREATE TABLE public.run_stage_snapshots (
@@ -692,6 +683,7 @@ CREATE TABLE public.run_tasks (
     resource_revision bigint NOT NULL DEFAULT 0,
     definition_revision bigint NOT NULL DEFAULT 0,
     kind text GENERATED ALWAYS AS (task->>'kind') STORED,
+    plot_history_revision bigint NOT NULL DEFAULT 0,
     CONSTRAINT run_tasks_cpu_seconds_check CHECK (((cpu_seconds >= (0.0)::double precision) AND (cpu_seconds < 'Infinity'::double precision))),
     CONSTRAINT run_tasks_progress_check CHECK (((nr_produced_samples >= 0) AND (nr_completed_samples >= 0) AND (nr_completed_samples <= nr_produced_samples))),
     CONSTRAINT run_tasks_state_check CHECK ((state = ANY (ARRAY['pending'::text, 'active'::text, 'completed'::text, 'failed'::text]))),
@@ -786,32 +778,11 @@ CREATE TABLE public.sampler_aggregator_performance_latest (
     created_at timestamp with time zone DEFAULT now() NOT NULL
 );
 
-CREATE TABLE public.task_performance_bins (
-    task_id bigint NOT NULL,
-    role text NOT NULL,
-    worker_id text NOT NULL,
-    bucket bigint NOT NULL,
-    payload jsonb NOT NULL
-);
-
-CREATE TABLE public.task_performance_reports (
-    id bigint NOT NULL,
-    task_id bigint NOT NULL,
-    role text NOT NULL,
-    worker_id text NOT NULL,
-    created_at timestamp with time zone NOT NULL,
-    report jsonb NOT NULL
-);
-
-CREATE SEQUENCE public.task_performance_reports_id_seq
-    START WITH 1
-    INCREMENT BY 1
-    NO MINVALUE
-    NO MAXVALUE
-    CACHE 1;
-
-ALTER SEQUENCE public.task_performance_reports_id_seq OWNED BY public.task_performance_reports.id;
-
+-- One worker's accepted task report stream. `previous` is the last accepted
+-- report, kept only to resynchronise a publisher without its own copy; the
+-- identity columns are its high-water mark. `total` and `recent` use the
+-- additive layout of src/performance/series.rs: lifetime sums, and the same
+-- sums decayed by exp(-age / 60 s) at every accepted report.
 CREATE TABLE public.task_performance_workers (
     task_id bigint NOT NULL,
     run_id integer NOT NULL,
@@ -820,7 +791,12 @@ CREATE TABLE public.task_performance_workers (
     revision bigint DEFAULT 0 NOT NULL,
     first_at timestamp with time zone NOT NULL,
     last_at timestamp with time zone NOT NULL,
-    state jsonb NOT NULL,
+    epoch text NOT NULL,
+    generation bigint NOT NULL,
+    sequence bigint NOT NULL,
+    previous jsonb NOT NULL,
+    total double precision[] NOT NULL,
+    recent double precision[] NOT NULL,
     campaign_task_id bigint,
     CONSTRAINT task_performance_workers_role_check CHECK ((role = ANY (ARRAY['evaluator'::text, 'sampler_aggregator'::text])))
 );
@@ -852,7 +828,6 @@ ALTER TABLE ONLY public.runs ALTER COLUMN id SET DEFAULT nextval('public.runs_id
 
 ALTER TABLE ONLY public.runtime_logs ALTER COLUMN id SET DEFAULT nextval('public.runtime_logs_id_seq'::regclass);
 
-ALTER TABLE ONLY public.task_performance_reports ALTER COLUMN id SET DEFAULT nextval('public.task_performance_reports_id_seq'::regclass);
 
 ALTER TABLE ONLY public.batch_accumulator_schemas
     ADD CONSTRAINT batch_accumulator_schemas_pkey PRIMARY KEY (task_id, schema_id);
@@ -968,12 +943,6 @@ ALTER TABLE ONLY public.runtime_logs
 ALTER TABLE ONLY public.sampler_aggregator_performance_latest
     ADD CONSTRAINT sampler_aggregator_performance_latest_pkey PRIMARY KEY (run_id, worker_id);
 
-ALTER TABLE ONLY public.task_performance_bins
-    ADD CONSTRAINT task_performance_bins_pkey PRIMARY KEY (task_id, role, worker_id, bucket);
-
-ALTER TABLE ONLY public.task_performance_reports
-    ADD CONSTRAINT task_performance_reports_pkey PRIMARY KEY (id);
-
 ALTER TABLE ONLY public.task_performance_workers
     ADD CONSTRAINT task_performance_workers_pkey PRIMARY KEY (task_id, role, worker_id);
 
@@ -986,7 +955,7 @@ CREATE INDEX campaign_child_edit_history ON public.campaign_child_edits USING bt
 
 CREATE INDEX campaign_children_resource ON public.runs USING btree (parent_task_id, id) WHERE (spawn_kind = 'integration_campaign'::text);
 
-CREATE INDEX campaign_performance_recent ON public.task_performance_workers USING btree (campaign_task_id, last_at) INCLUDE (task_id, run_id, role, worker_id, first_at, revision);
+CREATE INDEX task_performance_workers_campaign ON public.task_performance_workers USING btree (campaign_task_id, last_at) INCLUDE (task_id, run_id, role, worker_id, first_at, revision);
 
 CREATE UNIQUE INDEX gammaboard_pending_export_path ON public.gammaboard_run_exports USING btree (path) WHERE (NOT completed);
 
@@ -1060,15 +1029,11 @@ CREATE INDEX idx_runtime_logs_source_node_uuid ON public.runtime_logs USING btre
 
 CREATE INDEX idx_runtime_logs_source_run_id ON public.runtime_logs USING btree (source, run_id, id DESC);
 
-CREATE INDEX task_performance_recent ON public.task_performance_reports USING btree (task_id, role, worker_id, created_at, id);
-
 CREATE INDEX task_performance_run ON public.task_performance_workers USING btree (run_id, task_id);
 
 CREATE UNIQUE INDEX uq_run_stage_snapshots_root ON public.run_stage_snapshots USING btree (run_id) WHERE ((queue_empty = true) AND (task_id IS NULL) AND (sequence_nr = 0));
 
 CREATE TRIGGER batch_results_available AFTER INSERT ON public.batch_results REFERENCING NEW TABLE AS inserted_results FOR EACH STATEMENT EXECUTE FUNCTION public.notify_completed_batches();
-
-CREATE TRIGGER campaign_cpu_change AFTER INSERT OR DELETE OR UPDATE ON public.task_worker_cpu_time FOR EACH ROW EXECUTE FUNCTION public.campaign_cpu_change();
 
 CREATE TRIGGER campaign_performance_change AFTER INSERT OR DELETE OR UPDATE ON public.task_performance_workers FOR EACH ROW EXECUTE FUNCTION public.campaign_performance_change();
 
@@ -1219,12 +1184,6 @@ ALTER TABLE ONLY public.runs
 ALTER TABLE ONLY public.sampler_aggregator_performance_latest
     ADD CONSTRAINT sampler_aggregator_performance_latest_run_id_worker_id_fkey FOREIGN KEY (run_id, worker_id) REFERENCES public.run_telemetry_workers(run_id, worker_id) ON DELETE CASCADE;
 
-ALTER TABLE ONLY public.task_performance_bins
-    ADD CONSTRAINT task_performance_bins_task_id_role_worker_id_fkey FOREIGN KEY (task_id, role, worker_id) REFERENCES public.task_performance_workers(task_id, role, worker_id) ON DELETE CASCADE;
-
-ALTER TABLE ONLY public.task_performance_reports
-    ADD CONSTRAINT task_performance_reports_task_id_role_worker_id_fkey FOREIGN KEY (task_id, role, worker_id) REFERENCES public.task_performance_workers(task_id, role, worker_id) ON DELETE CASCADE;
-
 ALTER TABLE ONLY public.task_performance_workers
     ADD CONSTRAINT task_performance_workers_campaign_task_id_fkey FOREIGN KEY (campaign_task_id) REFERENCES public.run_tasks(id) ON DELETE SET NULL;
 
@@ -1237,7 +1196,7 @@ ALTER TABLE ONLY public.task_performance_workers
 ALTER TABLE ONLY public.task_worker_cpu_time
     ADD CONSTRAINT task_worker_cpu_time_task_id_fkey FOREIGN KEY (task_id) REFERENCES public.run_tasks(id) ON DELETE CASCADE;
 
-INSERT INTO public.gammaboard_compatibility(singleton, model_version) VALUES (true, 21);
+INSERT INTO public.gammaboard_compatibility(singleton, model_version) VALUES (true, 22);
 INSERT INTO public.gammaboard_instance_control(singleton) VALUES (true);
 RESET check_function_bodies;
 
@@ -1286,7 +1245,12 @@ CREATE TABLE task_publications(
     task_id bigint REFERENCES run_tasks(id) ON DELETE CASCADE,
     version integer NOT NULL DEFAULT 1,body jsonb NOT NULL,created_at timestamptz NOT NULL DEFAULT now(),
     content_hash text,
-    purpose text NOT NULL DEFAULT 'scientific' CHECK(purpose IN ('scientific','derived'))
+    purpose text NOT NULL DEFAULT 'scientific' CHECK(purpose IN ('scientific','derived')),
+    -- Hard transaction-boundary budgets are per scientific result type. A custom
+    -- sampler output is a different type from its recovery accumulator.
+    result_type text GENERATED ALWAYS AS (
+        CASE WHEN body->>'kind' IN ('empty','vector','gammaloop','stratified','full_vector')
+            THEN 'accumulator' ELSE 'output' END) STORED
 );
 CREATE INDEX task_publication_latest ON task_publications(run_id,task_id,id DESC);
 CREATE INDEX task_publication_content ON task_publications(run_id,task_id,content_hash);
@@ -1398,13 +1362,11 @@ CREATE INDEX task_plot_history_task ON task_plot_history(run_id,task_id,id DESC)
 CREATE INDEX task_plot_history_compaction ON task_plot_history(task_id,created_at,id);
 -- Share live history at commit; the first later publication makes a bounded
 -- row-wise recovery copy. Never pack every history point into one JSONB array.
-ALTER TABLE run_sampler_checkpoints ADD COLUMN plot_snapshot_shared boolean NOT NULL DEFAULT true;
 CREATE TABLE task_plot_checkpoints (
     LIKE task_plot_history INCLUDING ALL,
     FOREIGN KEY(run_id) REFERENCES runs(id) ON DELETE CASCADE,
     FOREIGN KEY(task_id) REFERENCES run_tasks(id) ON DELETE CASCADE
 );
-ALTER TABLE run_tasks ADD COLUMN plot_history_revision bigint NOT NULL DEFAULT 0;
 CREATE FUNCTION retain_plot_history() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE first_time timestamptz; width_ms double precision := 2000; duration_ms double precision; removed bigint;
 BEGIN
@@ -1434,11 +1396,7 @@ END $$;
 CREATE TRIGGER retain_plot_history AFTER INSERT OR UPDATE OF sampler_uptime_ms ON persisted_observable_snapshots
     FOR EACH ROW EXECUTE FUNCTION retain_plot_history();
 
--- Hard transaction-boundary budgets, per scientific result type. A custom sampler
--- output is a different type from its recovery accumulator, not another variant.
-ALTER TABLE task_publications ADD COLUMN result_type text GENERATED ALWAYS AS (
-    CASE WHEN body->>'kind' IN ('empty','vector','gammaloop','stratified','full_vector')
-        THEN 'accumulator' ELSE 'output' END) STORED;
+-- Hard transaction-boundary budgets, per result type.
 CREATE INDEX publication_retention_budget ON task_publications(task_id,purpose,result_type);
 CREATE FUNCTION enforce_publication_budget() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE child boolean; limit_count integer; retained integer;
@@ -1452,16 +1410,6 @@ BEGIN
 END $$;
 CREATE CONSTRAINT TRIGGER publication_retention_budget AFTER INSERT OR UPDATE ON task_publications
     DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION enforce_publication_budget();
-
--- Completed executions cannot be recovered in place. Their task performance is
--- authoritative; stage/sampler handoff does not consume a telemetry recovery copy.
-CREATE FUNCTION release_completed_performance_copy() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN
-    IF NEW.state='completed' THEN UPDATE run_sampler_checkpoints SET performance_snapshot=NULL WHERE task_id=NEW.id; END IF;
-    RETURN NEW;
-END $$;
-CREATE TRIGGER release_completed_performance_copy AFTER UPDATE OF state ON run_tasks
-    FOR EACH ROW EXECUTE FUNCTION release_completed_performance_copy();
 
 -- A live sampler drains and acknowledges its own work. A disconnected
 -- sampler can hand off only when recovery already represents all issued work.
@@ -1482,3 +1430,299 @@ LANGUAGE sql STABLE AS $$
             OR COALESCE(jsonb_array_length(c.sampler_checkpoint#>'{runtime_state,generation,training_groups}'),0)>0)
     )
 $$;
+
+-- Task performance series. Every vector is additive with the layout of
+-- src/performance/series.rs; SQL fills only the slots that need the server's
+-- clock (1 worker-ms, 2 intervals, 6 unavailable seconds, 8 rate seconds,
+-- 30 database-usage ms). Bins are aligned to absolute time: `recent` keeps
+-- 2-second bins for the last five minutes, `bins` keeps the whole history at
+-- the series level's width 2000 ms * 2^level, at most 600 bins per role.
+-- Doubling the width merges adjacent pairs exactly.
+CREATE FUNCTION perf_add(a double precision[], b double precision[]) RETURNS double precision[]
+LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
+    SELECT CASE WHEN a IS NULL THEN b WHEN b IS NULL THEN a ELSE
+        ARRAY(SELECT COALESCE(x,0)+COALESCE(y,0) FROM unnest(a,b) WITH ORDINALITY AS u(x,y,i) ORDER BY i) END
+$$;
+CREATE FUNCTION perf_scale(a double precision[], f double precision) RETURNS double precision[]
+LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
+    SELECT CASE WHEN a IS NULL THEN NULL ELSE ARRAY(SELECT x*f FROM unnest(a) WITH ORDINALITY AS u(x,i) ORDER BY i) END
+$$;
+CREATE AGGREGATE perf_sum(double precision[]) (SFUNC=perf_add, STYPE=double precision[], PARALLEL=SAFE);
+CREATE FUNCTION perf_level(first_ms bigint, last_ms bigint) RETURNS integer
+LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE AS $$
+DECLARE l integer := 0;
+BEGIN
+    WHILE last_ms/(2000::bigint<<l) - first_ms/(2000::bigint<<l) >= 600 LOOP l := l+1; END LOOP;
+    RETURN l;
+END $$;
+-- Apportion an interval's vector to aligned bins by overlap; bins ending at or
+-- before `p_lo` are skipped (but keep their share of the interval).
+CREATE FUNCTION perf_split(p_from bigint, p_to bigint, p_v double precision[], p_width bigint, p_lo bigint)
+RETURNS TABLE(start_ms bigint, from_ms bigint, to_ms bigint, v double precision[])
+LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
+    SELECT k*p_width, GREATEST(p_from,k*p_width), LEAST(p_to,(k+1)*p_width),
+        perf_scale(p_v,(LEAST(p_to,(k+1)*p_width)-GREATEST(p_from,k*p_width))::double precision/(p_to-p_from))
+    FROM generate_series(GREATEST(p_from,COALESCE(p_lo,p_from))/p_width,(p_to-1)/p_width) AS k
+    WHERE p_from<p_to AND p_v IS NOT NULL
+$$;
+
+CREATE TABLE task_performance_series (
+    task_id bigint PRIMARY KEY REFERENCES run_tasks(id) ON DELETE CASCADE,
+    run_id integer NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    campaign_task_id bigint REFERENCES run_tasks(id) ON DELETE SET NULL,
+    level integer NOT NULL DEFAULT 0,
+    first_ms bigint NOT NULL,
+    last_ms bigint NOT NULL,
+    revision bigint NOT NULL DEFAULT 0,
+    -- Included in the campaign's frozen series; later reports are refused.
+    folded boolean NOT NULL DEFAULT false
+);
+CREATE INDEX task_performance_campaign ON task_performance_series(campaign_task_id,last_ms) INCLUDE (first_ms,run_id,folded,revision);
+CREATE TRIGGER task_performance_series_owner BEFORE INSERT ON task_performance_series FOR EACH ROW EXECUTE FUNCTION campaign_performance_owner();
+CREATE TABLE task_performance_bins (
+    task_id bigint NOT NULL REFERENCES task_performance_series(task_id) ON DELETE CASCADE,
+    role text NOT NULL,
+    start_ms bigint NOT NULL,
+    from_ms bigint NOT NULL,
+    to_ms bigint NOT NULL,
+    v double precision[] NOT NULL,
+    PRIMARY KEY (task_id,role,start_ms)
+);
+CREATE TABLE task_performance_recent (LIKE task_performance_bins INCLUDING ALL,
+    FOREIGN KEY (task_id) REFERENCES task_performance_series(task_id) ON DELETE CASCADE);
+-- Inactive campaign children, folded once. Live campaign views add the
+-- series of children that are still unfolded.
+CREATE TABLE campaign_performance_series (
+    task_id bigint PRIMARY KEY REFERENCES run_tasks(id) ON DELETE CASCADE,
+    level integer NOT NULL DEFAULT 0,
+    first_ms bigint NOT NULL,
+    last_ms bigint NOT NULL,
+    revision bigint NOT NULL DEFAULT 0
+);
+CREATE TABLE campaign_performance_bins (LIKE task_performance_bins INCLUDING ALL,
+    FOREIGN KEY (task_id) REFERENCES campaign_performance_series(task_id) ON DELETE CASCADE);
+CREATE TABLE campaign_performance_recent (LIKE task_performance_bins INCLUDING ALL,
+    FOREIGN KEY (task_id) REFERENCES campaign_performance_series(task_id) ON DELETE CASCADE);
+
+-- One accepted report, in one statement and one round trip. `p` carries the
+-- report (`task`, `metrics`, `rss`), the identity of the publisher's previous
+-- report (`expect`) and its contributions: `interval` {from, v, count, busy},
+-- `traffic` {from, v} (a null `from` means the previous report's time) and
+-- `point` (whole-report observations). A publisher whose previous report is
+-- not the stored one receives it (`stale`) and recomputes.
+CREATE FUNCTION record_task_performance(p_run integer, p_role text, p_worker text, p jsonb, p_at timestamptz)
+RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE
+    _task bigint := (p->>'task')::bigint;
+    _m jsonb := p->'metrics';
+    _now timestamptz; _now_ms bigint; _last_ms bigint;
+    _s record; _w record;
+    _a bigint; _ta bigint; _seconds double precision;
+    _iv double precision[]; _tv double precision[]; _pv double precision[]; _total double precision[];
+    _first bigint; _level integer; _width bigint; _report jsonb; _c campaign_performance_series;
+BEGIN
+    PERFORM pg_advisory_xact_lock_shared(_task # x'4742504500000000'::bigint);
+    IF NOT EXISTS(SELECT 1 FROM run_tasks WHERE id=_task AND run_id=p_run AND performance_generation=(_m->>'task_generation')::bigint) THEN
+        RETURN '{"status":"generation"}';
+    END IF;
+    IF NOT EXISTS(SELECT 1 FROM nodes WHERE name=p_worker AND uuid=_m->>'node_uuid' AND lease_expires_at>now() AND active_run_id=p_run AND active_role=p_role) THEN
+        RETURN '{"status":"lease"}';
+    END IF;
+    _now := date_trunc('milliseconds',COALESCE(p_at,clock_timestamp()));
+    _now_ms := floor(extract(epoch FROM _now)*1000)::bigint;
+    SELECT * INTO _w FROM task_performance_workers WHERE task_id=_task AND role=p_role AND worker_id=p_worker FOR UPDATE;
+    IF ROW(p#>>'{expect,epoch}',(p#>>'{expect,generation}')::bigint,(p#>>'{expect,sequence}')::bigint)
+        IS DISTINCT FROM ROW(_w.epoch,_w.generation,_w.sequence) THEN
+        RETURN jsonb_build_object('status','stale','previous',_w.previous);
+    END IF;
+    _last_ms := floor(extract(epoch FROM _w.last_at)*1000)::bigint;
+    IF _last_ms>=_now_ms THEN RETURN '{"status":"rejected"}'; END IF;
+    -- Serialises this task's publications for the few statements below.
+    INSERT INTO task_performance_series AS s0 (task_id,run_id,first_ms,last_ms) VALUES(_task,p_run,_now_ms,_now_ms)
+        ON CONFLICT(task_id) DO UPDATE SET revision=s0.revision+1 RETURNING * INTO _s;
+    IF jsonb_typeof(p->'interval')='object' THEN
+        _a := COALESCE((p#>>'{interval,from}')::bigint,_last_ms);
+        IF _a<_now_ms THEN
+            _iv := ARRAY(SELECT x::double precision FROM jsonb_array_elements_text(p#>'{interval,v}') WITH ORDINALITY AS e(x,i) ORDER BY i);
+            _seconds := (_now_ms-_a)/1000.0;
+            _iv[1] := _now_ms-_a; _iv[2] := 1;
+            IF (p#>>'{interval,count}')::boolean THEN _iv[8] := _seconds; END IF;
+            IF NOT (p#>>'{interval,busy}')::boolean THEN _iv[6] := _seconds; END IF;
+        ELSE _a := NULL; END IF;
+    END IF;
+    IF jsonb_typeof(p->'traffic')='object' THEN
+        -- Even a first report in its meter's starting millisecond has an interval.
+        _ta := COALESCE((p#>>'{traffic,from}')::bigint,_last_ms);
+        IF _ta IS NOT NULL THEN
+            _ta := LEAST(_ta,_now_ms-1);
+            _tv := ARRAY(SELECT x::double precision FROM jsonb_array_elements_text(p#>'{traffic,v}') WITH ORDINALITY AS e(x,i) ORDER BY i);
+            _tv[30] := _now_ms-_ta;
+        END IF;
+    END IF;
+    IF jsonb_typeof(p->'point')='array' THEN
+        _pv := ARRAY(SELECT x::double precision FROM jsonb_array_elements_text(p->'point') WITH ORDINALITY AS e(x,i) ORDER BY i);
+    END IF;
+    _total := COALESCE(perf_add(perf_add(_iv,_tv),_pv),'{}');
+    _first := LEAST(_s.first_ms,_a,_ta,_now_ms);
+    _level := GREATEST(_s.level,perf_level(_first,_now_ms));
+    IF _level>_s.level THEN
+        _width := 2000::bigint<<_level;
+        INSERT INTO task_performance_bins(task_id,role,start_ms,from_ms,to_ms,v)
+            SELECT b.task_id,b.role,b.start_ms-b.start_ms%_width,min(b.from_ms),max(b.to_ms),perf_sum(b.v ORDER BY b.start_ms)
+            FROM task_performance_bins b WHERE b.task_id=_task GROUP BY 1,2,3
+            ON CONFLICT(task_id,role,start_ms) DO UPDATE SET from_ms=excluded.from_ms,to_ms=excluded.to_ms,v=excluded.v;
+        DELETE FROM task_performance_bins WHERE task_id=_task AND start_ms%_width<>0;
+    END IF;
+    _width := 2000::bigint<<_level;
+    UPDATE task_performance_series SET first_ms=_first,last_ms=GREATEST(last_ms,_now_ms),level=_level WHERE task_id=_task;
+    -- Bins in key order, so concurrent publishers of one task never deadlock.
+    INSERT INTO task_performance_recent AS b0 (task_id,role,start_ms,from_ms,to_ms,v)
+        SELECT _task,p_role,x.start_ms,min(x.from_ms),max(x.to_ms),perf_sum(x.v) FROM (
+            SELECT * FROM perf_split(_a,_now_ms,_iv,2000,_now_ms-300000)
+            UNION ALL SELECT * FROM perf_split(_ta,_now_ms,_tv,2000,_now_ms-300000)
+            UNION ALL SELECT (_now_ms-1)-(_now_ms-1)%2000,_now_ms-1,_now_ms,_pv WHERE _pv IS NOT NULL
+        ) x GROUP BY x.start_ms ORDER BY x.start_ms
+        ON CONFLICT(task_id,role,start_ms) DO UPDATE SET from_ms=LEAST(b0.from_ms,excluded.from_ms),to_ms=GREATEST(b0.to_ms,excluded.to_ms),v=perf_add(b0.v,excluded.v);
+    DELETE FROM task_performance_recent WHERE task_id=_task AND start_ms<_now_ms-302000;
+    INSERT INTO task_performance_bins AS b0 (task_id,role,start_ms,from_ms,to_ms,v)
+        SELECT _task,p_role,x.start_ms,min(x.from_ms),max(x.to_ms),perf_sum(x.v) FROM (
+            SELECT * FROM perf_split(_a,_now_ms,_iv,_width,NULL)
+            UNION ALL SELECT * FROM perf_split(_ta,_now_ms,_tv,_width,NULL)
+            UNION ALL SELECT (_now_ms-1)-(_now_ms-1)%_width,_now_ms-1,_now_ms,_pv WHERE _pv IS NOT NULL
+        ) x GROUP BY x.start_ms ORDER BY x.start_ms
+        ON CONFLICT(task_id,role,start_ms) DO UPDATE SET from_ms=LEAST(b0.from_ms,excluded.from_ms),to_ms=GREATEST(b0.to_ms,excluded.to_ms),v=perf_add(b0.v,excluded.v);
+    IF _s.folded THEN
+        -- A late report of a folded child (a final flush after completion)
+        -- adds the same parts to the frozen campaign series.
+        _c := campaign_performance_extend(_s.campaign_task_id,_level,_first,_now_ms);
+        _width := 2000::bigint<<_c.level;
+        INSERT INTO campaign_performance_recent AS b0 (task_id,role,start_ms,from_ms,to_ms,v)
+            SELECT _c.task_id,p_role,x.start_ms,min(x.from_ms),max(x.to_ms),perf_sum(x.v) FROM (
+                SELECT * FROM perf_split(_a,_now_ms,_iv,2000,_c.last_ms-300000)
+                UNION ALL SELECT * FROM perf_split(_ta,_now_ms,_tv,2000,_c.last_ms-300000)
+                UNION ALL SELECT (_now_ms-1)-(_now_ms-1)%2000,_now_ms-1,_now_ms,_pv WHERE _pv IS NOT NULL AND _now_ms>_c.last_ms-300000
+            ) x GROUP BY x.start_ms ORDER BY x.start_ms
+            ON CONFLICT(task_id,role,start_ms) DO UPDATE SET from_ms=LEAST(b0.from_ms,excluded.from_ms),to_ms=GREATEST(b0.to_ms,excluded.to_ms),v=perf_add(b0.v,excluded.v);
+        DELETE FROM campaign_performance_recent WHERE task_id=_c.task_id AND start_ms<_c.last_ms-302000;
+        INSERT INTO campaign_performance_bins AS b0 (task_id,role,start_ms,from_ms,to_ms,v)
+            SELECT _c.task_id,p_role,x.start_ms,min(x.from_ms),max(x.to_ms),perf_sum(x.v) FROM (
+                SELECT * FROM perf_split(_a,_now_ms,_iv,_width,NULL)
+                UNION ALL SELECT * FROM perf_split(_ta,_now_ms,_tv,_width,NULL)
+                UNION ALL SELECT (_now_ms-1)-(_now_ms-1)%_width,_now_ms-1,_now_ms,_pv WHERE _pv IS NOT NULL
+            ) x GROUP BY x.start_ms ORDER BY x.start_ms
+            ON CONFLICT(task_id,role,start_ms) DO UPDATE SET from_ms=LEAST(b0.from_ms,excluded.from_ms),to_ms=GREATEST(b0.to_ms,excluded.to_ms),v=perf_add(b0.v,excluded.v);
+    ELSIF _s.campaign_task_id IS NOT NULL AND EXISTS(SELECT 1 FROM run_tasks WHERE id=_task AND state IN ('completed','failed')) THEN
+        -- The first report of a child that already finished.
+        PERFORM campaign_performance_fold(_task,_s.campaign_task_id,_level,_first,GREATEST(_s.last_ms,_now_ms),1);
+        UPDATE task_performance_series SET folded=true WHERE task_id=_task;
+    END IF;
+    _report := jsonb_build_object('run_id',p_run,'worker_id',p_worker,'created_at',_now,'metrics',_m,'rss_bytes',p->'rss');
+    INSERT INTO task_performance_workers AS w0 (task_id,run_id,role,worker_id,first_at,last_at,epoch,generation,sequence,previous,total,recent)
+        VALUES(_task,p_run,p_role,p_worker,to_timestamp(LEAST(_a,_ta,_now_ms)/1000.0),_now,_m->>'epoch',(_m->>'task_generation')::bigint,
+            (_m->>'report_sequence')::bigint,_report,_total,_total)
+        ON CONFLICT(task_id,role,worker_id) DO UPDATE SET first_at=LEAST(w0.first_at,excluded.first_at),last_at=excluded.last_at,
+            epoch=excluded.epoch,generation=excluded.generation,sequence=excluded.sequence,previous=excluded.previous,
+            total=perf_add(w0.total,excluded.total),
+            recent=perf_add(perf_scale(w0.recent,exp(-extract(epoch FROM excluded.last_at-w0.last_at)::double precision/60.0)),excluded.recent),
+            revision=w0.revision+1;
+    INSERT INTO run_telemetry_workers(run_id,worker_id) VALUES(p_run,p_worker) ON CONFLICT DO NOTHING;
+    IF p_role='evaluator' THEN
+        INSERT INTO evaluator_performance_latest(run_id,worker_id,id,metrics,rss_bytes,created_at)
+            VALUES(p_run,p_worker,(_m->>'report_sequence')::bigint,_m,(p->>'rss')::bigint,_now)
+            ON CONFLICT(run_id,worker_id) DO UPDATE SET id=excluded.id,metrics=excluded.metrics,rss_bytes=excluded.rss_bytes,created_at=excluded.created_at;
+    ELSE
+        INSERT INTO sampler_aggregator_performance_latest(run_id,worker_id,id,metrics,rss_bytes,created_at)
+            VALUES(p_run,p_worker,(_m->>'report_sequence')::bigint,_m,(p->>'rss')::bigint,_now)
+            ON CONFLICT(run_id,worker_id) DO UPDATE SET id=excluded.id,metrics=excluded.metrics,rss_bytes=excluded.rss_bytes,created_at=excluded.created_at;
+    END IF;
+    RETURN jsonb_build_object('status','ok','created_at',_now);
+END $$;
+
+-- Cover [_first,_last] in a campaign's frozen series at `_level` or coarser
+-- (never finer than any child it holds), merging stored bins pairwise.
+CREATE FUNCTION campaign_performance_extend(_campaign bigint, _level integer, _first bigint, _last bigint)
+RETURNS campaign_performance_series LANGUAGE plpgsql AS $$
+DECLARE _c campaign_performance_series; _target integer; _width bigint;
+BEGIN
+    INSERT INTO campaign_performance_series AS c0 (task_id,level,first_ms,last_ms) VALUES(_campaign,_level,_first,_last)
+        ON CONFLICT(task_id) DO UPDATE SET first_ms=LEAST(c0.first_ms,excluded.first_ms),last_ms=GREATEST(c0.last_ms,excluded.last_ms),revision=c0.revision+1
+        RETURNING * INTO _c;
+    _target := GREATEST(_c.level,_level,perf_level(_c.first_ms,_c.last_ms));
+    IF _target>_c.level THEN
+        _width := 2000::bigint<<_target;
+        INSERT INTO campaign_performance_bins(task_id,role,start_ms,from_ms,to_ms,v)
+            SELECT b.task_id,b.role,b.start_ms-b.start_ms%_width,min(b.from_ms),max(b.to_ms),perf_sum(b.v ORDER BY b.start_ms)
+            FROM campaign_performance_bins b WHERE b.task_id=_campaign GROUP BY 1,2,3
+            ON CONFLICT(task_id,role,start_ms) DO UPDATE SET from_ms=excluded.from_ms,to_ms=excluded.to_ms,v=excluded.v;
+        DELETE FROM campaign_performance_bins WHERE task_id=_campaign AND start_ms%_width<>0;
+        UPDATE campaign_performance_series SET level=_target WHERE task_id=_campaign RETURNING * INTO _c;
+    END IF;
+    RETURN _c;
+END $$;
+-- Add (+1) or remove (-1) one child task's series in its campaign's frozen
+-- series. Removal only updates existing campaign bins: it can run while a
+-- cascade is deleting the campaign itself.
+CREATE FUNCTION campaign_performance_fold(_task bigint, _campaign bigint, _level integer, _first bigint, _last bigint, _sign double precision)
+RETURNS void LANGUAGE plpgsql AS $$
+DECLARE _c campaign_performance_series; _width bigint;
+BEGIN
+    IF _campaign IS NULL THEN RETURN; END IF;
+    IF _sign>0 THEN
+        _c := campaign_performance_extend(_campaign,_level,_first,_last);
+        _width := 2000::bigint<<_c.level;
+        INSERT INTO campaign_performance_bins AS b0 (task_id,role,start_ms,from_ms,to_ms,v)
+            SELECT _campaign,b.role,b.start_ms-b.start_ms%_width,min(b.from_ms),max(b.to_ms),perf_sum(b.v ORDER BY b.start_ms)
+            FROM task_performance_bins b WHERE b.task_id=_task GROUP BY 2,3 ORDER BY 3,2
+            ON CONFLICT(task_id,role,start_ms) DO UPDATE SET from_ms=LEAST(b0.from_ms,excluded.from_ms),to_ms=GREATEST(b0.to_ms,excluded.to_ms),v=perf_add(b0.v,excluded.v);
+        INSERT INTO campaign_performance_recent AS b0 (task_id,role,start_ms,from_ms,to_ms,v)
+            SELECT _campaign,r.role,r.start_ms,r.from_ms,r.to_ms,r.v FROM task_performance_recent r
+            WHERE r.task_id=_task AND r.start_ms>=_c.last_ms-302000 ORDER BY r.start_ms,r.role
+            ON CONFLICT(task_id,role,start_ms) DO UPDATE SET from_ms=LEAST(b0.from_ms,excluded.from_ms),to_ms=GREATEST(b0.to_ms,excluded.to_ms),v=perf_add(b0.v,excluded.v);
+        DELETE FROM campaign_performance_recent WHERE task_id=_campaign AND start_ms<_c.last_ms-302000;
+    ELSE
+        SELECT * INTO _c FROM campaign_performance_series WHERE task_id=_campaign FOR UPDATE;
+        IF NOT FOUND THEN RETURN; END IF;
+        UPDATE campaign_performance_series SET revision=revision+1 WHERE task_id=_campaign;
+        _width := 2000::bigint<<_c.level;
+        UPDATE campaign_performance_bins b0 SET v=perf_add(b0.v,perf_scale(d.v,-1)) FROM (
+            SELECT b.role,b.start_ms-b.start_ms%_width AS k,perf_sum(b.v ORDER BY b.start_ms) AS v
+            FROM task_performance_bins b WHERE b.task_id=_task GROUP BY 1,2) d
+            WHERE b0.task_id=_campaign AND b0.role=d.role AND b0.start_ms=d.k;
+        UPDATE campaign_performance_recent b0 SET v=perf_add(b0.v,perf_scale(r.v,-1)) FROM task_performance_recent r
+            WHERE r.task_id=_task AND b0.task_id=_campaign AND b0.role=r.role AND b0.start_ms=r.start_ms;
+    END IF;
+END $$;
+-- Finished children are folded once; a reopened child is removed again.
+CREATE FUNCTION campaign_performance_state() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE _s record; _done boolean := NEW.state IN ('completed','failed');
+BEGIN
+    IF (OLD.state IN ('completed','failed'))=_done THEN RETURN NULL; END IF;
+    SELECT * INTO _s FROM task_performance_series WHERE task_id=NEW.id FOR UPDATE;
+    IF NOT FOUND OR _s.campaign_task_id IS NULL OR _s.folded=_done THEN RETURN NULL; END IF;
+    PERFORM campaign_performance_fold(_s.task_id,_s.campaign_task_id,_s.level,_s.first_ms,_s.last_ms,CASE WHEN _done THEN 1 ELSE -1 END);
+    UPDATE task_performance_series SET folded=_done WHERE task_id=NEW.id;
+    RETURN NULL;
+END $$;
+CREATE TRIGGER campaign_performance_state AFTER UPDATE OF state ON run_tasks
+    FOR EACH ROW EXECUTE FUNCTION campaign_performance_state();
+-- A deleted child leaves the frozen campaign series.
+CREATE FUNCTION campaign_performance_forget() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF OLD.folded THEN
+        PERFORM campaign_performance_fold(OLD.task_id,OLD.campaign_task_id,OLD.level,OLD.first_ms,OLD.last_ms,-1);
+    END IF;
+    RETURN OLD;
+END $$;
+CREATE TRIGGER campaign_performance_forget BEFORE DELETE ON task_performance_series
+    FOR EACH ROW EXECUTE FUNCTION campaign_performance_forget();
+CREATE FUNCTION campaign_performance_reparent(child integer, parent bigint) RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM campaign_performance_fold(task_id,campaign_task_id,level,first_ms,last_ms,-1)
+        FROM task_performance_series WHERE run_id=child AND folded;
+    UPDATE task_performance_series SET campaign_task_id=parent,folded=false WHERE run_id=child;
+    PERFORM campaign_performance_fold(s.task_id,s.campaign_task_id,s.level,s.first_ms,s.last_ms,1)
+        FROM task_performance_series s JOIN run_tasks t ON t.id=s.task_id
+        WHERE s.run_id=child AND s.campaign_task_id IS NOT NULL AND t.state IN ('completed','failed');
+    UPDATE task_performance_series s SET folded=true FROM run_tasks t
+        WHERE t.id=s.task_id AND s.run_id=child AND s.campaign_task_id IS NOT NULL AND t.state IN ('completed','failed');
+END $$;

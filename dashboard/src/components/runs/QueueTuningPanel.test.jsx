@@ -14,13 +14,6 @@ describe("queue tuning", () => {
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Apply" })); });
     expect(onSave).toHaveBeenCalledWith({ ...defaults, target_batch_eval_ms: 500, fixed_batch_size: 4096 });
   });
-  test("omits obsolete controls from old stored defaults", async () => {
-    const onSave = vi.fn();
-    render(<QueueTuningPanel {...props} run={{ queue_tuning_defaults: { ...defaults, queue_buffer: 8, bulk_sample_generation: false } }} onSave={onSave} />);
-    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Apply" })); });
-    expect(onSave).toHaveBeenCalledWith(defaults);
-    expect(screen.queryByRole("switch")).not.toBeInTheDocument();
-  });
   test("rejects a nonpositive evaluation target", async () => {
     const onSave = vi.fn();
     render(<QueueTuningPanel {...props} onSave={onSave} />);
@@ -75,7 +68,7 @@ test("advanced settings inherit defaults, remain editable for inference, and sur
 
 test("advanced controls explain fixed-size precedence and preserve disabled overrides", async () => {
   const onSave = vi.fn();
-  const queue_tuning = { fixed_batch_size: 128, training_scheduling: "regular", min_training_batch_eval_ms: 3 };
+  const queue_tuning = { fixed_batch_size: 128, training_scheduling: "uniform", min_training_batch_eval_ms: 3 };
   render(<QueueTuningPanel {...props} task={{ ...props.task, queue_tuning }} onSave={onSave} />);
   fireEvent.click(screen.getByRole("button", { name: "Advanced" }));
   expect(screen.getByText("Fixed evaluator batch size overrides these options.")).toBeVisible();
@@ -83,7 +76,7 @@ test("advanced controls explain fixed-size precedence and preserve disabled over
   expect(screen.getByRole("combobox", { name: "Batch scheduling" })).toHaveAttribute("aria-disabled", "true");
   expect(screen.getByRole("spinbutton", { name: "Minimum useful batch time (ms)" })).toBeDisabled();
   await act(async () => fireEvent.click(screen.getByRole("button", { name: "Apply" })));
-  expect(onSave).toHaveBeenCalledWith({ ...defaults, ...queue_tuning, training_scheduling: "uniform" });
+  expect(onSave).toHaveBeenCalledWith({ ...defaults, ...queue_tuning });
 });
 
 test("invalid useful time is rejected and individual advanced overrides can be cleared", async () => {

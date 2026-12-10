@@ -367,13 +367,10 @@ def readout(root, cpus):
             proto = prototype(root, arm, fixture)
             common.write_json(out / "prototype.json", proto)
             with PrivateSession(root / arm / "bin/gammaboard", out, budget=1800, offset=125, infrastructure_cpus=cpus[:2], shared_buffers="128MB") as session:
-                # The historical fixture replay tool consumes these staging tables;
-                # production no longer retains an instance-wide report history.
                 with psycopg.connect(session.database) as conn:
                     conn.execute('CREATE EXTENSION IF NOT EXISTS pg_stat_statements')
-                    for role in ["evaluator", "sampler_aggregator"]:
-                        conn.execute(f"CREATE TABLE IF NOT EXISTS {role}_performance_history(id bigserial primary key,run_id int,worker_id text,metrics jsonb,rss_bytes bigint,created_at timestamptz)")
-                campaign_scaling.seed(SimpleNamespace(database=session.database, prototype=out / "prototype.json", output=out / "fixture", publisher=root / arm / "bin/task_performance",
+                publisher = root / arm / "bin/campaign_publish"
+                campaign_scaling.seed(SimpleNamespace(database=session.database, prototype=out / "prototype.json", output=out / "fixture", publisher=publisher,
                                                      recorded_end="2026-12-06T20:00:00+00:00", cases=[(10,0),(10,4),(50,0),(50,4)]))
                 data = json.loads((out / "fixture/fixture.json").read_text())
                 publications=standalone_readout_runs(session.database,data)
@@ -395,8 +392,7 @@ def readout(root, cpus):
                     return [('campaign',case['run'],case['task']),('regular',case['regular']['run'],case['regular']['task'])]
                 for phase in ["initial", "unchanged", "changed", "transition", "restart"]:
                     if phase == "changed":
-                        campaign_scaling.publish(session.database, publications, 1)
-                        subprocess.run([str(root / arm / "bin/task_performance"), session.database], check=True, stdout=subprocess.DEVNULL)
+                        campaign_scaling.publish(session.database, publications, 1, publisher, out / "fixture/changed.jsonl")
                     elif phase == "transition":
                         with psycopg.connect(session.database) as conn:
                             for case in publications["cases"]:

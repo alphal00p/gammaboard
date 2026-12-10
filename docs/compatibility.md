@@ -11,7 +11,7 @@ helper revisions. Package versions alone do not establish format compatibility.
 | Process protocol | `gammaboard-jsonrpc-v10` |
 | Selected-output evaluator contract | `gammaboard-evaluation-v3` |
 | Selected-output binary encoding | `gammaboard-evaluation-binary-v3` |
-| Database model | 21 |
+| Database model | 22 |
 | Batch accumulator payload | `GBAC` followed by byte `0x03` (compressed MessagePack and FeynKit deltas) |
 | Sampler checkpoint / saved sampler envelope | 10 |
 | Queue envelope | `GBQ` + `0x04`; guided packets use `0x05` to disable input prefetch |
@@ -19,8 +19,10 @@ helper revisions. Package versions alone do not establish format compatibility.
 | Management API | `/api/v1` |
 | Result export/import bundle | 5 |
 
-[Runtime checks](../src/compatibility.rs) reject unsupported formats. Model 21 is a
-fresh deployment for FeynKit observable protocol 5 (independent aggregates 3): the
+[Runtime checks](../src/compatibility.rs) reject unsupported formats. Model 22 is a
+fresh deployment for FeynKit observable protocol 5 (independent aggregates 3) with
+additive task and campaign performance series instead of model 21's retained
+reports and campaign performance mirror: the
 migration chain is again a single initial schema, and there are no readers for
 earlier observable snapshots, accumulator payloads, checkpoints, campaign baselines
 or result bundles. Recreate the database and runs from their cards. This decision is
@@ -31,8 +33,8 @@ helper; see [state preparation and observable contracts](gammaloop-observables.m
 Current evaluators require the descriptor-based selected-output API; the old
 `eval_batch`/`eval` methods, fixed `output` cards and observable binary-v1 codec
 are not accepted. Accumulator payloads use one tagged representation, with explicit
-projection and moment metadata. Startup does not import `state.json`. Public
-configuration and API naming aliases remain available.
+projection and moment metadata. Startup does not import `state.json`. Renamed
+configuration keys, CLI spellings and API names have no aliases.
 
 Task performance retains lifetime totals, bounded five-minute reports, compact
 graphs and recovery-checkpoint copies. Dashboard and campaign reductions are

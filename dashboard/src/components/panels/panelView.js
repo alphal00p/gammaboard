@@ -2,15 +2,6 @@ export const isObject = (value) => value && typeof value === "object" && !Array.
 
 export const FULL_ZOOM = Object.freeze({ start: 0, end: 100 });
 
-export const HISTORY_X_AXIS_MODE_WALL_TIME = "wall_time";
-export const HISTORY_X_AXIS_MODE_SAMPLER_UPTIME = "sampler_uptime";
-export const HISTORY_X_AXIS_MODE_COMPLETED_SAMPLES = "completed_samples";
-export const HISTORY_X_AXIS_MODE_SET = new Set([
-  HISTORY_X_AXIS_MODE_WALL_TIME,
-  HISTORY_X_AXIS_MODE_SAMPLER_UPTIME,
-  HISTORY_X_AXIS_MODE_COMPLETED_SAMPLES,
-]);
-
 export const isSharedHistoryTimeseriesPanelSpec = (spec) => {
   const kind = String(spec?.kind || "");
   const history = String(spec?.history || "");
@@ -39,11 +30,6 @@ export const readTailPinnedFromPanelValue = (value, fallback = true) => {
   return zoom ? zoom.end >= 99.5 : fallback;
 };
 
-export const readHistoryXAxisModeFromPanelValue = (value, fallback = HISTORY_X_AXIS_MODE_WALL_TIME) => {
-  const mode = isObject(value) ? value.xAxisMode : null;
-  return HISTORY_X_AXIS_MODE_SET.has(mode) ? mode : fallback;
-};
-
 export const writeZoomPanelValue = (current, zoom, tailPinned = null, yZoom = undefined) => {
   const next = isObject(current) ? { ...current } : {};
   next.zoom = normalizeZoomRange(zoom) || FULL_ZOOM;
@@ -56,12 +42,10 @@ export const extractSharedHistoryView = (value) => {
   if (!isObject(value)) return null;
   const zoom = normalizeZoomRange(value.zoom);
   const hasTailPinned = typeof value.tailPinned === "boolean";
-  const xAxisMode = HISTORY_X_AXIS_MODE_SET.has(value.xAxisMode) ? value.xAxisMode : null;
-  if (!zoom && !hasTailPinned && !xAxisMode) return null;
+  if (!zoom && !hasTailPinned) return null;
   const shared = {};
   if (zoom) shared.zoom = zoom;
   if (hasTailPinned) shared.tailPinned = value.tailPinned;
-  if (xAxisMode) shared.xAxisMode = xAxisMode;
   return shared;
 };
 
@@ -69,9 +53,6 @@ export const mergeSharedHistoryView = (current, sharedView) => {
   const next = isObject(current) ? { ...current } : {};
   if (sharedView.zoom) next.zoom = sharedView.zoom;
   if ("tailPinned" in sharedView) next.tailPinned = sharedView.tailPinned;
-  if ("xAxisMode" in sharedView && HISTORY_X_AXIS_MODE_SET.has(sharedView.xAxisMode)) {
-    next.xAxisMode = sharedView.xAxisMode;
-  }
   return next;
 };
 

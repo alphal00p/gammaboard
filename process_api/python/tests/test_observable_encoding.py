@@ -24,13 +24,13 @@ def bundle():
         discrete_min_bin_id=None, discrete_ordering=None,
         bins=[empty | dict(x_min=0.0, x_max=1.0, entry_count=2,
                            centered=evaluation.one_draw_moment(-3), sum_weights=-3.0, sum_weights_squared=9.0)],
-        underflow_bin=empty | dict(entry_count=1),
-        overflow_bin=empty | dict(sum_weights=-0.0),
+        underflow_bin=empty | dict(x_max=0.0, entry_count=1),
+        overflow_bin=empty | dict(x_min=1.0, sum_weights=-0.0),
         statistics=dict(in_range_entry_count=2, nan_value_count=0, mitigated_cluster_count=0),
     )
     # Equal titles are distinct observables; names and bin layouts remain significant.
     coarse = copy.deepcopy(histogram)
-    coarse["bins"][0]["x_max"] = 2.0
+    coarse["bins"][0]["x_max"] = coarse["overflow_bin"]["x_min"] = 2.0
     coarse["x_max"] = 2.0
     return {"histograms": {"energy_fine": histogram, "energy_coarse": coarse}}
 
@@ -67,25 +67,18 @@ def test_self_contained_snapshots_preserve_changed_moments():
         assert struct.pack("<d", histograms["energy_fine"]["overflow_bin"]["sum_weights"]) == struct.pack("<d", -0.0)
 
 
-@pytest.mark.parametrize("change", ["title", "edge", "name", "label", "axis", "flow", "metadata", "statistics"])
+# Plain field edits (title, labels, axis flags) take the same path as unknown fields.
+@pytest.mark.parametrize("change", ["edge", "name", "metadata", "statistics"])
 def test_self_contained_snapshots_preserve_layout_changes(change):
     encoder = evaluation.EvaluationEncoder()
     original = bundle()
     encode(encoder, original)
     changed = copy.deepcopy(original)
     histogram = changed["histograms"]["energy_fine"]
-    if change == "title":
-        histogram["title"] = "New title"
-    elif change == "edge":
-        histogram["x_max"] = histogram["bins"][0]["x_max"] = 0.5
+    if change == "edge":
+        histogram["x_max"] = histogram["bins"][0]["x_max"] = histogram["overflow_bin"]["x_min"] = 0.5
     elif change == "name":
         changed["histograms"]["energy_other"] = changed["histograms"].pop("energy_fine")
-    elif change == "label":
-        histogram["bins"][0]["label"] = "new label"
-    elif change == "axis":
-        histogram["log_y_axis"] = True
-    elif change == "flow":
-        histogram["underflow_bin"]["label"] = "new flow label"
     elif change == "metadata":
         histogram["custom_metadata"] = "preserve unknown immutable fields"
     else:
@@ -119,6 +112,7 @@ def test_protocol5_golden_preserves_feynkit_centered_moments():
     ("mitigated", "mitigated fills"),
     ("grid", "edges differ"),
     ("upper", "include_upper_edge"),
+    ("flow", "overflow_bin must span"),
 ])
 def test_snapshot_rejects_layouts_the_host_rejects(change, message):
     value = bundle()
@@ -130,6 +124,8 @@ def test_snapshot_rejects_layouts_the_host_rejects(change, message):
         histogram["bins"][0]["mitigated_fill_count"] = 3
     elif change == "grid":
         histogram["x_max"] = 2.0
+    elif change == "flow":
+        histogram["overflow_bin"]["x_min"] = None
     else:
         del histogram["include_upper_edge"]
     with pytest.raises(ValueError, match=message):

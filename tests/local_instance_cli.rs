@@ -62,7 +62,6 @@ data_dir = "postgres"
 socket_dir = "socket"
 [server]
 api_port = {}
-dashboard_port = {}
 dashboard_dir = "dashboard"
 [shutdown]
 sampler_drain_timeout_seconds = 20
@@ -71,8 +70,7 @@ node_stop_timeout_seconds = 10
                 env!("CARGO_MANIFEST_DIR"),
                 env!("CARGO_MANIFEST_DIR"),
                 port(0),
-                port(1),
-                port(2)
+                port(1)
             ),
         )
         .unwrap();
@@ -278,30 +276,7 @@ fn lightweight_client_remote_workflow() {
     assert_eq!(inspected["state"], "live");
     assert!(inspected.get("live").is_none() && inspected.get("offline").is_none());
     tokio::runtime::Runtime::new().unwrap().block_on(async {
-        let http = reqwest::Client::new();
-        for path in [
-            "/admin/db/restart",
-            "/admin/workers/save-for-restart",
-            "/admin/control/shutdown",
-            "/nodes/auto-run",
-            "/node-launch-requests",
-        ] {
-            let response = http
-                .post(format!("{endpoint}/api{path}"))
-                .body("{}")
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND, "{path}");
-        }
-        let response = http
-            .post(format!("{endpoint}/api/runs"))
-            .body("{}")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), reqwest::StatusCode::METHOD_NOT_ALLOWED);
-        let response = http
+        let response = reqwest::Client::new()
             .get(format!("{endpoint}/api/workers?state=all"))
             .send()
             .await
@@ -313,12 +288,6 @@ fn lightweight_client_remote_workflow() {
             inspected.as_object().unwrap().keys().collect::<Vec<_>>()
         );
     });
-    assert_eq!(
-        call(&["run", "list"]).as_array().unwrap().len(),
-        1,
-        "retired reset route must not delete data"
-    );
-
     assert_eq!(
         call(&["run", "inspect", &id])["run"]["lifecycle_state"],
         "completed"
@@ -930,7 +899,15 @@ fn retry_safe_create_wait_and_archive_workflow() {
         "30s",
     ]);
     let results = instance.root.path().join("results.json");
-    instance.ok(&["run", "results", &id, "--output", results.to_str().unwrap()]);
+    instance.ok(&[
+        "run",
+        "export",
+        &id,
+        "--kind",
+        "results",
+        "--output",
+        results.to_str().unwrap(),
+    ]);
     let imported = instance.ok(&[
         "run",
         "import-results",

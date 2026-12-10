@@ -1205,18 +1205,26 @@ impl WorkQueueStore for PgStore {
         &self,
         snapshot: &EvaluatorPerformanceSnapshot,
     ) -> Result<(), StoreError> {
-        queries::insert_evaluator_performance_snapshot(&self.pool, snapshot)
-            .await
-            .map_err(map_sqlx)
+        self.measured(
+            telemetry_task(&snapshot.metrics.worker),
+            crate::database_traffic::TELEMETRY,
+            queries::insert_evaluator_performance_snapshot(&self.pool, snapshot),
+        )
+        .await
+        .map_err(map_sqlx)
     }
 
     async fn record_sampler_performance_snapshot(
         &self,
         snapshot: &SamplerAggregatorPerformanceSnapshot,
     ) -> Result<(), StoreError> {
-        queries::insert_sampler_aggregator_performance_snapshot(&self.pool, snapshot)
-            .await
-            .map_err(map_sqlx)
+        self.measured(
+            telemetry_task(&snapshot.metrics.worker),
+            crate::database_traffic::TELEMETRY,
+            queries::insert_sampler_aggregator_performance_snapshot(&self.pool, snapshot),
+        )
+        .await
+        .map_err(map_sqlx)
     }
 
     async fn fail_batch(
@@ -1849,6 +1857,11 @@ impl RunTaskStore for PgStore {
             .await
             .map_err(map_sqlx)
     }
+}
+
+/// A report's own publication is charged to the task it describes.
+fn telemetry_task(context: &crate::core::WorkerReportContext) -> Option<i64> {
+    context.task_id.as_deref().and_then(|id| id.parse().ok())
 }
 
 #[cfg(test)]
