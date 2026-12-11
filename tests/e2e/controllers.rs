@@ -948,6 +948,28 @@ async fn campaign_parallel_quanta_keep_other_workers_and_recover_within_shared_c
 -> anyhow::Result<()> {
     for capped in [true, false] {
         let mut harness = FullStackHarness::new().await?;
+        // B's evaluators sleep in wall-clock time, while A's quantum, its drain and
+        // C's start need CPU. Under load B could finish its first quantum first, and
+        // then be rescheduled legitimately. So B's claims are held until C has
+        // started: a held claim updates no row and the evaluator simply retries.
+        sqlx::raw_sql(
+            "CREATE TABLE e2e_hold_slow_b (held boolean NOT NULL);
+             INSERT INTO e2e_hold_slow_b VALUES (true);
+             CREATE FUNCTION e2e_hold_slow_b_claims() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+                 IF OLD.status = 'pending' AND NEW.status = 'claimed'
+                    AND (SELECT held FROM e2e_hold_slow_b)
+                    AND EXISTS (SELECT 1 FROM runs WHERE id = NEW.run_id AND spawn_label = 'slow-b')
+                 THEN
+                     RETURN NULL;
+                 END IF;
+                 RETURN NEW;
+             END $$;
+             CREATE TRIGGER e2e_hold_slow_b_claims BEFORE UPDATE ON batches
+             FOR EACH ROW EXECUTE FUNCTION e2e_hold_slow_b_claims();",
+        )
+        .execute(&harness.pool)
+        .await?;
         let stop = if capped {
             "max_total_samples = 768"
         } else {
@@ -1030,6 +1052,9 @@ sampler = {{ config = {{ kind = "naive_monte_carlo", seed = {seed} }} }}
             before, after,
             "switching A to C must leave B's sampler and evaluators in place"
         );
+        sqlx::query("UPDATE e2e_hold_slow_b SET held = false")
+            .execute(&harness.pool)
+            .await?;
         // Lose B's sampler and an evaluator that holds a claimed batch at once.
         let sampler = before
             .iter()
