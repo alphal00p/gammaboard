@@ -59,6 +59,16 @@ pub trait ControlPlaneStore: Send + Sync {
         Ok(())
     }
 
+    /// Charge this node's CPU time since its last accounting to its active task.
+    /// Lease renewal does not do this, so renewal never waits on task rows.
+    async fn account_node_cpu_time(
+        &self,
+        _node_name: &str,
+        _node_uuid: &str,
+    ) -> Result<(), StoreError> {
+        Ok(())
+    }
+
     /// Descendant run ID -> direct child branch, for hierarchical scheduling.
     async fn worker_pool_branches(
         &self,
@@ -239,6 +249,7 @@ pub trait WorkQueueStore: Send + Sync {
         run_id: i32,
         node_uuid: &str,
         tracked_tokens: &[String],
+        max_batch_reclaims: i32,
     ) -> Result<u64, StoreError>;
     async fn submit_batch_results(
         &self,
@@ -318,7 +329,13 @@ pub trait WorkQueueStore: Send + Sync {
         up_to_batch_id: i64,
         limit: usize,
     ) -> Result<u64, StoreError>;
-    async fn reclaim_abandoned_batches(&self, run_id: i32) -> Result<u64, StoreError>;
+    /// Requeue claims of evaluators that stopped renewing their lease. A batch
+    /// whose claim was lost `max_batch_reclaims` times fails, and so does its task.
+    async fn reclaim_abandoned_batches(
+        &self,
+        run_id: i32,
+        max_batch_reclaims: i32,
+    ) -> Result<u64, StoreError>;
 }
 
 /// Persists active-stage accumulator state and task-local persisted snapshots.

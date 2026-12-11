@@ -99,6 +99,19 @@ observable construction/transport when the evaluator supports selected output.
 Result submission runs asynchronously and is bounded, allowing it to overlap the
 next evaluation. Claim tokens and task identity guard retries and stale results.
 
+An idle evaluator backs off between empty claims, from 50 ms up to about one
+claim per second with jitter; a work notification still claims at once. Each
+result is validated once, right after evaluation, and submitted in one statement
+(`submit_batch_result`) that checks the claim, stores the result and completes
+the batch, committed asynchronously. A result the store refuses (for example, one
+that cannot be encoded) fails its batch like an evaluation error and counts toward
+`max_batch_retries`. A claim lost because its evaluator stopped renewing its lease
+is requeued and counted separately; after `max_batch_reclaims` such losses the
+batch fails, and so does its task. A failed task's unfinished batches are deleted,
+and its failed ones kept for their `last_error`. Batch ids come from the wall
+clock, and a sampler starts its generator above its checkpoint cursor, so a
+resumed sampler on a host with a slower clock still issues ids above it.
+
 | Mechanism | Source and approximate lines |
 | --- | --- |
 | Input prefetch and decode | [evaluator runner](../src/runners/evaluator.rs), `LatentPrefetchBuffer`, 110–240 |

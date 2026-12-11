@@ -12,7 +12,7 @@ pub(crate) async fn allocate_campaign_samples(
     let mut tx = pool.begin().await?;
     let (limit, active): (Option<i64>, bool) = sqlx::query_as(
         "SELECT (task->'stop_condition'->>'max_total_samples')::bigint, state='active'
-         FROM run_tasks WHERE id=$1 AND task->>'kind'='integration_campaign' FOR UPDATE",
+         FROM run_tasks WHERE id=$1 AND task->>'kind'='integration_campaign' FOR NO KEY UPDATE",
     )
     .bind(task_id)
     .fetch_one(&mut *tx)

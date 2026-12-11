@@ -23,6 +23,7 @@ pub(crate) const MIN_BATCH_SIZE: usize = 16;
 const DEFAULT_BATCH_SIZE_DEADBAND_RATIO: f64 = 0.15;
 const DEFAULT_BATCH_SIZE_COOLDOWN_TICKS: u32 = 3;
 const DEFAULT_MAX_BATCH_RETRIES: i32 = 3;
+const DEFAULT_MAX_BATCH_RECLAIMS: i32 = 10;
 // Four packets per worker amortize millisecond queue operations once each
 // worker has roughly 200 ms of evaluation in the training window. Below that,
 // retaining two rounds avoids making short windows transaction-bound.
@@ -54,6 +55,9 @@ pub struct SamplerQueueConfig {
     pub completed_batch_fetch_limit: usize,
     #[serde(default = "default_max_batch_retries")]
     pub max_batch_retries: i32,
+    /// Lost claims (expired evaluator leases) at which a batch, and its task, fail.
+    #[serde(default = "default_max_batch_reclaims")]
+    pub max_batch_reclaims: i32,
 }
 
 impl SamplerQueueConfig {
@@ -249,6 +253,10 @@ const fn default_max_batch_retries() -> i32 {
     DEFAULT_MAX_BATCH_RETRIES
 }
 
+const fn default_max_batch_reclaims() -> i32 {
+    DEFAULT_MAX_BATCH_RECLAIMS
+}
+
 struct PendingInsertTask {
     first_batch_id: i64,
     batch_count: usize,
@@ -361,6 +369,14 @@ where
         mut checkpoint: SamplerQueueCheckpoint,
         io: tokio::runtime::Handle,
     ) -> Self {
+        // Ids order results. Work issued later must sort after this task's
+        // checkpoint cursor, also on a host whose clock is behind.
+        if let Some(floor) = checkpoint
+            .last_produced_batch_id
+            .max(checkpoint.last_completed_batch_id)
+        {
+            crate::core::raise_batch_id_floor(floor);
+        }
         let now = Instant::now();
         let max_batch_size = config.max_batch_size.max(MIN_BATCH_SIZE);
         checkpoint.batch_size_current = config
@@ -595,7 +611,9 @@ where
 
     async fn reclaim_abandoned_batches(&self) -> Result<u64, StoreError> {
         let _io = self.busy.io();
-        self.store.reclaim_abandoned_batches(self.run_id).await
+        self.store
+            .reclaim_abandoned_batches(self.run_id, self.config.max_batch_reclaims)
+            .await
     }
 
     async fn cleanup_consumed_completed_batches(&self) -> Result<u64, StoreError> {

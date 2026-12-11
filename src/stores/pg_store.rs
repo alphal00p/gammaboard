@@ -32,7 +32,9 @@ type SchemaCache = std::sync::Arc<
         >,
     >,
 >;
-type RegisteredSchemas = std::sync::Arc<std::sync::Mutex<std::collections::HashSet<(i64, String)>>>;
+/// Accumulator schemas this process has registered, by id. A task that lacks
+/// one asks for it, so the cache needs no task identity.
+type RegisteredSchemas = std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>;
 
 #[derive(Clone)]
 pub struct PgStore {
@@ -421,6 +423,16 @@ impl ControlPlaneStore for PgStore {
         Ok(())
     }
 
+    async fn account_node_cpu_time(
+        &self,
+        node_name: &str,
+        node_uuid: &str,
+    ) -> Result<(), StoreError> {
+        queries::account_node_cpu_time(&self.pool, node_name, node_uuid)
+            .await
+            .map_err(map_sqlx)
+    }
+
     async fn worker_pool_branches(&self, run_id: i32) -> Result<Vec<(i32, i32, bool)>, StoreError> {
         sqlx::query_as(
             r#"
@@ -769,7 +781,7 @@ impl ControlPlaneStore for PgStore {
         if let Some(parent) = parent {
             // Serialize child creation against retries and deletion. A crash
             // cannot leave a visible child without its parent identity.
-            sqlx::query("SELECT id FROM runs WHERE id=$1 FOR UPDATE")
+            sqlx::query("SELECT id FROM runs WHERE id=$1 FOR NO KEY UPDATE")
                 .bind(parent.run_id)
                 .fetch_one(traffic::read(&mut *tx))
                 .await
@@ -1131,13 +1143,22 @@ impl WorkQueueStore for PgStore {
         run_id: i32,
         node_uuid: &str,
         tracked_tokens: &[String],
+        max_batch_reclaims: i32,
     ) -> Result<u64, StoreError> {
-        self.measured(None, crate::database_traffic::INPUTS, async {
-            queries::release_untracked_claims(&self.pool, run_id, node_uuid, tracked_tokens)
+        let outcome = self
+            .measured(None, crate::database_traffic::INPUTS, async {
+                queries::release_untracked_claims(
+                    &self.pool,
+                    run_id,
+                    node_uuid,
+                    tracked_tokens,
+                    max_batch_reclaims,
+                )
                 .await
                 .map_err(map_sqlx)
-        })
-        .await
+            })
+            .await?;
+        self.fail_exhausted_reclaims(run_id, outcome).await
     }
 
     async fn submit_batch_results(
@@ -1148,6 +1169,10 @@ impl WorkQueueStore for PgStore {
         result: &BatchResult,
         eval_time_ms: f64,
     ) -> Result<(), StoreError> {
+        // Callers outside the evaluator runner have not validated their result.
+        result
+            .validate_values()
+            .map_err(|e| StoreError::invalid_result(e.to_string()))?;
         self.submit_shared_batch_results(
             batch_id,
             node_uuid,
@@ -1171,15 +1196,17 @@ impl WorkQueueStore for PgStore {
             let encoded = tokio::task::spawn_blocking(move || {
                 let _trace =
                     crate::utils::pipeline_trace::Span::new("result_encode", 0, batch_id, 0);
-                // Scientific validity is checked directly. Queue transport is binary;
-                // a full JSON encode/decode here would rebuild the histogram tree.
-                result
-                    .validate_values()
-                    .map_err(|e| store_err(e.to_string()))?;
+                // The evaluator validates each result once, right after evaluating
+                // it. Encoding is deterministic, so a failure here belongs to the
+                // result, not the database: it must not be retried as a hiccup.
                 let values = result
                     .feedback_to_bytes()
-                    .map_err(|e| store_err(e.to_string()))?;
-                let accumulator = encoder.lock().unwrap().encode(&result.accumulator)?;
+                    .map_err(|e| StoreError::invalid_result(e.to_string()))?;
+                let accumulator = encoder
+                    .lock()
+                    .unwrap()
+                    .encode(&result.accumulator)
+                    .map_err(|e| StoreError::invalid_result(e.to_string()))?;
                 Ok::<_, StoreError>(queries::EncodedBatchResult {
                     values,
                     accumulator,
@@ -1377,13 +1404,40 @@ impl WorkQueueStore for PgStore {
         .await
     }
 
-    async fn reclaim_abandoned_batches(&self, run_id: i32) -> Result<u64, StoreError> {
-        self.measured(None, crate::database_traffic::INPUTS, async {
-            queries::reclaim_abandoned_batches(&self.pool, run_id)
+    async fn reclaim_abandoned_batches(
+        &self,
+        run_id: i32,
+        max_batch_reclaims: i32,
+    ) -> Result<u64, StoreError> {
+        let outcome = self
+            .measured(None, crate::database_traffic::INPUTS, async {
+                queries::reclaim_abandoned_batches(&self.pool, run_id, max_batch_reclaims)
+                    .await
+                    .map_err(map_sqlx)
+            })
+            .await?;
+        self.fail_exhausted_reclaims(run_id, outcome).await
+    }
+}
+
+impl PgStore {
+    /// A batch that keeps losing its claim failed its task in the same
+    /// transaction, as an evaluation failure after `max_batch_retries` does.
+    async fn fail_exhausted_reclaims(
+        &self,
+        run_id: i32,
+        outcome: queries::ReclaimOutcome,
+    ) -> Result<u64, StoreError> {
+        for exhausted in &outcome.exhausted {
+            tracing::warn!(run_id, batch_id = exhausted.batch_id, task_id = exhausted.task_id,
+                reason = %exhausted.reason, "batch and task failed after repeatedly lost claims");
+        }
+        if !outcome.exhausted.is_empty() {
+            queries::clear_desired_assignments_for_run(&self.pool, run_id)
                 .await
-                .map_err(map_sqlx)
-        })
-        .await
+                .map_err(map_sqlx)?;
+        }
+        Ok(outcome.reclaimed)
     }
 }
 

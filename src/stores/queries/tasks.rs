@@ -113,7 +113,7 @@ pub(crate) async fn append_run_tasks(
     tasks: &[RunTaskInput],
 ) -> Result<Vec<RunTask>, sqlx::Error> {
     let mut tx = pool.begin().await?;
-    sqlx::query("SELECT id FROM runs WHERE id=$1 FOR UPDATE")
+    sqlx::query("SELECT id FROM runs WHERE id=$1 FOR NO KEY UPDATE")
         .bind(run_id)
         .fetch_one(traffic::read(&mut *tx))
         .await?;
@@ -292,7 +292,7 @@ pub(crate) async fn update_run_task_queue_tuning(
     // overwrite other fields saved by a concurrent definition edit.
     let mut tx = pool.begin().await?;
     let current = sqlx::query_as::<_, RunTaskRow>(&format!(
-        "SELECT {RUN_TASK_COLUMNS} FROM run_tasks WHERE id=$1 FOR UPDATE"
+        "SELECT {RUN_TASK_COLUMNS} FROM run_tasks WHERE id=$1 FOR NO KEY UPDATE"
     ))
     .bind(task_id)
     .fetch_optional(traffic::read(&mut *tx))
@@ -400,7 +400,7 @@ pub(crate) async fn activate_next_run_task(
 ) -> Result<Option<RunTask>, sqlx::Error> {
     let mut tx = pool.begin().await?;
     // Use the same run-before-task lock order as definition edits.
-    sqlx::query("SELECT id FROM runs WHERE id=$1 FOR UPDATE")
+    sqlx::query("SELECT id FROM runs WHERE id=$1 FOR NO KEY UPDATE")
         .bind(run_id)
         .execute(traffic::write(&mut *tx))
         .await?;
@@ -415,7 +415,7 @@ pub(crate) async fn activate_next_run_task(
               AND state = 'pending'
             ORDER BY sequence_nr ASC, id ASC
             LIMIT 1
-            FOR UPDATE
+            FOR NO KEY UPDATE
         )
         UPDATE run_tasks
         SET
@@ -590,8 +590,38 @@ pub(crate) async fn fail_run_task(
     reason: &str,
 ) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
-    flush_task_cpu_time(&mut tx, task_id).await?;
-    sqlx::query(
+    let failed = fail_run_task_in_transaction(&mut tx, task_id, reason).await?;
+    tx.commit().await?;
+    if failed {
+        discard_failed_task_batches(pool, task_id).await?;
+    }
+    Ok(())
+}
+
+/// A failed task is never resumed, so nothing reads its queue again. Keep only
+/// its failed batches, whose `last_error` explains the failure: evaluators stop
+/// claiming its remaining work and no rows are stranded. Runs after the task
+/// update has committed, so lease renewals never wait behind the deletion.
+pub(crate) async fn discard_failed_task_batches(
+    pool: &PgPool,
+    task_id: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM batches WHERE task_id=$1 AND status<>'failed'")
+        .bind(task_id)
+        .execute(traffic::write(pool))
+        .await?;
+    Ok(())
+}
+
+/// `true` when this call failed the task. The caller discards its queue after
+/// committing (see `discard_failed_task_batches`).
+pub(crate) async fn fail_run_task_in_transaction(
+    tx: &mut PgConnection,
+    task_id: i64,
+    reason: &str,
+) -> Result<bool, sqlx::Error> {
+    flush_task_cpu_time(&mut *tx, task_id).await?;
+    let failed = sqlx::query(
         r#"
         UPDATE run_tasks
         SET
@@ -606,8 +636,7 @@ pub(crate) async fn fail_run_task(
     .bind(reason)
     .execute(traffic::write(&mut *tx))
     .await?;
-    tx.commit().await?;
-    Ok(())
+    Ok(failed.rows_affected() > 0)
 }
 
 /// Lock definitions while checking the optimistic edit, then update only pending work.
@@ -639,13 +668,13 @@ pub(crate) async fn apply_task_queue_change_in_transaction(
             "run is draining or its campaign is no longer editable",
         ));
     }
-    sqlx::query("SELECT id FROM runs WHERE id=$1 FOR UPDATE")
+    sqlx::query("SELECT id FROM runs WHERE id=$1 FOR NO KEY UPDATE")
         .bind(run_id)
         .fetch_one(traffic::read(&mut **tx))
         .await
         .map_err(map_sqlx)?;
     let current = sqlx::query_as::<_, RunTaskRow>(&format!(
-        "SELECT {RUN_TASK_COLUMNS} FROM run_tasks WHERE run_id=$1 ORDER BY sequence_nr, id FOR UPDATE"
+        "SELECT {RUN_TASK_COLUMNS} FROM run_tasks WHERE run_id=$1 ORDER BY sequence_nr, id FOR NO KEY UPDATE"
     )).bind(run_id).fetch_all(traffic::read(&mut **tx)).await.map_err(map_sqlx)?;
     let matches = current.len() == expected.len()
         && current.iter().zip(expected).all(|(row, expected)| {

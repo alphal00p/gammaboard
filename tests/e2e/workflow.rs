@@ -493,15 +493,17 @@ target_batch_eval_ms = 1.0
 #[ignore = "requires local postgres with CREATE DATABASE privilege"]
 async fn full_stack_training_retry_history_cannot_enter_sampling_task() -> anyhow::Result<()> {
     let mut harness = FullStackHarness::new().await?;
-    // Keep training rows just as reclaiming a claim does in production. This
-    // deliberately leaves more retained training samples than the next task's
-    // entire budget, reproducing the GL30 progress-constraint failure.
+    // Keep consumed training rows, as cleanup lagging behind the next task
+    // would. This deliberately leaves more retained training samples than the
+    // next task's entire budget, reproducing the GL30 progress-constraint failure.
     sqlx::raw_sql(
-        "CREATE FUNCTION retain_training_retry_history() RETURNS trigger LANGUAGE plpgsql AS $$
-         BEGIN IF NEW.requires_training_values THEN NEW.retry_count := 1; END IF; RETURN NEW; END $$;
-         CREATE TRIGGER retain_training_retry_history BEFORE INSERT ON batches
-         FOR EACH ROW EXECUTE FUNCTION retain_training_retry_history();",
-    ).execute(&harness.pool).await?;
+        "CREATE FUNCTION retain_training_rows() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN IF OLD.requires_training_values THEN RETURN NULL; END IF; RETURN OLD; END $$;
+         CREATE TRIGGER retain_training_rows BEFORE DELETE ON batches
+         FOR EACH ROW EXECUTE FUNCTION retain_training_rows();",
+    )
+    .execute(&harness.pool)
+    .await?;
     let name = "training-retry-history";
     let config = temp_config(
         r#"
@@ -553,8 +555,11 @@ max_batch_size = 16
     ).bind(run_id).fetch_all(&harness.pool).await?;
     assert_eq!(counts, vec![(128, 128), (64, 64)]);
     let retained: i64 = sqlx::query_scalar(
-        "SELECT sum(batch_size)::bigint FROM batches WHERE run_id=$1 AND requires_training_values AND retry_count>0"
-    ).bind(run_id).fetch_one(&harness.pool).await?;
+        "SELECT sum(batch_size)::bigint FROM batches WHERE run_id=$1 AND requires_training_values",
+    )
+    .bind(run_id)
+    .fetch_one(&harness.pool)
+    .await?;
     assert_eq!(retained, 128);
     let observable: JsonValue = sqlx::query_scalar(
         "SELECT read_publication(s.observable_state) FROM run_stage_snapshots s JOIN run_tasks t ON t.id=s.task_id

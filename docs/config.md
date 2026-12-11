@@ -373,6 +373,8 @@ max_generation_size = 262144
 | `fixed_batch_size` | Evaluator batch size, capped only by `max_batch_size` and the remaining draw; bypasses adaptive training splitting |
 | `io_threads` | Sampler I/O threads per runner; requires allocated cores and a runner restart |
 | `observable_sync_interval_ms` | Full observable publication cadence; defaults to `frontend_sync_interval_ms`. Progress updates keep their own cadence. |
+| `max_batch_retries` | Failed evaluations at which a batch, and its task, fail (default 3) |
+| `max_batch_reclaims` | Lost claims (expired evaluator leases) at which a batch, and its task, fail (default 10); counted apart from retries |
 
 The six queue fields can be changed live through task `queue_tuning` or the
 dashboard. Omitted fields inherit run defaults. Scheduling and the useful-work

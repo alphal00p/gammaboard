@@ -41,6 +41,7 @@ use thiserror::Error;
 const MAX_BATCH_SIZE_DOWN_FACTOR: f64 = 0.25;
 const TASK_CONFIG_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
 const CHECKPOINT_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+const PERFORMANCE_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Integrand-coordinate marginals sum disjoint joint queries over every stratum
 /// prefix. Prefix lengths may differ, so there is no single dimension offset.
@@ -140,7 +141,11 @@ pub struct SamplerAggregatorRunner<S> {
     epoch: String,
     epoch_started_at: chrono::DateTime<chrono::Utc>,
     report_sequence: u64,
+    /// Built but not yet acknowledged. Its counter windows were already taken
+    /// from the queue and sampler, so a failed report is resent, not replaced.
     pending_performance: Option<SamplerAggregatorPerformanceSnapshot>,
+    performance_publish: Option<tokio::task::JoinHandle<Result<(), StoreError>>>,
+    last_performance_attempt_at: Instant,
     progress_baseline: i64,
     run_id: i32,
     node_name: String,
@@ -495,6 +500,8 @@ where
             epoch_started_at: chrono::Utc::now(),
             report_sequence: 0,
             pending_performance: None,
+            performance_publish: None,
+            last_performance_attempt_at: now,
             progress_baseline,
             node_name: node_name.into(),
             task,
@@ -1696,9 +1703,21 @@ where
         Ok(())
     }
 
+    /// Telemetry publishes in the background and never holds up the tick. A
+    /// forced report (checkpoints, stage ends, shutdown) waits for its commit.
     async fn flush_performance_snapshot(&mut self, force: bool) -> Result<(), RunnerError> {
+        self.collect_performance_publish(force).await;
+        if self.performance_publish.is_some() {
+            return Ok(());
+        }
         if self.pending_performance.is_some() {
-            self.publish_pending_performance().await?;
+            if !force && self.last_performance_attempt_at.elapsed() < PERFORMANCE_RETRY_INTERVAL {
+                return Ok(());
+            }
+            self.publish_pending_performance(force).await?;
+            if !force {
+                return Ok(());
+            }
         }
         if !self.performance_snapshot_due(force) {
             return Ok(());
@@ -1737,20 +1756,54 @@ where
             rss_bytes: current_rss_bytes(),
         };
         self.pending_performance = Some(snapshot);
-        self.publish_pending_performance().await
+        self.last_snapshot_at = Instant::now();
+        self.publish_pending_performance(force).await
     }
 
-    async fn publish_pending_performance(&mut self) -> Result<(), RunnerError> {
-        let Some(snapshot) = self.pending_performance.as_ref() else {
+    async fn publish_pending_performance(&mut self, wait: bool) -> Result<(), RunnerError> {
+        let Some(snapshot) = self.pending_performance.clone() else {
             return Ok(());
         };
-        self.store
-            .record_sampler_performance_snapshot(snapshot)
-            .await?;
+        self.last_performance_attempt_at = Instant::now();
+        if wait {
+            self.store
+                .record_sampler_performance_snapshot(&snapshot)
+                .await?;
+            self.performance_published();
+            return Ok(());
+        }
+        let store = self.store.clone();
+        // On the IO runtime, so a long sampler computation cannot starve it.
+        self.performance_publish = Some(
+            self.io
+                .handle()
+                .spawn(async move { store.record_sampler_performance_snapshot(&snapshot).await }),
+        );
+        Ok(())
+    }
+
+    fn performance_published(&mut self) {
         self.report_sequence += 1;
         self.pending_performance = None;
-        self.last_snapshot_at = Instant::now();
-        Ok(())
+    }
+
+    /// A failed background report stays pending and is resent; a forced flush
+    /// then sends it itself and returns its error.
+    async fn collect_performance_publish(&mut self, wait: bool) {
+        let Some(handle) = &self.performance_publish else {
+            return;
+        };
+        if !wait && !handle.is_finished() {
+            return;
+        }
+        let handle = self.performance_publish.take().unwrap();
+        let error = match handle.await {
+            Ok(Ok(())) => return self.performance_published(),
+            Ok(Err(error)) => error.to_string(),
+            Err(error) => format!("performance report task failed: {error}"),
+        };
+        tracing::warn!(run_id = self.run_id, %error,
+            "sampler performance report failed; resending it");
     }
 
     fn discrete_mass_diagnostics(&mut self) -> Result<Option<JsonValue>, RunnerError> {

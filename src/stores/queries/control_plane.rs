@@ -174,7 +174,7 @@ pub(crate) async fn assign_worker_pool(
     // Serialize admission to standalone sampler slots; controller pools have
     // unlimited membership and schedule one sampler per executable child.
     let (root, kind): (i32, Option<String>) = sqlx::query_as(
-        "SELECT id, integration_params->>'run_kind' FROM runs WHERE id=worker_pool_root($1) FOR UPDATE"
+        "SELECT id, integration_params->>'run_kind' FROM runs WHERE id=worker_pool_root($1) FOR NO KEY UPDATE"
     ).bind(run_id).fetch_one(&mut *tx).await?;
     if role == WorkerRole::SamplerAggregator
         && kind.as_deref().unwrap_or("integration") == "integration"
@@ -241,12 +241,18 @@ pub(crate) async fn announce_node(
 ) -> Result<(), sqlx::Error> {
     // Renewal changes no identity/assignment keys. Avoid the registration
     // upsert's stronger row lock and foreign-key checks on every heartbeat.
+    // It sets no column of the CPU accounting trigger either, so it waits for
+    // nothing but this node's own row; changed capabilities take the upsert.
     let renewed = sqlx::query_scalar::<_, i32>(
-        "UPDATE nodes SET capabilities=$3, lease_expires_at=clock_timestamp()+interval '10 seconds',
+        "UPDATE nodes SET lease_expires_at=clock_timestamp()+interval '10 seconds',
          last_seen=clock_timestamp(), updated_at=clock_timestamp()
-         WHERE name=$1 AND uuid=$2 RETURNING 1"
-    ).bind(node_name).bind(node_uuid).bind(serde_json::to_value(capabilities).map_err(|e| sqlx::Error::Encode(Box::new(e)))?)
-        .fetch_optional(pool).await?;
+         WHERE name=$1 AND uuid=$2 AND capabilities=$3 RETURNING 1",
+    )
+    .bind(node_name)
+    .bind(node_uuid)
+    .bind(serde_json::to_value(capabilities).map_err(|e| sqlx::Error::Encode(Box::new(e)))?)
+    .fetch_optional(pool)
+    .await?;
     if renewed.is_some() {
         return Ok(());
     }
@@ -928,4 +934,22 @@ pub(crate) async fn remove_run(
         .execute(&mut *connection)
         .await?;
     Ok(result.rows_affected())
+}
+
+/// The accounting trigger charges the interval since the node's last
+/// accounting to its run's active tasks, as an assignment change does.
+pub(crate) async fn account_node_cpu_time(
+    pool: &PgPool,
+    node_name: &str,
+    node_uuid: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE nodes SET cpu_time_accounted_at=cpu_time_accounted_at
+         WHERE name=$1 AND uuid=$2 AND active_run_id IS NOT NULL",
+    )
+    .bind(node_name)
+    .bind(node_uuid)
+    .execute(pool)
+    .await?;
+    Ok(())
 }

@@ -99,6 +99,7 @@ fn recording_queue(store: RecordingStore) -> SamplerQueue<RecordingStore> {
             max_concurrent_insert_tasks: 2,
             completed_batch_fetch_limit: 16,
             max_batch_retries: 3,
+            max_batch_reclaims: 10,
         },
         SamplerQueueCheckpoint {
             batch_size_current: 128,

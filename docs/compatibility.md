@@ -30,6 +30,13 @@ specific to that upgrade; it does not prohibit database migrations for subsequen
 changes. Generate GammaLoop states (format 27, metadata schema 5) with the pinned
 helper; see [state preparation and observable contracts](gammaloop-observables.md).
 
+Migration `202612110001_queue_liveness` is additive within model 22: it applies to an
+existing model-22 database in place. It adds a per-batch reclaim count, drops unused
+queue indexes, and changes the performance and result-submit functions. Upgrade
+the service and every worker together. A worker from before this migration does
+not understand the `relevel` answer from `record_task_performance`, so its
+performance reports stop once a task's series needs coarser bins.
+
 Current evaluators require the descriptor-based selected-output API; the old
 `eval_batch`/`eval` methods, fixed `output` cards and observable binary-v1 codec
 are not accepted. Accumulator payloads use one tagged representation, with explicit

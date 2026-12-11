@@ -27,6 +27,10 @@ use uuid::Uuid;
 use self::active_worker::ActiveWorker;
 use self::role_runner::RoleRunner;
 
+/// Lease renewal leaves CPU accounting out. Charge the interval since the last
+/// accounting this often; task transitions close their own interval.
+const CPU_ACCOUNTING_INTERVAL: Duration = Duration::from_secs(10);
+
 #[derive(Debug, Clone)]
 pub struct NodeRunnerConfig {
     pub capabilities: NodeCapabilities,
@@ -254,6 +258,7 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
             let mut startup = true;
             let mut announce_failures = 0u32;
             let mut announce_failed_at: Option<Instant> = None;
+            let mut last_cpu_accounting = Instant::now();
             loop {
                 let announced = tokio::time::timeout(
                     Duration::from_secs(5),
@@ -263,12 +268,34 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
                 .unwrap_or_else(|_| Err(StoreError::Database("heartbeat exceeded 5s".into())));
                 match announced {
                     Ok(()) => {
+                        // Neither write may hold up the next renewal.
                         if let Some(handle) = &activity {
                             let snapshot = crate::runners::activity::snapshot(handle);
-                            if let Err(error) =
-                                store.record_worker_activity(&node_uuid, &snapshot).await
+                            match tokio::time::timeout(
+                                Duration::from_secs(2),
+                                store.record_worker_activity(&node_uuid, &snapshot),
+                            )
+                            .await
                             {
-                                warn!(%error,"failed to persist worker activity");
+                                Ok(Ok(())) => {}
+                                Ok(Err(error)) => {
+                                    warn!(%error, "failed to persist worker activity")
+                                }
+                                Err(_) => warn!("persisting worker activity exceeded 2s"),
+                            }
+                        }
+                        if last_cpu_accounting.elapsed() >= CPU_ACCOUNTING_INTERVAL {
+                            match tokio::time::timeout(
+                                Duration::from_secs(2),
+                                store.account_node_cpu_time(&node_name, &node_uuid),
+                            )
+                            .await
+                            {
+                                Ok(Ok(())) => last_cpu_accounting = Instant::now(),
+                                Ok(Err(error)) => {
+                                    warn!(%error, "failed to account worker CPU time")
+                                }
+                                Err(_) => warn!("accounting worker CPU time exceeded 2s"),
                             }
                         }
                         if announce_failures > 0 {

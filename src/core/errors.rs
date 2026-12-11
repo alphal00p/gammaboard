@@ -20,6 +20,10 @@ pub enum StoreError {
     Serialization(String),
     #[error("batch {batch_id} is no longer owned by node uuid '{node_uuid}'")]
     BatchOwnershipLost { batch_id: i64, node_uuid: String },
+    /// The result itself cannot be stored. Retrying the same payload fails the
+    /// same way, so the batch is failed and counts toward `max_batch_retries`.
+    #[error("invalid batch result: {0}")]
+    InvalidResult(String),
 }
 
 impl StoreError {
@@ -52,6 +56,14 @@ impl StoreError {
 
     pub fn is_batch_ownership_lost(&self) -> bool {
         matches!(self, Self::BatchOwnershipLost { .. })
+    }
+
+    pub fn invalid_result(message: impl Into<String>) -> Self {
+        Self::InvalidResult(message.into())
+    }
+
+    pub fn is_invalid_result(&self) -> bool {
+        matches!(self, Self::InvalidResult(_))
     }
 
     pub fn is_database_error(&self) -> bool {

@@ -393,7 +393,8 @@ stage's live result as evidence that it has already sampled.
 
 Claims and submissions use ownership tokens. An expired/superseded worker cannot
 publish its late result as the current claim. Batch errors follow the queue retry
-policy (`max_batch_retries`); persistent failures fail visibly. Callback errors
+policy (`max_batch_retries`); claims lost to an expired lease count separately
+(`max_batch_reclaims`). Persistent failures fail visibly. Callback errors
 and native panics become task/batch failures rather than accepted numerical data.
 
 Recovery preserves accepted history, not exactly-once external side effects.

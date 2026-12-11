@@ -37,7 +37,13 @@ impl EvaluatorConfig {
         }
     }
 
+    /// Loading compiled integrands must not switch this thread to flush-to-zero;
+    /// see [`crate::utils::float_env`].
     pub fn build(&self) -> Result<Box<dyn Evaluator>, EngineError> {
+        crate::utils::float_env::preserve(|| self.build_native())
+    }
+
+    fn build_native(&self) -> Result<Box<dyn Evaluator>, EngineError> {
         match self {
             Self::Gammaloop { params } => {
                 Ok(Box::new(GammaLoopEvaluator::from_params(params.clone())?))

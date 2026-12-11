@@ -59,7 +59,7 @@ jobs:
           cargo test --locked --lib stores::queries::read::tests -- --ignored
           cargo test --locked --lib stores::traffic_tests -- --ignored
           cargo test --locked --lib server::task_panels::sample::tests::vector_publication_history_decodes_shared_and_explicit_outputs -- --ignored --exact
-          cargo test --locked --lib server::resources::tests::bounded_task_history_preserves_totals_windows_and_checkpoint_recovery -- --ignored --exact
+          cargo test --locked --lib server::resources::tests:: -- --ignored
           cargo test --locked --lib server::resources::observables_tests -- --ignored --test-threads=1
           cargo test --locked --lib server::resources::retention_tests -- --ignored
           cargo test --locked --lib stores::plot_history::tests::compact_history_covers_both_ends_and_resets_after_recovery -- --ignored --exact

@@ -1239,11 +1239,17 @@ pub(super) async fn wait_for_batch_retry_count(
 ) -> anyhow::Result<()> {
     let deadline = Instant::now() + timeout;
     loop {
-        let max_retry: Option<i32> =
-            sqlx::query_scalar("SELECT MAX(retry_count) FROM batches WHERE run_id = $1")
-                .bind(run_id)
-                .fetch_one(&harness.pool)
-                .await?;
+        // A requeued batch that then completes is consumed like any other, so its
+        // row may be gone; the evaluator's failure log keeps the retry count.
+        let max_retry: Option<i32> = sqlx::query_scalar(
+            r"SELECT GREATEST(
+                  (SELECT MAX(retry_count) FROM batches WHERE run_id = $1),
+                  (SELECT MAX(substring(fields->>'outcome' FROM 'retry_count: (\d+)')::int)
+                   FROM runtime_logs WHERE run_id = $1 AND message = 'evaluator batch failed'))",
+        )
+        .bind(run_id)
+        .fetch_one(&harness.pool)
+        .await?;
         if max_retry.unwrap_or(0) >= min_retry_count {
             return Ok(());
         }

@@ -182,6 +182,7 @@ impl WorkQueueStore for RecordingStore {
         _run_id: i32,
         _node_uuid: &str,
         _tracked_tokens: &[String],
+        _max_batch_reclaims: i32,
     ) -> Result<u64, StoreError> {
         unreachable!("unused in test")
     }
@@ -272,7 +273,11 @@ impl WorkQueueStore for RecordingStore {
         Ok(self.cleanup_sizes.lock().unwrap().pop_front().unwrap_or(0))
     }
 
-    async fn reclaim_abandoned_batches(&self, _run_id: i32) -> Result<u64, StoreError> {
+    async fn reclaim_abandoned_batches(
+        &self,
+        _run_id: i32,
+        _max_batch_reclaims: i32,
+    ) -> Result<u64, StoreError> {
         self.record_checkpoint_step("reclaim");
         Ok(0)
     }

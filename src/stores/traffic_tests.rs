@@ -111,15 +111,24 @@ async fn encoded_traffic_retries_caches_and_recovery_are_accounted() {
     let sent = em.snapshot(task);
     assert_eq!(sent.categories[RESULTS].sent, 2 * result_size);
     assert_eq!(sent.categories[DEFINITIONS].sent, 2 * definition_size);
-    assert_eq!(sent.categories[DEFINITIONS].writes, 2);
+    // One statement per attempt: the definition rides with the result.
+    assert_eq!(sent.categories[RESULTS].writes, 2);
+    assert_eq!(sent.categories[DEFINITIONS].writes, 0);
     e.submit_shared_batch_results(ids[0], &name, &claim_a, result.clone(), 1.)
         .await
         .unwrap();
+    // An acknowledgement retry resends the result, but not the now registered
+    // definition, and keeps the first accepted result.
+    let retried = em.snapshot(task);
     assert_eq!(
-        em.snapshot(task).categories[RESULTS].sent,
-        sent.categories[RESULTS].sent
-    ); // acknowledgement retry reads only
-    assert!(em.snapshot(task).categories[RESULTS].reads > sent.categories[RESULTS].reads);
+        retried.categories[RESULTS].sent,
+        sent.categories[RESULTS].sent + result_size
+    );
+    assert_eq!(retried.categories[RESULTS].writes, 3);
+    assert_eq!(
+        retried.categories[DEFINITIONS].sent,
+        sent.categories[DEFINITIONS].sent
+    );
     e.claim_batch(run, &name, &claim_b).await.unwrap().unwrap();
     e.submit_shared_batch_results(ids[1], &name, &claim_b, result.clone(), 1.)
         .await

@@ -10,7 +10,7 @@ pub mod target;
 pub mod tasks;
 pub mod traits;
 
-pub use batch_ids::next_batch_ids;
+pub use batch_ids::{next_batch_ids, raise_batch_id_floor};
 pub use errors::{EngineError, EngineResultExt, StoreError, StoreResultExt};
 pub use models::{
     AggregationPublication, AssignmentTarget, BatchClaim, BatchFailOutcome, BatchQueueCounts,

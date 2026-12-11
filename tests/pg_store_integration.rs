@@ -2864,11 +2864,33 @@ async fn idle_evaluator_publishes_current_task_without_receiving_work() {
         },
         3,
     );
-    runner.tick().await.unwrap();
-    let first = gammaboard::api::performance::snapshot(&store, run)
-        .await
-        .unwrap();
-    let metrics = &first.evaluators[0]["metrics"];
+    // Reports publish in the background; tick until this task's report lands.
+    macro_rules! published {
+        ($task:expr) => {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    runner.tick().await.unwrap();
+                    let snapshot = gammaboard::api::performance::snapshot(&store, run)
+                        .await
+                        .unwrap();
+                    if let Some(metrics) = snapshot
+                        .evaluators
+                        .first()
+                        .map(|e| e["metrics"].clone())
+                        .filter(|m| {
+                            m["task_id"].as_str().and_then(|id| id.parse().ok()) == Some($task)
+                        })
+                    {
+                        break metrics;
+                    }
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the evaluator publishes its current task")
+        };
+    }
+    let metrics = &published!(task);
     assert_eq!(metrics["task_id"], task.to_string());
     assert_eq!(metrics["samples_evaluated"], 0);
     assert_eq!(metrics["busy"]["compute_seconds"], 0.0);
@@ -2887,12 +2909,8 @@ async fn idle_evaluator_publishes_current_task_without_receiving_work() {
         .unwrap()[0]
         .id;
     store.activate_next_run_task(run).await.unwrap();
-    runner.tick().await.unwrap();
-    let second = gammaboard::api::performance::snapshot(&store, run)
-        .await
-        .unwrap();
-    assert_eq!(second.evaluators[0]["metrics"]["task_id"], next.to_string());
-    assert_ne!(second.evaluators[0]["metrics"]["epoch"], metrics["epoch"]);
+    let second = published!(next);
+    assert_ne!(second["epoch"], metrics["epoch"]);
     // Exercise the idle backoff, then ensure a newly populated queue is served.
     for _ in 0..20 {
         runner.tick().await.unwrap();
@@ -3420,7 +3438,7 @@ async fn claim_reconciliation_preserves_slow_work_and_releases_only_untracked_cl
         .unwrap();
     assert_eq!(
         store
-            .release_untracked_claims(run, &node, std::slice::from_ref(&tracked))
+            .release_untracked_claims(run, &node, std::slice::from_ref(&tracked), 10)
             .await
             .unwrap(),
         1
@@ -3436,7 +3454,7 @@ async fn claim_reconciliation_preserves_slow_work_and_releases_only_untracked_cl
         vec![(ids[0], "claimed".into()), (ids[1], "pending".into())]
     );
     assert_eq!(
-        store.reclaim_abandoned_batches(run).await.unwrap(),
+        store.reclaim_abandoned_batches(run, 10).await.unwrap(),
         0,
         "live, slow tracked work must not be reclaimed"
     );
@@ -3670,7 +3688,7 @@ async fn suspended_submission_releases_locks_and_rejects_stale_results() {
     store.expire_node_lease(&node).await.unwrap();
     let reclaimed = tokio::time::timeout(
         Duration::from_secs(45),
-        store.reclaim_abandoned_batches(run),
+        store.reclaim_abandoned_batches(run, 10),
     )
     .await
     .expect("abandoned submission must release its lock")
@@ -5152,4 +5170,101 @@ async fn campaign_edits_reject_archived_parents_and_adoption_sources() {
         .unwrap();
     store.remove_run(source).await.unwrap();
     store.remove_run(parent).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires postgres with project migrations applied"]
+async fn lost_claims_are_capped_and_fail_the_task_without_stranding_its_queue() {
+    let (_guard, store) = locked_test_store().await;
+    let (run, task, node, ids) = reliability_fixture(&store, 3).await;
+    // An evaluator that dies on the same batch every time it claims it.
+    for round in 1..=3 {
+        store
+            .announce_node(&node, &node, &Default::default())
+            .await
+            .unwrap();
+        store
+            .set_current_assignment(&node, WorkerRole::Evaluator, run)
+            .await
+            .unwrap();
+        let token = unique_id("lost");
+        let claim = store
+            .claim_batch(run, &node, &token)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim.batch_id, ids[0], "round {round}");
+        store.expire_node_lease(&node).await.unwrap();
+        assert_eq!(store.reclaim_abandoned_batches(run, 3).await.unwrap(), 1);
+    }
+    let (state, reason): (String, Option<String>) =
+        sqlx::query_as("SELECT state,failure_reason FROM run_tasks WHERE id=$1")
+            .bind(task)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    assert_eq!(state, "failed");
+    assert!(
+        reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("claim lost 3 times"),
+        "{reason:?}"
+    );
+    // Lost claims are not failed evaluations. Only the failed batch remains.
+    let rows: Vec<(i64, String, i32, i32)> = sqlx::query_as(
+        "SELECT id,status,reclaim_count,COALESCE(retry_count,0) FROM batches WHERE run_id=$1 ORDER BY id",
+    )
+    .bind(run)
+    .fetch_all(store.pool())
+    .await
+    .unwrap();
+    assert_eq!(rows, vec![(ids[0], "failed".into(), 3, 0)]);
+    sqlx::query("DELETE FROM nodes WHERE uuid=$1")
+        .bind(&node)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    store.remove_run(run).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires postgres with project migrations applied"]
+async fn an_invalid_result_is_refused_as_the_results_fault_without_completing_the_batch() {
+    let (_guard, store) = locked_test_store().await;
+    let (run, _, node, ids) = reliability_fixture(&store, 1).await;
+    let token = unique_id("invalid");
+    store
+        .claim_batch(run, &node, &token)
+        .await
+        .unwrap()
+        .unwrap();
+    let invalid = gammaboard::evaluation::BatchResult::new(
+        None,
+        gammaboard::evaluation::AccumulatorState::FullVector(
+            gammaboard::evaluation::FullVectorAccumulatorState {
+                components: vec!["value".into()],
+                values_row_major: vec![f64::NAN],
+            },
+        ),
+    );
+    let error = store
+        .submit_batch_results(ids[0], &node, &token, &invalid, 1.0)
+        .await
+        .unwrap_err();
+    // Retrying cannot help, so the evaluator fails the batch instead.
+    assert!(error.is_invalid_result(), "{error}");
+    assert!(!error.is_database_error());
+    let status: String = sqlx::query_scalar("SELECT status FROM batches WHERE id=$1")
+        .bind(ids[0])
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    assert_eq!(status, "claimed");
+    sqlx::query("DELETE FROM nodes WHERE uuid=$1")
+        .bind(&node)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    store.remove_run(run).await.unwrap();
 }

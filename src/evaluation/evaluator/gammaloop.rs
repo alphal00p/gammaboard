@@ -117,6 +117,8 @@ impl GammaLoopEvaluator {
     where
         E: std::fmt::Display,
     {
+        // Native integrand code must not leave this thread in flush-to-zero either.
+        let _float_environment = crate::utils::float_env::FloatEnvironmentGuard::new();
         match std::panic::catch_unwind(AssertUnwindSafe(action)) {
             Ok(Ok(value)) => Ok(value),
             Ok(Err(err)) => Err(EngineError::eval(format!("{label} failed: {err:#}"))),

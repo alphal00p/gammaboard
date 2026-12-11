@@ -363,6 +363,12 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
                 .sampler_aggregator_runner_params
                 .queue
                 .max_batch_retries,
+        )
+        .with_max_batch_reclaims(
+            spec.integration_params
+                .sampler_aggregator_runner_params
+                .queue
+                .max_batch_reclaims,
         );
 
         Ok(Some(Box::new(runner)))
