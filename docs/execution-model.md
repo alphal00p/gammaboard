@@ -387,7 +387,10 @@ checkpoint without adding named stage snapshots. Failed saves retain the previou
 boundary and retry after 30 seconds while sampling continues.
 
 Recovery validates the saved boundary, removes later speculative work, rolls back live
-progress, and replays retained work consistently. Completed task/stage history is
+progress, and replays retained work consistently. A worker first takes the run's
+single sampler slot. A worker placed on a run whose sampler is still live, for
+example while a restarted worker and its replacement briefly both hold the
+placement, waits without restoring or saving. Completed task/stage history is
 separate from the live accumulator. A new publishing stage cannot reuse a previous
 stage's live result as evidence that it has already sampled.
 

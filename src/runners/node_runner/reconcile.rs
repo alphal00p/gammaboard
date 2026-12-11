@@ -387,6 +387,36 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
         &self,
         target: AssignmentTarget,
     ) -> Result<Option<Box<dyn RoleRunner>>, StoreError> {
+        // Two nodes can briefly want one run's sampler: a restarted node keeps
+        // its campaign placement while the scheduler reassigns the slot. Own the
+        // run's unique sampler slot before recovery or activation writes
+        // anything, so the loser cannot roll back, re-checkpoint or fail the
+        // run of the winner. It waits for the slot instead of exiting.
+        let worker = ActiveWorker::new(
+            self.store.clone(),
+            self.node_name.clone(),
+            self.node_uuid.clone(),
+            target.role,
+            target.run_id,
+        );
+        worker
+            .mark_active_with_log()
+            .await
+            .map_err(|err| match err {
+                StoreError::InvalidInput(message) => StoreError::retry_activation(message),
+                other => other,
+            })?;
+        let built = self.build_claimed_sampler_runner(target).await;
+        if !matches!(built, Ok(Some(_))) {
+            worker.mark_inactive_with_log().await;
+        }
+        built
+    }
+
+    async fn build_claimed_sampler_runner(
+        &self,
+        target: AssignmentTarget,
+    ) -> Result<Option<Box<dyn RoleRunner>>, StoreError> {
         let traffic = crate::database_traffic::Meter::default();
         let Some(spec) = traffic
             .scope(
