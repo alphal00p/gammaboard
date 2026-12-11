@@ -17,6 +17,13 @@ use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinHandle;
 
 const RECLAIM_INTERVAL: Duration = Duration::from_secs(1);
+const VIEW_RELEASE_INTERVAL: Duration = Duration::from_millis(200);
+const VIEW_MAX_AGE_FLOOR: Duration = Duration::from_millis(250);
+const VIEW_MAX_AGE_CEILING: Duration = Duration::from_secs(5);
+/// One request for result notifications lasts this long; a waiting sampler
+/// renews it once less than `RESULT_WAIT_RENEW_BEFORE` is left.
+const RESULT_WAIT_WINDOW: Duration = Duration::from_millis(250);
+const RESULT_WAIT_RENEW_BEFORE: Duration = Duration::from_millis(100);
 const COMPLETED_CLEANUP_INTERVAL: Duration = Duration::from_secs(1);
 const COMPLETED_CLEANUP_BATCH_LIMIT: usize = 2048;
 pub(crate) const MIN_BATCH_SIZE: usize = 16;
@@ -126,9 +133,14 @@ pub struct SamplerQueue<S> {
     committed_work_hint: Arc<AtomicUsize>,
     work_hint_target: Arc<AtomicUsize>,
     work_hint_evaluators: Arc<AtomicUsize>,
+    /// Evaluators whose views received committed batches since the last hint.
+    work_hint_views: Arc<std::sync::Mutex<Vec<String>>>,
     work_notifier: JoinHandle<()>,
     result_notifier: JoinHandle<()>,
     result_revision: Arc<AtomicU64>,
+    /// Until when the database announces results; see `waiting_for_results`.
+    result_wait_until: Option<Instant>,
+    result_wait_task: Option<JoinHandle<()>>,
     last_fetch_revision: u64,
     last_fetch_before: Option<i64>,
     last_fetch_at: Instant,
@@ -146,6 +158,7 @@ pub struct SamplerQueue<S> {
     cached_active_evaluator_count: Option<usize>,
     blocker: Option<crate::core::QueueBlocker>,
     last_reclaim_at: Instant,
+    last_view_release_at: Instant,
     last_completed_cleanup_at: Instant,
     batch_size_tune_cooldown_remaining: u32,
     eval_ms_per_sample: RollingMetric,
@@ -219,6 +232,7 @@ async fn notify_committed_work<S: crate::core::WorkQueueStore>(
     committed: Arc<AtomicUsize>,
     target: Arc<AtomicUsize>,
     evaluators: Arc<AtomicUsize>,
+    views: Arc<std::sync::Mutex<Vec<String>>>,
 ) {
     let interval = Duration::from_millis(2);
     let mut last_sent = None;
@@ -244,10 +258,13 @@ async fn notify_committed_work<S: crate::core::WorkQueueStore>(
             tokio::time::sleep_until(last + interval).await;
         }
         let batches = committed.swap(0, Ordering::AcqRel);
-        // Zero evaluators means the count is not known yet: wake everyone.
+        let views = std::mem::take(&mut *views.lock().unwrap());
+        // Batches outside a view are in the shared section. Zero evaluators
+        // means the count is not known yet: wake everyone.
+        let shared = batches.saturating_sub(views.len());
         let hint = match evaluators.load(Ordering::Relaxed) {
             0 => crate::core::WorkHint::ALL,
-            evaluators => crate::core::WorkHint::for_refill(batches, evaluators),
+            evaluators => crate::core::WorkHint::for_refill(shared, evaluators, views),
         };
         if let Err(error) = store.notify_work_available(run_id, hint).await {
             tracing::warn!(run_id, %error, "work notification failed; evaluators retain their safety poll");
@@ -395,6 +412,7 @@ where
         let committed_work_hint = Arc::new(AtomicUsize::new(0));
         let work_hint_target = Arc::new(AtomicUsize::new(1));
         let work_hint_evaluators = Arc::new(AtomicUsize::new(0));
+        let work_hint_views = Arc::new(std::sync::Mutex::new(Vec::new()));
         let work_notifier = io.spawn(notify_committed_work(
             store.clone(),
             run_id,
@@ -402,6 +420,7 @@ where
             committed_work_hint.clone(),
             work_hint_target.clone(),
             work_hint_evaluators.clone(),
+            work_hint_views.clone(),
         ));
         let result_revision = Arc::new(AtomicU64::new(0));
         let result_notifier =
@@ -432,9 +451,12 @@ where
             committed_work_hint,
             work_hint_target,
             work_hint_evaluators,
+            work_hint_views,
             work_notifier,
             result_notifier,
             result_revision,
+            result_wait_until: None,
+            result_wait_task: None,
             last_fetch_revision: 0,
             last_fetch_before: None,
             last_fetch_at: overdue,
@@ -459,6 +481,7 @@ where
             cached_active_evaluator_count: None,
             blocker: None,
             last_reclaim_at: now.checked_sub(RECLAIM_INTERVAL).unwrap_or(now),
+            last_view_release_at: now,
             last_completed_cleanup_at: now.checked_sub(COMPLETED_CLEANUP_INTERVAL).unwrap_or(now),
             batch_size_tune_cooldown_remaining: 0,
             eval_ms_per_sample: RollingMetric::default(),
@@ -645,6 +668,7 @@ where
         let completed_cleanup_duration = self.drain_finished_completed_cleanup().await?;
         self.ensure_completed_cleanup_if_due();
         let reclaim_duration = self.reclaim_abandoned_batches_if_due().await?;
+        self.release_stale_views_if_due().await?;
         let queue_snapshot_started = Instant::now();
         self.refresh_evaluator_count().await?;
         let queue_counts = self.queue_counts().await?;
@@ -992,6 +1016,33 @@ where
         }
     }
 
+    /// View batches whose evaluator left, or did not claim them in about two
+    /// batch durations, go to the shared section and wake its claimers. An
+    /// evaluator only receives view batches while it has a free slot, so this
+    /// rarely moves anything.
+    async fn release_stale_views_if_due(&mut self) -> Result<(), StoreError> {
+        if self.last_view_release_at.elapsed() < VIEW_RELEASE_INTERVAL {
+            return Ok(());
+        }
+        self.last_view_release_at = Instant::now();
+        let max_age = self
+            .eval_ms_per_sample
+            .value()
+            .map(|ms| Duration::from_secs_f64(2.0 * ms * self.current_batch_size() as f64 / 1000.0))
+            .unwrap_or(VIEW_MAX_AGE_FLOOR)
+            .clamp(VIEW_MAX_AGE_FLOOR, VIEW_MAX_AGE_CEILING);
+        let released = {
+            let _io = self.busy.io();
+            self.store.release_stale_views(self.run_id, max_age).await?
+        };
+        if released > 0 {
+            self.committed_work_hint
+                .fetch_add(released as usize, Ordering::Release);
+            self.work_ready.notify_one();
+        }
+        Ok(())
+    }
+
     async fn reclaim_abandoned_batches_if_due(&mut self) -> Result<Option<Duration>, StoreError> {
         if self.last_reclaim_at.elapsed() < RECLAIM_INTERVAL {
             return Ok(None);
@@ -1184,6 +1235,7 @@ where
         let slots = self.insert_slots.clone();
         let work_ready = self.work_ready.clone();
         let committed = self.committed_work_hint.clone();
+        let views = self.work_hint_views.clone();
         PendingInsertTask {
             first_batch_id: bundle.batch_ids[0],
             batch_count: bundle.batches.len(),
@@ -1209,7 +1261,10 @@ where
                         &input.batches,
                     )
                     .await;
-                if result.is_ok() {
+                if let Ok(outcome) = &result {
+                    // Views first: the notifier counts every batch it cannot
+                    // attribute to a view as shared.
+                    views.lock().unwrap().extend(outcome.views.iter().cloned());
                     committed.fetch_add(input.batches.len(), Ordering::Release);
                     work_ready.notify_one();
                 }
@@ -1468,6 +1523,50 @@ where
         self.batch_size_tune_cooldown_remaining = DEFAULT_BATCH_SIZE_COOLDOWN_TICKS;
     }
 
+    /// The sampler waits for results (at a feedback barrier, or after a tick
+    /// with nothing to do): while batches are out, ask the database to announce
+    /// results for a while. Otherwise it gets no notices and fetches every
+    /// 50 ms. A result committed before the request took effect was not
+    /// announced, so fetch once more after it.
+    pub(crate) fn waiting_for_results(&mut self) {
+        let outstanding = match (self.checkpoint.last_produced_batch_id, self.fetch_cursor) {
+            (Some(produced), Some(taken)) => produced > taken,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        let now = Instant::now();
+        if !outstanding
+            || self
+                .result_wait_task
+                .as_ref()
+                .is_some_and(|task| !task.is_finished())
+            || self
+                .result_wait_until
+                .is_some_and(|until| until > now + RESULT_WAIT_RENEW_BEFORE)
+        {
+            return;
+        }
+        self.result_wait_until = Some(now + RESULT_WAIT_WINDOW);
+        let store = self.store.clone();
+        let busy = self.busy.clone();
+        let run_id = self.run_id;
+        let revision = self.result_revision.clone();
+        let wake = self.wake.clone();
+        self.result_wait_task = Some(self.io.spawn(async move {
+            let _io = busy.io();
+            match store.await_results(run_id, RESULT_WAIT_WINDOW).await {
+                Ok(()) => {
+                    revision.fetch_add(1, Ordering::Relaxed);
+                    wake.notify_one();
+                }
+                // Without notices, the 50 ms fetch still finds every result.
+                Err(error) => {
+                    tracing::debug!(run_id, %error, "result wait request failed")
+                }
+            }
+        }));
+    }
+
     fn take_ready_processed(&mut self) -> Vec<PreparedBatch> {
         let ready: Vec<_> = self.ready_processed.drain(..).collect();
         if let Some(last) = ready.last() {
@@ -1490,6 +1589,9 @@ impl<S> Drop for SamplerQueue<S> {
     fn drop(&mut self) {
         self.work_notifier.abort();
         self.result_notifier.abort();
+        if let Some(task) = &self.result_wait_task {
+            task.abort();
+        }
         self.insert_slots.close();
         self.decode_slots.close();
         if let Some(fetch) = &self.pending_processed_fetch {

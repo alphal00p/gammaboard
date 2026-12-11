@@ -972,14 +972,18 @@ async fn batch_notifications_survive_cancelled_waits_and_use_the_existing_pool()
     assert_eq!(hint, WorkHint::ALL);
     assert_eq!(pool.size(), 2);
 
-    // A thinned hint carries its claim share to every listener.
-    let thinned = WorkHint::for_refill(2, 128);
-    store.notify_work_available(run_id, thinned).await.unwrap();
+    // A thinned hint carries its claim share and named views to every listener.
+    let thinned = WorkHint::for_refill(2, 128, vec!["view-a".into(), "view-b".into()]);
+    store
+        .notify_work_available(run_id, thinned.clone())
+        .await
+        .unwrap();
     let hint = tokio::time::timeout(Duration::from_secs(2), store.wait_for_work(run_id))
         .await
         .expect("thinned hint must arrive")
         .unwrap();
     assert!((hint.claim_share - thinned.claim_share).abs() < 1e-6);
+    assert_eq!(hint.views, thinned.views);
 
     // Cancelling a wait leaves the listener usable, and another run cannot
     // wake it. Unlike the runner's safety wait, this store wait has no timer.
@@ -5382,4 +5386,232 @@ async fn an_invalid_result_is_refused_as_the_results_fault_without_completing_th
         .await
         .unwrap();
     store.remove_run(run).await.unwrap();
+}
+
+/// (id, status, view) of the run's open batches, in id order.
+async fn open_batch_views(store: &PgStore, run: i32) -> Vec<(i64, String, Option<String>)> {
+    sqlx::query_as(
+        "SELECT id, status::text, view_node_uuid FROM batches
+         WHERE run_id=$1 AND status IN ('pending','claimed') ORDER BY id",
+    )
+    .bind(run)
+    .fetch_all(store.pool())
+    .await
+    .unwrap()
+}
+
+fn view_of(views: &[(i64, String, Option<String>)], id: i64) -> Option<String> {
+    views.iter().find(|row| row.0 == id).unwrap().2.clone()
+}
+
+#[tokio::test]
+#[ignore = "requires postgres with project migrations applied"]
+async fn ledger_views_fill_free_slots_claim_oldest_first_and_return_to_the_shared_section() {
+    let (_guard, store) = locked_test_store().await;
+    // One evaluator, three batches: two fill its view (depth 2), one is shared.
+    let (run, task, a, first) = reliability_fixture(&store, 3).await;
+    let views = open_batch_views(&store, run).await;
+    assert_eq!(view_of(&views, first[0]), Some(a.clone()));
+    assert_eq!(view_of(&views, first[1]), Some(a.clone()));
+    assert_eq!(view_of(&views, first[2]), None);
+
+    let b = unique_id("view-peer");
+    store
+        .announce_node(&b, &b, &Default::default())
+        .await
+        .unwrap();
+    store
+        .set_current_assignment(&b, WorkerRole::Evaluator, run)
+        .await
+        .unwrap();
+    let batch = Batch::from_iter([Point::new(vec![0.5], Vec::new(), 1.0)]);
+    let work = LatentBatch::from_batch(&batch)
+        .for_evaluation(gammaboard::core::AccumulatorConfig::scalar());
+    // A guided packet is shared even though B has free slots.
+    let mut guided = work.clone();
+    guided.allow_prefetch = false;
+    let guided_id = next_batch_ids(1);
+    let outcome = store
+        .insert_batches(run, task, false, &guided_id, &[guided])
+        .await
+        .unwrap();
+    assert!(outcome.views.is_empty());
+    // A's view is full, so B's two free slots take the first two; the rest is shared.
+    let second = next_batch_ids(3);
+    let outcome = store
+        .insert_batches(run, task, false, &second, &vec![work.clone(); 3])
+        .await
+        .unwrap();
+    assert_eq!(outcome.views, vec![b.clone(), b.clone()]);
+    let views = open_batch_views(&store, run).await;
+    assert_eq!(view_of(&views, guided_id[0]), None);
+    assert_eq!(view_of(&views, second[0]), Some(b.clone()));
+    assert_eq!(view_of(&views, second[1]), Some(b.clone()));
+    assert_eq!(view_of(&views, second[2]), None);
+
+    // Each claim takes the older of the evaluator's own view head and the
+    // shared head, so a view never jumps ahead of older shared work.
+    let mut claims = Vec::new();
+    for (node, expected) in [
+        (&a, first[0]),
+        (&a, first[1]),
+        (&a, first[2]),
+        (&b, guided_id[0]),
+        (&b, second[0]),
+        (&b, second[1]),
+    ] {
+        let token = unique_id("view-claim");
+        let claim = store
+            .claim_batch(run, node, &token)
+            .await
+            .unwrap()
+            .expect("open work must be claimable");
+        assert_eq!(claim.batch_id, expected);
+        claims.push((claim.batch_id, token));
+    }
+
+    // A requeued failure leaves the view: anyone may retry it.
+    let (failed, token) = &claims[4];
+    assert!(matches!(
+        store
+            .fail_batch(*failed, &b, token, "view failure", 3)
+            .await
+            .unwrap(),
+        BatchFailOutcome::Requeued { .. }
+    ));
+    assert_eq!(view_of(&open_batch_views(&store, run).await, *failed), None);
+
+    // A leaving worker returns its claims and its unclaimed view.
+    store
+        .release_claimed_batches_for_worker(run, &b)
+        .await
+        .unwrap();
+    // A holds three claims, so only B (now empty) gets view slots.
+    let outcome = store
+        .insert_batches(run, task, false, &next_batch_ids(2), &vec![work.clone(); 2])
+        .await
+        .unwrap();
+    assert_eq!(outcome.views, vec![b.clone(), b.clone()]);
+    store
+        .release_claimed_batches_for_worker(run, &b)
+        .await
+        .unwrap();
+    let views = open_batch_views(&store, run).await;
+    assert!(
+        views
+            .iter()
+            .all(|row| row.1 == "claimed" || row.2.is_none()),
+        "a released worker keeps no view: {views:?}"
+    );
+
+    // Views age back to the shared section.
+    let outcome = store
+        .insert_batches(run, task, false, &next_batch_ids(2), &vec![work.clone(); 2])
+        .await
+        .unwrap();
+    assert_eq!(outcome.views, vec![b.clone(), b.clone()]);
+    assert_eq!(
+        store
+            .release_stale_views(run, Duration::from_secs(3600))
+            .await
+            .unwrap(),
+        0
+    );
+    sqlx::query(
+        "UPDATE batches SET created_at=now()-interval '10 seconds'
+         WHERE run_id=$1 AND view_node_uuid IS NOT NULL AND status='pending'",
+    )
+    .bind(run)
+    .execute(store.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        store
+            .release_stale_views(run, Duration::from_secs(5))
+            .await
+            .unwrap(),
+        2
+    );
+
+    // And at once when their evaluator leaves the run.
+    let outcome = store
+        .insert_batches(run, task, false, &next_batch_ids(2), &vec![work.clone(); 2])
+        .await
+        .unwrap();
+    assert_eq!(outcome.views, vec![b.clone(), b.clone()]);
+    store.clear_current_assignment(&b).await.unwrap();
+    assert_eq!(
+        store
+            .release_stale_views(run, Duration::from_secs(3600))
+            .await
+            .unwrap(),
+        2
+    );
+
+    // Reclaimed claims of a lapsed evaluator are shared again, even those
+    // that came from its view.
+    store.expire_node_lease(&a).await.unwrap();
+    assert_eq!(store.reclaim_abandoned_batches(run, 3).await.unwrap(), 3);
+    let views = open_batch_views(&store, run).await;
+    assert!(
+        views
+            .iter()
+            .all(|row| row.1 == "pending" && row.2.is_none()),
+        "{views:?}"
+    );
+
+    sqlx::query("DELETE FROM nodes WHERE uuid = ANY($1)")
+        .bind(vec![a, b])
+        .execute(store.pool())
+        .await
+        .unwrap();
+    store.remove_run(run).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires postgres with project migrations applied"]
+async fn results_are_announced_only_while_the_sampler_waits_or_never_asked() {
+    let (_guard, store) = locked_test_store().await;
+    let (run, _, node, ids) = reliability_fixture(&store, 3).await;
+    let sampler = PgStore::new(store.pool().clone())
+        .listen_for_results(run)
+        .await
+        .unwrap();
+    let mut announced = Vec::new();
+    for (index, window) in [None, Some(Duration::ZERO), Some(Duration::from_secs(30))]
+        .into_iter()
+        .enumerate()
+    {
+        if let Some(window) = window {
+            store.await_results(run, window).await.unwrap();
+        }
+        let token = unique_id("result-wait");
+        let claim = store
+            .claim_batch(run, &node, &token)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim.batch_id, ids[index]);
+        store
+            .submit_batch_results(claim.batch_id, &node, &token, &empty_batch_result(), 1.0)
+            .await
+            .unwrap();
+        announced.push(
+            tokio::time::timeout(Duration::from_millis(500), sampler.wait_for_completed(run))
+                .await
+                .is_ok(),
+        );
+    }
+    // Without a request every result is announced, as older samplers expect.
+    // A lapsed request silences them, and a current one announces them again.
+    assert_eq!(announced, vec![true, false, true]);
+    // The request goes with its run. The listener holds one of two connections.
+    drop(sampler);
+    store.remove_run(run).await.unwrap();
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM run_result_waiters WHERE run_id=$1")
+        .bind(run)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
 }

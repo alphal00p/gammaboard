@@ -11,6 +11,7 @@ async fn committed_round_wakes_early_without_unbounded_broadcasts_or_waits() {
     let committed = Arc::new(AtomicUsize::new(0));
     let target = Arc::new(AtomicUsize::new(8));
     let evaluators = Arc::new(AtomicUsize::new(0));
+    let views = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let notifier = tokio::spawn(notify_committed_work(
         store.clone(),
         1,
@@ -18,6 +19,7 @@ async fn committed_round_wakes_early_without_unbounded_broadcasts_or_waits() {
         committed.clone(),
         target.clone(),
         evaluators.clone(),
+        views.clone(),
     ));
     let commit = |count| {
         committed.fetch_add(count, Ordering::Release);
@@ -78,23 +80,45 @@ async fn committed_round_wakes_early_without_unbounded_broadcasts_or_waits() {
     commit(1);
     tokio::task::yield_now().await;
     assert_eq!(hints(), 5);
-    let hint = *store.work_hints.lock().unwrap().last().unwrap();
-    assert_eq!(hint, crate::core::WorkHint::for_refill(1, 128));
+    let last_hint = || store.work_hints.lock().unwrap().last().unwrap().clone();
+    let hint = last_hint();
+    assert_eq!(hint, crate::core::WorkHint::for_refill(1, 128, Vec::new()));
     assert!((hint.claim_share - 10.0 / 128.0).abs() < 1e-12);
+    // Batches in views name their evaluators; only the rest are shared.
+    tokio::time::advance(Duration::from_millis(2)).await;
+    views
+        .lock()
+        .unwrap()
+        .extend(["a".to_owned(), "b".to_owned()]);
+    commit(2);
+    tokio::task::yield_now().await;
+    assert_eq!(hints(), 6);
+    let hint = last_hint();
+    assert_eq!(hint.views, ["a", "b"]);
+    assert_eq!(hint.claim_share, 0.0, "no shared batch, no extra claimers");
+    tokio::time::advance(Duration::from_millis(2)).await;
+    views.lock().unwrap().push("c".to_owned());
+    commit(3);
+    tokio::task::yield_now().await;
+    let hint = last_hint();
+    assert_eq!(hint.views, ["c"]);
+    assert!((hint.claim_share - 12.0 / 128.0).abs() < 1e-12);
     notifier.abort();
 }
 
 #[test]
 fn work_hint_shares_round_trip_and_default_to_everyone() {
     use crate::core::WorkHint;
-    assert_eq!(WorkHint::for_refill(4, 12), WorkHint::ALL);
-    assert_eq!(WorkHint::for_refill(64, 128), WorkHint::ALL);
-    let share = WorkHint::for_refill(2, 128);
+    assert_eq!(WorkHint::for_refill(4, 12, Vec::new()), WorkHint::ALL);
+    assert_eq!(WorkHint::for_refill(64, 128, Vec::new()), WorkHint::ALL);
+    let share = WorkHint::for_refill(2, 128, Vec::new());
     assert!((share.claim_share - 12.0 / 128.0).abs() < 1e-12);
-    let parsed = WorkHint::from_payload(&share.payload());
+    let [payload] = share.payloads().try_into().unwrap();
+    let parsed = WorkHint::from_payload(&payload);
     assert!((parsed.claim_share - share.claim_share).abs() < 1e-6);
-    assert_eq!(WorkHint::ALL.payload(), "");
-    // Older samplers send an empty payload; malformed shares wake everyone.
+    assert!(parsed.views.is_empty());
+    assert_eq!(WorkHint::ALL.payloads(), [""]);
+    // Older samplers send an empty payload; malformed hints wake everyone.
     for payload in [
         "",
         "claim=",
@@ -102,11 +126,36 @@ fn work_hint_shares_round_trip_and_default_to_everyone() {
         "claim=0",
         "claim=-1",
         "claim=1.5",
+        "claim=0.5;views=",
+        "claim=0.5;other=x",
+        "claim=0.5;views=a;views=b",
         "other",
     ] {
         assert_eq!(WorkHint::from_payload(payload), WorkHint::ALL, "{payload}");
     }
-    assert!(WorkHint::ALL.should_claim());
+    assert!(WorkHint::ALL.should_claim("anyone"));
+
+    // Named views always claim; with nothing shared, nobody else does.
+    let named = WorkHint::for_refill(0, 128, vec!["a".into(), "b".into()]);
+    let [payload] = named.payloads().try_into().unwrap();
+    assert_eq!(payload, "claim=0.000000;views=a,b");
+    let parsed = WorkHint::from_payload(&payload);
+    assert_eq!(parsed, named);
+    assert!(parsed.should_claim("a") && parsed.should_claim("b"));
+    assert!((0..100).all(|_| !parsed.should_claim("c")));
+
+    // Long view lists are split below PostgreSQL's 8000-byte payload limit,
+    // and only the first part carries the shared claim share.
+    let views: Vec<String> = (0..400).map(|i| format!("{i:036}")).collect();
+    let many = WorkHint::for_refill(3, 1000, views.clone());
+    let payloads = many.payloads();
+    assert_eq!(payloads.len(), 3);
+    assert!(payloads.iter().all(|payload| payload.len() < 8000));
+    let parts: Vec<_> = payloads.iter().map(|p| WorkHint::from_payload(p)).collect();
+    assert!((parts[0].claim_share - many.claim_share).abs() < 1e-6);
+    assert!(parts[1..].iter().all(|part| part.claim_share == 0.0));
+    let rejoined: Vec<String> = parts.into_iter().flat_map(|part| part.views).collect();
+    assert_eq!(rejoined, views);
 }
 
 fn latent_batch_with_weight(weight: f64) -> EvaluationBatch {
@@ -152,6 +201,46 @@ fn recording_queue(store: RecordingStore) -> SamplerQueue<RecordingStore> {
         },
         tokio::runtime::Handle::current(),
     )
+}
+
+#[tokio::test]
+async fn result_waits_are_requested_only_while_batches_are_out_and_renewed_near_expiry() {
+    let store = RecordingStore::default();
+    let mut queue = recording_queue(store.clone());
+    let requests = || store.result_waits.lock().unwrap().len();
+    async fn settle(queue: &mut SamplerQueue<RecordingStore>) {
+        if let Some(task) = queue.result_wait_task.take() {
+            task.await.unwrap();
+        }
+    }
+    // Nothing produced yet, so nothing to wait for.
+    queue.waiting_for_results();
+    settle(&mut queue).await;
+    assert_eq!(requests(), 0);
+
+    queue.checkpoint.last_produced_batch_id = Some(10);
+    let revision = queue.result_revision.load(Ordering::Relaxed);
+    queue.waiting_for_results();
+    settle(&mut queue).await;
+    assert_eq!(requests(), 1);
+    // Results committed before the request took effect were not announced.
+    assert!(queue.result_revision.load(Ordering::Relaxed) > revision);
+
+    // A waiting sampler renews only when the window is nearly over.
+    queue.waiting_for_results();
+    settle(&mut queue).await;
+    assert_eq!(requests(), 1);
+    queue.result_wait_until = Some(Instant::now() + Duration::from_millis(50));
+    queue.waiting_for_results();
+    settle(&mut queue).await;
+    assert_eq!(requests(), 2);
+
+    // Once every produced batch was taken, it stops asking.
+    queue.fetch_cursor = Some(10);
+    queue.result_wait_until = None;
+    queue.waiting_for_results();
+    settle(&mut queue).await;
+    assert_eq!(requests(), 2);
 }
 
 #[tokio::test]

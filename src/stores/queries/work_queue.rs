@@ -114,6 +114,10 @@ pub(crate) async fn fetch_completed_window(
 
 const PG_COPY_BINARY_HEADER: &[u8] = b"PGCOPY\n\xff\r\n\0";
 
+/// Batches an evaluator may hold through its view: claimed ones (the current
+/// batch and its prefetch) plus pending ones assigned to it.
+const VIEW_DEPTH: i64 = 2;
+
 fn encode_batch_inputs_copy_binary(
     batch_ids: &[i64],
     batches: &[crate::core::EvaluationBatch],
@@ -184,31 +188,60 @@ pub(crate) async fn insert_batches(
         crate::utils::pipeline_trace::Span::new("insert_begin", task_id, batch_ids[0], 0);
     let mut tx = pool.begin().await?;
     drop(begin_trace);
-    let mut builder = QueryBuilder::<Postgres>::new(
-        r#"
-        INSERT INTO batches (
-            id,
-            run_id,
-            task_id,
-            requires_training_values,
-            batch_size,
-            status
-        )
-        "#,
-    );
-    builder.push_values(
-        batch_ids.iter().zip(batches.iter()),
-        |mut row, (batch_id, batch)| {
-            row.push_bind(*batch_id)
-                .push_bind(run_id)
-                .push_bind(task_id)
-                .push_bind(requires_training_values)
-                .push_bind(batch.samples.nr_samples as i32)
-                .push_bind("pending");
-        },
-    );
+    let sizes: Vec<i32> = batches
+        .iter()
+        .map(|batch| batch.samples.nr_samples as i32)
+        .collect();
+    let viewable: Vec<bool> = batches.iter().map(|batch| batch.allow_prefetch).collect();
     let insert_batches_started = Instant::now();
-    builder.build().execute(traffic::write(&mut *tx)).await?;
+    // Fill free evaluator slots first, one per evaluator in random order before
+    // any second slot; batches without a free slot go to the shared section.
+    // Guided packets (no prefetch) always do: their tail must go to whoever is
+    // free. Concurrent inserts may both count a slot as free; that only makes a
+    // view one batch deeper until the owner or aging takes it.
+    let views: Vec<Option<String>> = sqlx::query_scalar(
+        r#"
+        WITH input AS (
+            SELECT i.id, i.batch_size,
+                CASE WHEN i.viewable
+                    THEN count(*) FILTER (WHERE i.viewable) OVER (ORDER BY i.ord) END AS slot
+            FROM unnest($4::bigint[], $5::integer[], $6::boolean[])
+                WITH ORDINALITY AS i(id, batch_size, viewable, ord)
+        ), held AS (
+            SELECT CASE WHEN b.status = 'claimed' THEN b.claimed_by_node_uuid
+                        ELSE b.view_node_uuid END AS uuid,
+                   count(*) AS batches
+            FROM batches b
+            WHERE b.run_id = $1 AND b.status IN ('pending', 'claimed')
+              AND (b.status = 'claimed' OR b.view_node_uuid IS NOT NULL)
+            GROUP BY 1
+        ), slots AS (
+            SELECT n.uuid, row_number() OVER (ORDER BY s.depth, random()) AS slot
+            FROM nodes n
+            LEFT JOIN held h ON h.uuid = n.uuid
+            CROSS JOIN LATERAL generate_series(COALESCE(h.batches, 0) + 1, $7) AS s(depth)
+            WHERE n.active_run_id = $1 AND n.active_role = 'evaluator'
+              AND n.lease_expires_at > now() AND n.shutdown_requested_at IS NULL
+              AND (SELECT count(*) FROM input WHERE slot IS NOT NULL) > 0
+        )
+        INSERT INTO batches (
+            id, run_id, task_id, requires_training_values, batch_size, status, view_node_uuid
+        )
+        SELECT i.id, $1, $2, $3, i.batch_size, 'pending', s.uuid
+        FROM input i LEFT JOIN slots s ON s.slot = i.slot
+        RETURNING view_node_uuid
+        "#,
+    )
+    .bind(run_id)
+    .bind(task_id)
+    .bind(requires_training_values)
+    .bind(batch_ids)
+    .bind(&sizes)
+    .bind(&viewable)
+    .bind(VIEW_DEPTH)
+    .fetch_all(traffic::write(&mut *tx))
+    .await?;
+    let views: Vec<String> = views.into_iter().flatten().collect();
     let insert_batches_exec_ms = insert_batches_started.elapsed().as_secs_f64() * 1000.0;
 
     let insert_inputs_started = Instant::now();
@@ -243,6 +276,7 @@ pub(crate) async fn insert_batches(
 
     Ok(InsertBatchesOutcome {
         batch_ids: batch_ids.to_vec(),
+        views,
         metrics: InsertBatchesMetrics {
             serialize_ms,
             payload_bytes,
@@ -311,12 +345,9 @@ pub(crate) async fn claim_batch<'e>(
             FROM batches b
             WHERE b.claim_token = $3 AND b.claimed_by_node_uuid = $1
               AND b.run_id = $2 AND b.status = 'claimed'
-        ), next_batch AS (
-            SELECT b.id
-            FROM batches b
-            WHERE b.run_id = $2
-              AND b.status = 'pending'
-              AND NOT EXISTS (SELECT 1 FROM batches WHERE claim_token = $3)
+        ), may_claim AS (
+            SELECT 1
+            WHERE NOT EXISTS (SELECT 1 FROM batches WHERE claim_token = $3)
               AND EXISTS (
                   SELECT 1
                   FROM nodes n
@@ -325,9 +356,28 @@ pub(crate) async fn claim_batch<'e>(
                     AND n.active_role = 'evaluator'
                     AND n.lease_expires_at > now()
               )
+        ), own_head AS (
+            -- Only this evaluator claims from its view, so nothing is skipped.
+            SELECT b.id, b.created_at FROM batches b
+            WHERE EXISTS (SELECT 1 FROM may_claim)
+              AND b.run_id = $2 AND b.status = 'pending' AND b.view_node_uuid = $1
             ORDER BY b.created_at, b.id
             LIMIT 1
             FOR UPDATE SKIP LOCKED
+        ), shared_head AS (
+            SELECT b.id, b.created_at FROM batches b
+            WHERE EXISTS (SELECT 1 FROM may_claim)
+              AND b.run_id = $2 AND b.status = 'pending' AND b.view_node_uuid IS NULL
+            ORDER BY b.created_at, b.id
+            LIMIT 1
+            FOR UPDATE SKIP LOCKED
+        ), next_batch AS (
+            -- The older head: a requeued batch keeps its creation time and is
+            -- shared, and the sampler releases results only in batch order.
+            SELECT h.id
+            FROM (SELECT * FROM own_head UNION ALL SELECT * FROM shared_head) h
+            ORDER BY h.created_at, h.id
+            LIMIT 1
         ),
         claimed AS (
             UPDATE batches b
@@ -388,11 +438,21 @@ pub(crate) async fn release_claimed_batches_for_worker(
             claimed_by_node_name = NULL,
             claimed_by_node_uuid = NULL,
             claim_token = NULL,
-            claimed_at = NULL
+            claimed_at = NULL,
+            view_node_uuid = NULL
         WHERE run_id = $1
           AND status = 'claimed'
           AND claimed_by_node_uuid = $2
         "#,
+    )
+    .bind(run_id)
+    .bind(node_uuid)
+    .execute(traffic::write(pool))
+    .await?;
+    // Its unclaimed view goes back to the shared section with it.
+    sqlx::query(
+        "UPDATE batches SET view_node_uuid = NULL
+         WHERE run_id = $1 AND status = 'pending' AND view_node_uuid = $2",
     )
     .bind(run_id)
     .bind(node_uuid)
@@ -535,6 +595,7 @@ fn reclaim_set(cap: &str, reason: &str) -> String {
             claimed_by_node_uuid = NULL,
             claim_token = NULL,
             claimed_at = NULL,
+            view_node_uuid = NULL,
             reclaim_count = b.reclaim_count + 1,
             last_error = CASE WHEN b.reclaim_count + 1 >= {cap}
                 THEN format('claim lost %s times without a result or failure report', b.reclaim_count + 1)
@@ -634,6 +695,59 @@ pub(crate) async fn reclaim_abandoned_batches(
     reclaim_outcome(pool, tx, rows).await
 }
 
+/// Return view batches to the shared section when their owner left the run
+/// or has not claimed them within `max_age`. Returns how many moved.
+pub(crate) async fn release_stale_views(
+    pool: &PgPool,
+    run_id: i32,
+    max_age: std::time::Duration,
+) -> Result<u64, sqlx::Error> {
+    let result = sqlx::query(
+        r#"
+        UPDATE batches b
+        SET view_node_uuid = NULL
+        WHERE b.run_id = $1
+          AND b.status = 'pending'
+          AND b.view_node_uuid IS NOT NULL
+          AND (
+              b.created_at < now() - make_interval(secs => $2)
+              OR NOT EXISTS (
+                  SELECT 1
+                  FROM nodes n
+                  WHERE n.uuid = b.view_node_uuid
+                    AND n.active_run_id = b.run_id
+                    AND n.active_role = 'evaluator'
+                    AND n.lease_expires_at > now()
+                    AND n.shutdown_requested_at IS NULL
+              )
+          )
+        "#,
+    )
+    .bind(run_id)
+    .bind(max_age.as_secs_f64())
+    .execute(traffic::write(pool))
+    .await?;
+    Ok(result.rows_affected())
+}
+
+/// Results of `run_id` are announced until `window` from now.
+pub(crate) async fn await_results(
+    pool: &PgPool,
+    run_id: i32,
+    window: std::time::Duration,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO run_result_waiters (run_id, waiting_until)
+         VALUES ($1, clock_timestamp() + make_interval(secs => $2))
+         ON CONFLICT (run_id) DO UPDATE SET waiting_until = EXCLUDED.waiting_until",
+    )
+    .bind(run_id)
+    .bind(window.as_secs_f64())
+    .execute(traffic::write(pool))
+    .await?;
+    Ok(())
+}
+
 pub(crate) async fn insert_evaluator_performance_snapshot(
     pool: &PgPool,
     snapshot: &EvaluatorPerformanceSnapshot,
@@ -689,7 +803,7 @@ pub(crate) async fn fail_batch(
         // failure notification after a lost commit acknowledgement.
         sqlx::query(
             "UPDATE batches SET status=$2, retry_count=$3, last_error=$4,
-                     claimed_at=NULL, completed_at=NULL WHERE id=$1",
+                     claimed_at=NULL, completed_at=NULL, view_node_uuid=NULL WHERE id=$1",
         )
         .bind(batch_id)
         .bind(&status)

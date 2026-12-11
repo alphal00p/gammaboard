@@ -222,7 +222,7 @@ where
                 while let Ok(hint) =
                     tokio::time::timeout_at(deadline, store.wait_for_work(run_id)).await
                 {
-                    if !hint?.should_claim() {
+                    if !hint?.should_claim(&node_uuid) {
                         continue;
                     }
                     // A hint should refill the background slot directly, even

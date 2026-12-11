@@ -182,53 +182,101 @@ pub struct SubmitAttempt {
     pub retry: bool,
 }
 
-/// A work notification reaches every idle evaluator of the run. `claim_share`
-/// is the fraction of them that should claim at once: the others wait for a
-/// later hint or their backed-off poll. Without it, a refill of a few batches
-/// sends every idle evaluator to the queue, and at 128 evaluators nearly all
-/// of those claims come back empty.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// A work notification reaches every idle evaluator of the run. Evaluators
+/// named in `views` received batches in their own view and claim them. Of the
+/// others, a `claim_share` fraction claims from the shared section at once;
+/// the rest wait for a later hint or their backed-off poll. Without this, a
+/// refill of a few batches sends every idle evaluator to the queue, and at 128
+/// evaluators nearly all of those claims come back empty.
+#[derive(Debug, Clone, PartialEq)]
 pub struct WorkHint {
     pub claim_share: f64,
+    pub views: Vec<String>,
 }
 
 impl WorkHint {
-    pub const ALL: Self = Self { claim_share: 1.0 };
-    const PAYLOAD_PREFIX: &'static str = "claim=";
+    pub const ALL: Self = Self {
+        claim_share: 1.0,
+        views: Vec::new(),
+    };
+    const SHARE_PREFIX: &'static str = "claim=";
+    const VIEWS_PREFIX: &'static str = "views=";
+    /// NOTIFY payloads must stay below 8000 bytes; a uuid takes 37 with its comma.
+    const VIEWS_PER_PAYLOAD: usize = 150;
 
-    /// Claimers expected per refill: twice the new batches, plus a floor. Idle
-    /// evaluators that skip a hint still poll, and every winner prefetches its
-    /// next batch, so batches a draw leaves unclaimed are picked up quickly.
-    pub fn for_refill(batches: usize, evaluators: usize) -> Self {
-        let claimers = batches.saturating_mul(2).saturating_add(8);
-        if evaluators <= claimers {
-            return Self::ALL;
+    /// Claimers expected for `shared` new shared-section batches: twice their
+    /// number, plus a floor. Idle evaluators that skip a hint still poll, and
+    /// every winner prefetches its next batch, so batches a draw leaves
+    /// unclaimed are picked up quickly. View batches need no extra claimers.
+    pub fn for_refill(shared: usize, evaluators: usize, views: Vec<String>) -> Self {
+        if shared == 0 && !views.is_empty() {
+            return Self {
+                claim_share: 0.0,
+                views,
+            };
         }
-        Self {
-            claim_share: claimers as f64 / evaluators as f64,
-        }
+        let claimers = shared.saturating_mul(2).saturating_add(8);
+        let claim_share = if evaluators <= claimers {
+            1.0
+        } else {
+            claimers as f64 / evaluators as f64
+        };
+        Self { claim_share, views }
     }
 
-    pub fn payload(self) -> String {
+    /// One or more payloads: long view lists are split, and only the first
+    /// payload carries the share.
+    pub fn payloads(&self) -> Vec<String> {
         if self.claim_share >= 1.0 {
-            String::new()
-        } else {
-            format!("{}{:.6}", Self::PAYLOAD_PREFIX, self.claim_share)
+            return vec![String::new()];
         }
+        if self.views.is_empty() {
+            return vec![format!("{}{:.6}", Self::SHARE_PREFIX, self.claim_share)];
+        }
+        self.views
+            .chunks(Self::VIEWS_PER_PAYLOAD)
+            .enumerate()
+            .map(|(index, views)| {
+                let share = if index == 0 { self.claim_share } else { 0.0 };
+                format!(
+                    "{}{share:.6};{}{}",
+                    Self::SHARE_PREFIX,
+                    Self::VIEWS_PREFIX,
+                    views.join(",")
+                )
+            })
+            .collect()
     }
 
     /// Anything unrecognised, including the empty payload of older samplers,
     /// asks every evaluator to claim.
     pub fn from_payload(payload: &str) -> Self {
-        payload
-            .strip_prefix(Self::PAYLOAD_PREFIX)
+        let mut parts = payload.split(';');
+        let Some(claim_share) = parts
+            .next()
+            .and_then(|part| part.strip_prefix(Self::SHARE_PREFIX))
             .and_then(|share| share.parse::<f64>().ok())
-            .filter(|share| *share > 0.0 && *share < 1.0)
-            .map_or(Self::ALL, |claim_share| Self { claim_share })
+            .filter(|share| (0.0..1.0).contains(share))
+        else {
+            return Self::ALL;
+        };
+        let views = match parts.next() {
+            None => Vec::new(),
+            Some(part) => match part.strip_prefix(Self::VIEWS_PREFIX) {
+                Some(views) if !views.is_empty() => views.split(',').map(str::to_owned).collect(),
+                _ => return Self::ALL,
+            },
+        };
+        if parts.next().is_some() || (claim_share == 0.0 && views.is_empty()) {
+            return Self::ALL;
+        }
+        Self { claim_share, views }
     }
 
-    pub fn should_claim(self) -> bool {
-        self.claim_share >= 1.0 || rand::random::<f64>() < self.claim_share
+    pub fn should_claim(&self, node_uuid: &str) -> bool {
+        self.claim_share >= 1.0
+            || self.views.iter().any(|view| view == node_uuid)
+            || rand::random::<f64>() < self.claim_share
     }
 }
 
@@ -527,6 +575,9 @@ pub struct InsertBatchesMetrics {
 #[derive(Debug, Clone, Default)]
 pub struct InsertBatchesOutcome {
     pub batch_ids: Vec<i64>,
+    /// Evaluators whose views received a batch, once per batch. The other
+    /// batches are in the shared section.
+    pub views: Vec<String>,
     pub metrics: InsertBatchesMetrics,
 }
 

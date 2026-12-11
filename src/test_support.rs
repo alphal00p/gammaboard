@@ -51,6 +51,7 @@ pub(crate) struct RecordingStore {
     pub(crate) queue_count_errors: Arc<Mutex<std::collections::VecDeque<StoreError>>>,
     pub(crate) work_notifications: Arc<Mutex<usize>>,
     pub(crate) work_hints: Arc<Mutex<Vec<crate::core::WorkHint>>>,
+    pub(crate) result_waits: Arc<Mutex<Vec<std::time::Duration>>>,
     pub(crate) tasks: Arc<Vec<RunTask>>,
     pub(crate) current_accumulator: Option<JsonValue>,
     pub(crate) latest_stage_snapshot: Option<TaskStageSnapshot>,
@@ -140,6 +141,7 @@ impl WorkQueueStore for RecordingStore {
         self.inserted.notify_one();
         Ok(InsertBatchesOutcome {
             batch_ids: batch_ids.to_vec(),
+            views: Vec::new(),
             metrics: InsertBatchesMetrics::default(),
         })
     }
@@ -286,6 +288,15 @@ impl WorkQueueStore for RecordingStore {
     ) -> Result<u64, StoreError> {
         self.record_checkpoint_step("reclaim");
         Ok(0)
+    }
+
+    async fn await_results(
+        &self,
+        _run_id: i32,
+        window: std::time::Duration,
+    ) -> Result<(), StoreError> {
+        self.result_waits.lock().unwrap().push(window);
+        Ok(())
     }
 }
 

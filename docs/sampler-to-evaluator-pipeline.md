@@ -58,18 +58,32 @@ floor. Explicit fixed sizes bypass the selector. See the
 | Draw splitting, remaining window and original feedback boundaries | [generation buffer](../src/sampling/generation.rs), `buffer_draw` / `take_batches` / `accept_feedback`, 120–290 |
 | Automatic selector and guided sizes | [training scheduler](../src/runners/training_schedule.rs), `begin_draw` / `observe` / `guided_packet_size`, 45–220 |
 | Local insertion backlog, permits and retries | [queue](../src/runners/queue.rs), `ingest` / `flush_inserts` / `spawn_insert_task`, 806–1290 |
-| Binary COPY and committed work notifications | [database work queue](../src/stores/queries/work_queue.rs), `insert_batches`, 106–243 |
+| Binary COPY, ledger views and committed work notifications | [database work queue](../src/stores/queries/work_queue.rs), `insert_batches`, 152–290 |
 
 Insertion jobs use the sampler I/O runtime. A semaphore limits active transactions;
 waiting bundles can start when a permit becomes free without waiting for another
-sampler tick. Notifications advertise committed work and contain no sample data.
+sampler tick.
+
+The pending queue is divided into ledger views and a shared section. The insert
+gives each live evaluator of the run a view of up to two packets, counting the
+packets it already holds (its current claim and prefetch) and its unclaimed view.
+Free slots are filled one per evaluator, in random order, before any evaluator
+gets a second. Packets beyond the free slots, and guided packets always, go to
+the shared section, which any evaluator claims from. A view packet returns to
+the shared section when its evaluator leaves the run or its lease lapses, when
+it is requeued or reclaimed, or when it has waited about two packet durations
+(250 ms to 5 s), checked every 200 ms.
+
+Notifications advertise committed work and contain no sample data.
 They are coalesced during insertion waves; the database rows remain authoritative
 if a notification is missed. Every idle evaluator of the run receives each
-notification, so it carries a claim share: about twice the newly committed
-packets plus eight, divided by the active evaluators. Each idle evaluator claims
-with that probability and otherwise keeps waiting. Before thinning, a 128-evaluator
-zero-delay benchmark ran about 59 claim queries per packet obtained. While the
-evaluator count is unknown, and for small fleets, every idle evaluator claims.
+notification, so it names the evaluators whose views received packets, which
+always claim, and carries a claim share for the shared packets: about twice the
+newly shared packets plus eight, divided by the active evaluators. Each other
+idle evaluator claims with that probability and otherwise keeps waiting. Before
+thinning, a 128-evaluator zero-delay benchmark ran about 59 claim queries per
+packet obtained. While the evaluator count is unknown, and for small fleets,
+every idle evaluator claims.
 
 ## Encoding and compression boundaries
 
@@ -104,8 +118,15 @@ observable construction/transport when the evaluator supports selected output.
 Result submission runs asynchronously and is bounded, allowing it to overlap the
 next evaluation. Claim tokens and task identity guard retries and stale results.
 
+A claim takes the older of the heads of the evaluator's own view and of the
+shared section. A requeued packet keeps its creation time and is shared, so a
+view never runs ahead of older shared work; the sampler consumes results in
+packet order. Which evaluator takes a packet, and when, does not change any
+result.
+
 An idle evaluator backs off between empty claims, from 50 ms up to about one
-claim per second with jitter; a work notification it draws claims at once. Packets
+claim per second with jitter; a work notification naming it or that it draws
+claims at once. Packets
 a draw leaves unclaimed go to the next winner's prefetch, the next notification or
 these polls, which across a large fleet arrive every few milliseconds. Each
 result is validated once, right after evaluation, and submitted in one statement
@@ -127,9 +148,20 @@ resumed sampler on a host with a slower clock still issues ids above it.
 | Input prefetch and decode | [evaluator runner](../src/runners/evaluator.rs), `LatentPrefetchBuffer`, 110–240 |
 | Submission overlap | [evaluator runner](../src/runners/evaluator.rs), submission queue, 280–405 |
 | Task context, evaluation and reduction | [evaluator runner](../src/runners/evaluator.rs), `tick` / `evaluate_claim`, 702–920 |
-| Claim fencing and result transaction | [database work queue](../src/stores/queries/work_queue.rs), `claim_batch` / `submit_batch_results`, 287–460 |
+| Claim fencing and result transaction | [database work queue](../src/stores/queries/work_queue.rs), `claim_batch` / `submit_batch_results`, 334–480 |
 | Fetch past unfinished queue IDs and ordered delivery | [queue](../src/runners/queue.rs), processed-result prefetch/consumption, 1048–1104 and 1309 onward |
 | Database result window | [database work queue](../src/stores/queries/work_queue.rs), `fetch_completed_window`, 43–105 |
+
+The sampler fetches completed results at most every 50 ms on its own. The
+database announces a stored result only while the sampler waits for one. While
+packets are out and the sampler is at a training feedback barrier (even if it
+is still merging earlier results), or a tick had nothing else to do, it asks for
+announcements for 250 ms, renews the request while it keeps waiting, and
+fetches once more after each request to pick up results stored just before it
+took effect. A sampler that is producing or merging without waiting on feedback,
+as in inference, thus causes no notification per result. A run whose sampler never asked (an older sampler, or a database after
+crash recovery, since the request table is unlogged) is notified on every
+result.
 
 Completed results may be fetched and decoded past an unfinished earlier packet,
 but feedback is released only as a contiguous queue prefix and assembled in

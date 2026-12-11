@@ -46,6 +46,18 @@ after it run against either schema. Work notifications now carry a claim share;
 older evaluators ignore it and claim on every notification, and newer evaluators
 treat the empty payload of an older sampler as a request to claim.
 
+Migrations `202612110003_queue_views` and `202612110004_result_waiters` are
+additive within model 22 and change no data. The first adds `batches.view_node_uuid`
+for ledger views and replaces the all-pending claim index with one for the shared
+section and one for views. The second adds the unlogged `run_result_waiters`
+table and makes the result trigger announce results only while the run's sampler
+has asked for them, or always if it never asked. Current workers need both
+migrations. Older workers run against the new schema: their samplers insert only
+shared batches and get every result announced, and their evaluators may claim
+from any view, which stays correct but no longer uses a matching index. Older
+evaluators do not parse the named views in a notification and claim on every
+notification.
+
 Current evaluators require the descriptor-based selected-output API; the old
 `eval_batch`/`eval` methods, fixed `output` cards and observable binary-v1 codec
 are not accepted. Accumulator payloads use one tagged representation, with explicit

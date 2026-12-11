@@ -985,9 +985,11 @@ impl WorkQueueStore for PgStore {
 
     async fn notify_work_available(&self, run_id: i32, hint: WorkHint) -> Result<(), StoreError> {
         self.measured(None, crate::database_traffic::INPUTS, async {
-            sqlx::query("SELECT pg_notify($1, $2)")
+            // A long view list is split over several notifications in one
+            // transaction; they arrive together.
+            sqlx::query("SELECT pg_notify($1, payload) FROM unnest($2::text[]) AS payload")
                 .bind(format!("gammaboard_batches_{run_id}"))
-                .bind(hint.payload())
+                .bind(hint.payloads())
                 .execute(traffic::write(&self.pool))
                 .await
                 .map_err(map_sqlx)?;
@@ -1451,6 +1453,32 @@ impl WorkQueueStore for PgStore {
             })
             .await?;
         self.fail_exhausted_reclaims(run_id, outcome).await
+    }
+
+    async fn release_stale_views(
+        &self,
+        run_id: i32,
+        max_age: std::time::Duration,
+    ) -> Result<u64, StoreError> {
+        self.measured(None, crate::database_traffic::INPUTS, async {
+            queries::release_stale_views(&self.pool, run_id, max_age)
+                .await
+                .map_err(map_sqlx)
+        })
+        .await
+    }
+
+    async fn await_results(
+        &self,
+        run_id: i32,
+        window: std::time::Duration,
+    ) -> Result<(), StoreError> {
+        self.measured(None, crate::database_traffic::RESULTS, async {
+            queries::await_results(&self.pool, run_id, window)
+                .await
+                .map_err(map_sqlx)
+        })
+        .await
     }
 }
 

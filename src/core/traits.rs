@@ -349,6 +349,24 @@ pub trait WorkQueueStore: Send + Sync {
         run_id: i32,
         max_batch_reclaims: i32,
     ) -> Result<u64, StoreError>;
+    /// Return view batches to the shared section when their evaluator left or
+    /// has not claimed them within `max_age`. Returns how many moved.
+    async fn release_stale_views(
+        &self,
+        _run_id: i32,
+        _max_age: std::time::Duration,
+    ) -> Result<u64, StoreError> {
+        Ok(0)
+    }
+    /// The run's sampler waits for results: announce them for `window`.
+    /// Stores that always announce results need not record anything.
+    async fn await_results(
+        &self,
+        _run_id: i32,
+        _window: std::time::Duration,
+    ) -> Result<(), StoreError> {
+        Ok(())
+    }
 }
 
 /// Persists active-stage accumulator state and task-local persisted snapshots.

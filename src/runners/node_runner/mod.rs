@@ -489,16 +489,6 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
                             StoreError::store(format!("failed to install SIGTERM handler: {err}"))
                         })?;
                     let mut lease_renewal = self.spawn_lease_renewal_task();
-                    let (task_control_shutdown, task_control_rx) = watch::channel(false);
-                    let task_control = tokio::spawn(
-                        TaskControlLoop::new(
-                            self.store.clone(),
-                            TaskControlLoopConfig::default(),
-                            self.node_name.clone(),
-                            self.node_uuid.clone(),
-                        )
-                        .run(task_control_rx),
-                    );
 
                     #[cfg(unix)]
                     let startup_announced = Self::wait_for_initial_lease(
@@ -514,13 +504,24 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
 
                     if !startup_announced {
                         Self::stop_lease_renewal_task(lease_renewal).await;
-                        let _ = task_control_shutdown.send(true);
-                        let _ = task_control.await;
                         if let Err(err) = self.store.expire_node_lease(&self.node_uuid).await {
                             warn!("failed to expire node lease on shutdown: {err}");
                         }
                         return Ok(());
                     }
+
+                    // Only a registered node can lead. Started earlier, the first
+                    // check would miss the registration and wait a follower interval.
+                    let (task_control_shutdown, task_control_rx) = watch::channel(false);
+                    let task_control = tokio::spawn(
+                        TaskControlLoop::new(
+                            self.store.clone(),
+                            TaskControlLoopConfig::default(),
+                            self.node_name.clone(),
+                            self.node_uuid.clone(),
+                        )
+                        .run(task_control_rx),
+                    );
 
                     let mut next_control_poll = Instant::now();
                     loop {

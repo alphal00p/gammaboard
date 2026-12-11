@@ -842,6 +842,7 @@ where
             .queue_counts_ms
             .observe_duration(queue_snapshot_duration);
         crate::runners::activity::set("updating sampler");
+        let received_results = !completed.is_empty();
         if let Err(error) = self.accept_completed_feedback(completed) {
             self.pipeline_error = Some(error.to_string());
             return Err(error);
@@ -858,6 +859,16 @@ where
         let ingest_stats = self.merge_ready_accumulators(false).await?;
         if ingest_stats.completed_batches > 0 {
             crate::runners::activity::completed_batch();
+        }
+        // Results are announced only while the sampler waits for them: at a
+        // feedback barrier, even while it still merges earlier results, or
+        // after a tick with nothing else to do.
+        if self.runtime_state.generation.waiting_for_feedback()
+            || self.runtime_state.accumulator_checkpoint_state
+                == AccumulatorCheckpointState::WaitingForInitialRoundTrip
+            || (produced_batches == 0 && !received_results && ingest_stats.completed_batches == 0)
+        {
+            self.queue.waiting_for_results();
         }
         let queue_before_produce = crate::core::BatchQueueCounts {
             completed: queue_before_tick
