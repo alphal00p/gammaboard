@@ -35,9 +35,29 @@
       pkgs = nixpkgs.legacyPackages.${system};
       inherit (pkgs) lib;
 
+      # CI installs the exact Rust release named in .rust-version
+      # (.github/actions/rust-toolchain). Refuse to build a dev shell whose locked
+      # fenix stable toolchain is a different release, so the two cannot drift.
+      fenixStable = fenix.packages.${system}.stable;
+      rustVersion = lib.fileContents ./.rust-version;
+      lockedRustVersion = let
+        url = fenixStable.manifest.pkg.rustc.target.${rustTarget}.url;
+        version = builtins.match ".*/rustc-([0-9]+\\.[0-9]+\\.[0-9]+)-.*" url;
+      in
+        if version == null
+        then throw "cannot read the Rust release from fenix's rustc URL ${url}"
+        else builtins.head version;
+      rustToolchain =
+        if lockedRustVersion == rustVersion
+        then fenixStable.toolchain
+        else
+          throw ''
+            flake.lock pins fenix stable Rust ${lockedRustVersion}, but .rust-version
+            (CI's toolchain) says ${rustVersion}. Change one so both name the same release.'';
+
       craneLib =
         (crane.mkLib nixpkgs.legacyPackages.${system}).overrideToolchain
-        fenix.packages.${system}.stable.toolchain;
+        rustToolchain;
 
       # Host Rust target triple, e.g. x86_64-unknown-linux-gnu
       rustTarget = pkgs.stdenv.hostPlatform.rust.rustcTarget;

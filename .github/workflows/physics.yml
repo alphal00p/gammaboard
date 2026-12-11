@@ -46,7 +46,7 @@ jobs:
           --health-retries 5
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/rust-toolchain
       # No rust-cache: a cold debug build is fine for a manual run, and its target
       # dir would crowd the main CI caches out of the repository quota.
       - name: Free runner disk for the debug GammaLoop binaries

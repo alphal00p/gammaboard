@@ -30,7 +30,9 @@ jobs:
           --health-retries 5
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Check that CI and the flake pin the same Rust release
+        run: python3 scripts/check_rust_version.py
+      - uses: ./.github/actions/rust-toolchain
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
@@ -111,7 +113,7 @@ jobs:
         features: [minimal, symbolica]
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/rust-toolchain
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
@@ -210,7 +212,7 @@ jobs:
         python-version: ["3.11.8", "3.13"]
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/rust-toolchain
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
