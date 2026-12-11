@@ -1,5 +1,5 @@
 Bootstrap: docker
-From: rust:1.87-bookworm
+From: rust:1.99.0-trixie
 
 %files
     Cargo.toml /opt/evaluator/Cargo.toml

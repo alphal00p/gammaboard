@@ -21,6 +21,12 @@
   floating-point environment at each step. It also gives two validations: one on
   the evaluation thread, and one with the IEEE default environment, as at
   submission.
+- Slurm/hybrid images move to Debian 13 (trixie): g++ 14, which no longer links
+  `crtfastmath.o` into fast-math libraries, plus PostgreSQL 17, Python 3.13 and
+  the trixie build of Apptainer 1.5.0. A managed database directory from an
+  earlier image must be backed up and restored. States from the earlier image
+  still load and are guarded. See the
+  [Slurm guide](ops/slurm/README.md#debian-13-trixie-image).
 - The unit evaluator gains `observables.weight_scale` and
   `emulate_fast_math_library` for reproducing subnormal-weight failures.
 - Performance telemetry is stored as additive series. Each report is one statement

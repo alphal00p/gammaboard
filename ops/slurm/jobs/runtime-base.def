@@ -8,8 +8,10 @@ From: @DEBIAN_IMAGE@
     set -eux
     export DEBIAN_FRONTEND=noninteractive
     apt-get update
-    # Symbolica compiles expressions on sampler and evaluator workers.
-    apt-get install -y --no-install-recommends ca-certificates curl python3 g++ libpython3.11 libgfortran5 libgmp10 libmpfr6 libmpc3 libstdc++6 tzdata postgresql postgresql-contrib
+    # Symbolica compiles expressions on sampler and evaluator workers. Trixie's
+    # g++ 14 does not link crtfastmath.o into -ffast-math shared libraries; GCC 12
+    # did, and loading those libraries switched the loading thread to FTZ/DAZ.
+    apt-get install -y --no-install-recommends ca-certificates curl python3 g++ libpython3.13 libgfortran5 libgmp10 libmpfr6 libmpc3 libstdc++6 tzdata postgresql postgresql-contrib
     # Both supported native image families include GammaLoop. Match the Nix FORM
     # version using the upstream static release, verified before installation.
     curl --fail --location --retry 3 @FORM_URL@ -o /tmp/form.tar.gz
@@ -20,7 +22,9 @@ From: @DEBIAN_IMAGE@
         strip /usr/local/bin/$executable
     done
     rm -rf /tmp/form.tar.gz /tmp/form-@FORM_VERSION@-x86_64-linux
-    curl -fsSL https://github.com/apptainer/apptainer/releases/download/v1.5.0/apptainer_1.5.0_amd64.deb -o /tmp/apptainer.deb
+    # The generic .deb depends on libfuse3-3, which trixie replaced with libfuse3-4.
+    curl -fsSL https://github.com/apptainer/apptainer/releases/download/v1.5.0/apptainer_1.5.0-trixie%2B_amd64.deb -o /tmp/apptainer.deb
+    printf '%s  %s\n' f9c3fcf5ee6effe5846ef4f3f2d37a6034ffdee73127e6bce3d21b9082a8af14 /tmp/apptainer.deb | sha256sum --check --status
     apt-get install -y --no-install-recommends /tmp/apptainer.deb
     rm /tmp/apptainer.deb
     set -- /usr/lib/postgresql/*/bin
@@ -35,6 +39,8 @@ From: @DEBIAN_IMAGE@
 
 %test
     g++ --version
+    # GCC 13 stopped linking crtfastmath.o into shared libraries.
+    test "$(g++ -dumpversion | cut -d. -f1)" -ge 13
     pg_ctl --version
     apptainer --version
     form -v
