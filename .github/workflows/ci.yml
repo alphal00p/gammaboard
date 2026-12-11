@@ -54,6 +54,7 @@ jobs:
               -d gammaboard_db -f "$migration"
           done
           cargo test --locked --test pg_store_integration -- --ignored
+          cargo test --locked --test batch_replay -- --ignored
           cargo test --locked --test cluster_store -- --ignored --test-threads=2
       - name: Test PostgreSQL dashboard read models
         # These PostgreSQL regressions live in the library, not the integration suites.

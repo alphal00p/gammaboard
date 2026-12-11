@@ -108,8 +108,12 @@ and does not change the service's worker-launch policy. See [HPC deployment](dep
 | `gb run validate FILE` | Run preflight on the service |
 | `gb local run validate FILE` | Run preflight on this host |
 | `gb local run validate FILE --probe` | Local preflight plus task-runtime construction |
+| `gb local batch replay BATCH_ID` | One stored batch evaluated again on this host, read-only; see [replay a batch](#replay-a-batch) |
 
 Run preflight can execute evaluator programs for descriptor/domain discovery.
+Local run validation also reports `warnings` about GammaLoop states compiled with
+fast-math by GCC before 13; see
+[compiler provenance](gammaloop-observables.md#compiler-provenance-and-the-floating-point-environment).
 Local run validation uses the deployment's process gate. `gb status` shows the
 running service's effective configuration.
 
@@ -285,6 +289,54 @@ tier only. The dashboard offers task lifetime totals and full-task graphs.
 
 `--json` emits one document for finite commands. Streaming logs use `--jsonl`.
 `build-info` inspects the client offline; `--server` queries the service.
+
+### Replay a batch
+
+```bash
+gb local batch replay BATCH_ID
+gb local batch replay BATCH_ID --thread fresh
+gb local batch replay BATCH_ID --state-folder states/nlo-rebuilt
+gb local batch replay BATCH_ID --mxcsr 0x9fc0
+```
+
+This evaluates a stored batch again on this host, the way an evaluator worker
+would. It reads the batch input from the deployment's database, together with
+the evaluator, sampler and batch transforms that the task resolves to. Then it
+builds the evaluator, materializes and evaluates the batch, and validates the
+result. The database session is read-only: the batch is not claimed, its status
+and retry counts do not change, and no result is stored. The batch input must
+still exist; deleting a run deletes its inputs. The run can be paused or finished.
+Building the evaluator runs the deployment's evaluator code, so the command uses
+the deployment's process gate, like `gb local run validate`.
+
+| Option | Effect |
+| --- | --- |
+| `--thread build` (default) | Evaluate on the thread that built the evaluator, as a worker does |
+| `--thread fresh` | Evaluate on a new thread that never loaded the evaluator's libraries |
+| `--state-folder DIR` | Use another GammaLoop state, absolute or under a resource root; its domain must match the run |
+| `--mxcsr HEX` | Load this x86-64 MXCSR control value on the evaluation thread before evaluating; `0x9fc0` is FTZ+DAZ, as after loading a library linked with `crtfastmath.o` |
+
+The report gives:
+
+- `outcome`: `valid`, `invalid` or `failed`.
+- `stage` and `error`: where it failed (`build`, `materialize`, `evaluate` or
+  `validate`) and the message. For rejected observables, the message names the
+  histogram, bin, entry count, mean and both sums.
+- The stored batch's status, retry count and last error.
+- `float_environment`: the MXCSR before and after the build, what the build
+  changed (GammaBoard restores it), any forced value, and the value during
+  evaluation.
+- `evaluation_validation` and `default_environment_validation`: the worker's
+  validation on the evaluation thread, and the same validation with the IEEE
+  default environment, as at submission. The outcome is `invalid` if either
+  rejects the result.
+- `inconsistencies`: each histogram entry whose raw and centered moments disagree.
+- `warnings`: compiler-provenance warnings for the state, and disagreements
+  between the two validations.
+
+Under DAZ a subnormal sum reads as zero. So a result computed under FTZ/DAZ can
+pass validation on its own thread and then fail at submission; the report shows
+this as two different validation outcomes.
 Deployment owners use `gb control acknowledge-cleanup REQUEST_ID` only after
 confirming external jobs are gone; see the [shutdown contract](cluster-launches.md#durable-instance-shutdown).
 

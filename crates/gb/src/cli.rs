@@ -400,6 +400,27 @@ pub enum Local {
         #[command(subcommand)]
         command: LocalRun,
     },
+    Batch {
+        #[command(subcommand)]
+        command: LocalBatch,
+    },
+}
+#[derive(Debug, Subcommand)]
+pub enum LocalBatch {
+    /// Evaluate a stored batch again with its task's evaluator and report the
+    /// outcome and floating-point environment. Reads the database only.
+    Replay {
+        batch_id: i64,
+        /// Use this GammaLoop state instead of the evaluator's configured one.
+        #[arg(long)]
+        state_folder: Option<PathBuf>,
+        /// Evaluate on the evaluator's build thread or on a fresh thread.
+        #[arg(long, default_value = "build", value_parser = ["build", "fresh"])]
+        thread: String,
+        /// Load this MXCSR control value (hex, e.g. 0x9fc0) before evaluating.
+        #[arg(long)]
+        mxcsr: Option<String>,
+    },
 }
 #[derive(Debug, Subcommand)]
 pub enum LocalConfig {
@@ -1230,6 +1251,23 @@ fn bootstrap(cli: &Cli) -> Result<()> {
                 cmd.arg("check-run").arg(file);
                 if *probe {
                     cmd.arg("--probe");
+                }
+            }
+            Local::Batch {
+                command:
+                    LocalBatch::Replay {
+                        batch_id,
+                        state_folder,
+                        thread,
+                        mxcsr,
+                    },
+            } => {
+                cmd.args(["batch", "replay", &batch_id.to_string(), "--thread", thread]);
+                if let Some(folder) = state_folder {
+                    cmd.arg("--state-folder").arg(folder);
+                }
+                if let Some(mxcsr) = mxcsr {
+                    cmd.args(["--mxcsr", mxcsr]);
                 }
             }
             Local::Db { command } => {

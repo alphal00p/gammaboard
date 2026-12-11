@@ -70,10 +70,31 @@ enum Command {
         #[arg(long)]
         probe: bool,
     },
+    /// Inspect stored batches without changing them.
+    Batch {
+        #[command(subcommand)]
+        command: BatchCommand,
+    },
 }
 #[derive(Debug, Subcommand)]
 enum NodeCommand {
     Run(node::NodeRunArgs),
+}
+#[derive(Debug, Subcommand)]
+enum BatchCommand {
+    /// Evaluate a stored batch again with its task's evaluator, read-only.
+    Replay {
+        batch_id: i64,
+        /// Use this GammaLoop state instead of the evaluator's configured one.
+        #[arg(long)]
+        state_folder: Option<PathBuf>,
+        /// Evaluate on the evaluator's build thread or on a fresh thread.
+        #[arg(long, default_value = "build", value_parser = ["build", "fresh"])]
+        thread: String,
+        /// Load this MXCSR control value (hex, e.g. 0x9fc0) before evaluating.
+        #[arg(long)]
+        mxcsr: Option<String>,
+    },
 }
 pub fn dispatch(cli: Cli) -> Result<()> {
     let worker = matches!(cli.command, Command::Node { .. });
@@ -231,6 +252,35 @@ async fn dispatch_async(cli: Cli) -> Result<()> {
                 Command::Benchmark(args) => {
                     runtime.require_local_processes("run a local benchmark")?;
                     benchmark::run(args, runtime.runtime_config()).await
+                }
+                Command::Batch {
+                    command:
+                        BatchCommand::Replay {
+                            batch_id,
+                            state_folder,
+                            thread,
+                            mxcsr,
+                        },
+                } => {
+                    use gammaboard::runners::batch_replay;
+                    runtime.require_local_processes(
+                        "replay a batch on this host (building its evaluator may start external processes)",
+                    )?;
+                    let options = batch_replay::ReplayOptions {
+                        batch_id,
+                        state_folder,
+                        thread: thread.parse().map_err(anyhow::Error::msg)?,
+                        float_environment: mxcsr
+                            .as_deref()
+                            .map(gammaboard::utils::float_env::FloatEnvironment::parse)
+                            .transpose()
+                            .map_err(anyhow::Error::msg)?,
+                    };
+                    let report =
+                        batch_replay::replay_batch(&runtime.runtime_config().database.url, options)
+                            .await?;
+                    shared::print_json(&report);
+                    Ok(())
                 }
                 _ => unreachable!(),
             }

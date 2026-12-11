@@ -15,6 +15,12 @@
   when fast-math flags were compiled by GCC before 13. They also warn when the
   provenance is unknown and the build changed the floating-point environment.
   States without the file remain readable.
+- `gb local batch replay BATCH_ID` evaluates a stored batch again with its task's
+  evaluator, read-only. Options choose the build thread or a fresh thread, another
+  GammaLoop state, or a forced MXCSR value. The report gives the outcome and the
+  floating-point environment at each step. It also gives two validations: one on
+  the evaluation thread, and one with the IEEE default environment, as at
+  submission.
 - The unit evaluator gains `observables.weight_scale` and
   `emulate_fast_math_library` for reproducing subnormal-weight failures.
 - Performance telemetry is stored as additive series. Each report is one statement

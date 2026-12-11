@@ -1,4 +1,5 @@
 pub mod activity;
+pub mod batch_replay;
 pub(crate) mod busy_time;
 pub mod controller_child;
 pub mod evaluator;
