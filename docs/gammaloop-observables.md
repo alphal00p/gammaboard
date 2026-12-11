@@ -58,6 +58,11 @@ the file remain readable and are treated as unknown provenance. To add the file 
 an existing state, prepare it again with the current helper. Copying an old file
 does not work, because the revision would not match.
 
+[Floating-point environment: proposals for FeynKit and Symbolica](upstream/feynkit-symbolica-fp-environment.md)
+is a draft for the upstream maintainers. It proposes that Symbolica restore MXCSR
+when it loads a compiled library, and that FeynKit errors name the histogram entry
+that fails.
+
 The metadata schema is 5. Observable definitions, samples, deltas
 and statistics checkpoints carry FeynKit protocol 5; independently normalized
 campaign aggregates use their separate protocol 3. Bin and flow uncertainties
