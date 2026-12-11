@@ -15,6 +15,9 @@ infrastructure_cores = 16
 # The large-host payload workload outgrows the general-purpose 256MB default.
 database_shared_buffers = "4GB"
 measurement_seconds = 12
+# At telemetry_interval_ms = 2000, 12 s holds only ~6 reports; large fleets need a
+# longer window before sampler and evaluator counters cover the same interval.
+large_fleet_measurement = { workers = 64, seconds = 24 }
 max_batch_seconds = 30.0
 sampler_min_tick_time_ms = 10
 telemetry_interval_ms = 2000

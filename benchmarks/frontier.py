@@ -56,6 +56,7 @@ def validate(suite):
         "database_shared_buffers",
         "evaluator_cores",
         "repetitions",
+        "large_fleet_measurement",
     }
     if expected - suite.keys() or suite.keys() - allowed:
         raise ValueError(
@@ -125,6 +126,19 @@ def validate(suite):
             or not low <= value <= high
         ):
             raise ValueError(f"invalid {name}")
+    large = suite.get("large_fleet_measurement")
+    if large is not None and (
+        not isinstance(large, dict)
+        or set(large) != {"workers", "seconds"}
+        or type(large["workers"]) is not int
+        or not 1 <= large["workers"] <= 512
+        or type(large["seconds"]) not in (int, float)
+        or not math.isfinite(large["seconds"])
+        or not suite["measurement_seconds"] <= large["seconds"] <= 120
+    ):
+        raise ValueError(
+            "large_fleet_measurement must be {workers = 1..512, seconds = measurement_seconds..120}"
+        )
     return suite
 
 
@@ -235,6 +249,21 @@ def max_generation_size(suite, eval_us):
     )
 
 
+def base_measurement_seconds(suite, workers):
+    """Window floor before batch and generation durations are considered.
+
+    Every worker reports every `telemetry_interval_ms`, so its counters can trail
+    either window edge by up to one report; at 2 s a 12 s window holds about six.
+    With dozens of evaluators reporting at different phases, the evaluated and
+    accepted deltas then disagree beyond `progress_agrees`. A longer floor from
+    `large_fleet_measurement["workers"]` up shrinks that relative error.
+    """
+    large = suite.get("large_fleet_measurement")
+    if large and workers >= large["workers"]:
+        return large["seconds"]
+    return suite["measurement_seconds"]
+
+
 def measurement_seconds(suite, point):
     batch_seconds = point.batch * point.eval_us / 1e6
     # Insert bundles can complete out of ID order in every mode. Collection
@@ -243,7 +272,7 @@ def measurement_seconds(suite, point):
         max_generation_size(suite, point.eval_us) * point.eval_us / 1e6 / point.workers
     )
     return max(
-        suite["measurement_seconds"],
+        base_measurement_seconds(suite, point.workers),
         6 * batch_seconds,
         10 * batch_seconds / point.workers,
         2 * generation_seconds,
@@ -469,6 +498,21 @@ def choose(rows):
     )
 
 
+def window_load_1m(rows):
+    """1-minute host load at each window's start and end; older rows have none."""
+    return [
+        [r["window_load_average"]["start"][0], r["window_load_average"]["end"][0]]
+        if r.get("window_load_average")
+        else None
+        for r in rows
+    ]
+
+
+def load_range(windows):
+    values = [value for window in windows if window for value in window]
+    return [min(values), max(values)] if values else None
+
+
 def summarize(records):
     groups = {}
     for row in records:
@@ -491,6 +535,7 @@ def summarize(records):
                 observed_batch_size=statistics.median(r["observed_batch_size"] for r in group),
                 batches_per_second=statistics.median(r["batches_per_second"] for r in group),
                 rss_bytes=max(r["rss_bytes"] for r in group),
+                window_load_1m=window_load_1m(group),
             )
         )
     envelope = []
@@ -709,18 +754,7 @@ class LiveRun:
             ),
         )
         duration = measurement_seconds(self.suite, point)
-        measured = self.session.cli(
-            "run",
-            "performance",
-            self.run,
-            "--duration",
-            f"{duration}s",
-            "--interval",
-            f'{self.suite["telemetry_interval_ms"]}ms',
-            "--max-age",
-            "60s",
-            timeout=duration + 20,
-        )
+        measured, load = self.observe(duration)
         bench.write_json(directory / "observation.json", measured)
         measured = generation_window(measured, point, self.suite, self.completed_offset)
         batches = sum(r["batches_completed"] for r in measured["evaluator_deltas"])
@@ -733,18 +767,7 @@ class LiveRun:
         ):
             bench.write_json(directory / "short-interval.json", measured)
             duration = max(duration * 2, min(120, 10 * point.batch / max(1, accepted / elapsed)))
-            measured = self.session.cli(
-                "run",
-                "performance",
-                self.run,
-                "--duration",
-                f"{duration}s",
-                "--interval",
-                f'{self.suite["telemetry_interval_ms"]}ms',
-                "--max-age",
-                "60s",
-                timeout=duration + 20,
-            )
+            measured, load = self.observe(duration)
             bench.write_json(directory / "retry-observation.json", measured)
             measured = generation_window(measured, point, self.suite, self.completed_offset)
         bench.write_json(directory / "measurement.json", measured)
@@ -755,7 +778,26 @@ class LiveRun:
             settings=self.settings,
             run_id=self.run,
             task_id=self.task,
+            measurement_seconds=duration,
+            window_load_average=load,
         )
+
+    def observe(self, duration):
+        """One telemetry window and the host load average at both of its ends."""
+        start = os.getloadavg()
+        measured = self.session.cli(
+            "run",
+            "performance",
+            self.run,
+            "--duration",
+            f"{duration}s",
+            "--interval",
+            f'{self.suite["telemetry_interval_ms"]}ms',
+            "--max-age",
+            "60s",
+            timeout=duration + 20,
+        )
+        return measured, dict(start=list(start), end=list(os.getloadavg()))
 
 
 class Measurements:
@@ -854,12 +896,17 @@ def execute(args):
     binary, hashes = bench.preserve_inputs(output, args.binary.resolve(strict=True))
     manifest = dict(
         experiment="frontier",
-        schema_version=6,
+        schema_version=7,
         workload="batch_sleep",
         timing_jitter=TIMING_JITTER,
         value_coordinate=VALUE_COORDINATE,
         design=design,
         validation_points=[asdict(p) for p in points],
+        # Window floor per evaluator count (`large_fleet_measurement`); points
+        # with long batches or generations measure longer, see measurement_seconds.
+        base_measurement_seconds={
+            str(n): base_measurement_seconds(suite, n) for n in sorted({p.workers for p in points})
+        },
         repetitions=repetitions,
         warmup_timeout_seconds=WARMUP_TIMEOUT_SECONDS,
         minimum_generation_windows=2,
@@ -973,6 +1020,7 @@ PAPER_SUITE = dict(
     sampler_io_threads=4,
     evaluator_cores=16,
     measurement_seconds=12,
+    large_fleet_measurement=dict(workers=64, seconds=24),
     budget_seconds=21600,
 )
 
@@ -1000,6 +1048,12 @@ def markdown(summary):
         lines.append(
             f'| {"on" if mode == "training" else "off"} | {delay} | ' + " | ".join(cells) + " |"
         )
+    load = load_range([w for r in rows for w in r.get("window_load_1m", [])])
+    if load:
+        lines += [
+            "",
+            f"Shared-host 1-minute load average across these windows: {load[0]:.0f}–{load[1]:.0f}.",
+        ]
     return "\n".join(lines)
 
 

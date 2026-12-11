@@ -74,6 +74,115 @@ class FrontierTests(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 f.validate(dict(self.suite, **{key: value}))
 
+    def test_large_fleets_get_the_longer_window_floor(self):
+        self.assertEqual(self.suite["large_fleet_measurement"], dict(workers=64, seconds=24))
+        for workers, seconds in [(1, 12), (32, 12), (63, 12), (64, 24), (128, 24), (512, 24)]:
+            with self.subTest(workers=workers):
+                # Zero delay: neither batch nor generation durations raise the floor.
+                point = f.Point("materialized", 0.0, workers, 32768)
+                self.assertEqual(f.measurement_seconds(self.suite, point), seconds)
+                self.assertEqual(f.base_measurement_seconds(self.suite, workers), seconds)
+        # Long batches still lengthen any window beyond the floor.
+        slow = f.Point("materialized", 5000.0, 64, 4096)
+        self.assertAlmostEqual(f.measurement_seconds(self.suite, slow), 6 * 4096 * 5000 / 1e6)
+        # Suites without the setting keep one floor for every fleet size.
+        plain = {k: v for k, v in self.suite.items() if k != "large_fleet_measurement"}
+        f.validate(plain)
+        self.assertEqual(f.measurement_seconds(plain, f.Point("training", 0.0, 128, 32768)), 12)
+
+    def test_large_fleet_window_is_validated(self):
+        for value in [
+            24,
+            dict(workers=64),
+            dict(workers=64, seconds=24, extra=1),
+            dict(workers=0, seconds=24),
+            dict(workers=513, seconds=24),
+            dict(workers=64.0, seconds=24),
+            dict(workers=True, seconds=24),
+            dict(workers=64, seconds=11),  # shorter than measurement_seconds
+            dict(workers=64, seconds=121),
+            dict(workers=64, seconds=float("inf")),
+            dict(workers=64, seconds="24"),
+        ]:
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                f.validate(dict(self.suite, large_fleet_measurement=value))
+
+    def test_paper_and_smoke_suites_validate_with_the_large_fleet_window(self):
+        for overrides in [f.PAPER_SUITE, f.SMOKE_SUITE]:
+            suite = f.validate(dict(self.suite, **overrides))
+            self.assertEqual(suite["large_fleet_measurement"], dict(workers=64, seconds=24))
+        paper = dict(self.suite, **f.PAPER_SUITE)
+        self.assertEqual(f.base_measurement_seconds(paper, 16), 12)
+        self.assertEqual(f.base_measurement_seconds(paper, 64), 24)
+
+    def test_window_records_host_load_at_both_ends(self):
+        from types import SimpleNamespace
+
+        calls = []
+        session = SimpleNamespace(cli=lambda *args, **kw: calls.append(args) or {"valid": True})
+        live = f.LiveRun(session, Path("unused"), self.suite, "materialized", 0.0)
+        live.run = 7
+        loads = iter([(10.0, 11.0, 12.0), (20.0, 21.0, 22.0)])
+        with patch.object(f.os, "getloadavg", lambda: next(loads)):
+            measured, load = live.observe(24)
+        self.assertEqual(measured, {"valid": True})
+        self.assertEqual(load, dict(start=[10.0, 11.0, 12.0], end=[20.0, 21.0, 22.0]))
+        self.assertIn("24s", calls[0])
+
+    def test_summary_and_report_show_window_load_and_read_older_results(self):
+        from benchmarks import frontier_plots
+
+        def row(rate, load=None):
+            row = dict(
+                point=f.asdict(f.Point("training", 5.0, 64, 1024)),
+                settings=dict(max_batch_size=1024),
+                valid=True,
+                adequate=True,
+                rate=rate,
+                accepted_samples=10**6,
+                observed_batch_size=1024,
+                batches_per_second=100.0,
+                rss_bytes=1,
+            )
+            if load:
+                row["window_load_average"] = dict(start=[load[0], 1, 1], end=[load[1], 1, 1])
+            return row
+
+        old = f.summarize([row(1e6), row(2e6)])
+        self.assertEqual(old["frontier"][0]["window_load_1m"], [None, None])
+        self.assertIsNone(frontier_plots.load_text(old["frontier"][0]["window_load_1m"]))
+        self.assertNotIn("load average", f.markdown(old))
+        new = f.summarize([row(1e6, (300.5, 310.0)), row(2e6, (420.0, 390.2)), row(3e6)])
+        self.assertEqual(
+            new["frontier"][0]["window_load_1m"], [[300.5, 310.0], [420.0, 390.2], None]
+        )
+        self.assertEqual(frontier_plots.load_text(new["frontier"][0]["window_load_1m"]), "300–420")
+        self.assertIn("load average across these windows: 300–420", f.markdown(new))
+        # Saved summaries from before the field existed still render.
+        legacy = dict(frontier=[{k: v for k, v in old["frontier"][0].items() if k != "window_load_1m"}])
+        self.assertNotIn("load average", f.markdown(legacy))
+
+        for rows, expected in [([row(1e6)], "—"), ([row(1e6, (5.0, 7.0))], "5–7")]:
+            with self.subTest(expected=expected), tempfile.TemporaryDirectory() as tmp:
+                directory = Path(tmp)
+                f.bench.write_json(
+                    directory / "manifest.json",
+                    dict(
+                        suite=dict(modes=["training"]),
+                        status="completed",
+                        cpu_model="test",
+                        scope="test",
+                    ),
+                )
+                (directory / "results.jsonl").write_text(
+                    "".join(f.json.dumps(r) + "\n" for r in rows)
+                )
+                with patch.object(frontier_plots, "frontier_figure", return_value="frontier.png"):
+                    frontier_plots.report(directory)
+                html = (directory / "report.html").read_text()
+                self.assertIn("host load 1m", html)
+                self.assertIn(f"<td>{expected}</td>", html)
+
 
 if __name__ == "__main__":
     unittest.main()

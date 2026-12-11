@@ -45,7 +45,7 @@ reruns a subset into a fresh output directory.
 | `protocol` | Process API overhead per call (paper Fig. 4): batches 16–131,072, 3 repetitions | 2 | 2 batches, 1 repetition |
 | `io` | Sampler and evaluator database I/O, batches 256–131,072 | up to 32 | 2 batches, 1 thread |
 | `amortization` | Extra runtime versus a direct pipeline (Fig. 5): 5 µs/sample and 164 ms/batch sweeps, 1/16 evaluators, batches 128/2,048/32,768, 3 repetitions | 25 | 1 evaluator, 1 batch per sweep |
-| `frontier` | Accepted throughput (Fig. 6): 0/5/200 µs per sample, 1–128 evaluator processes on 16 cores, feedback off/on, 3 repetitions | 24 | 5 µs, 1–2 evaluators |
+| `frontier` | Accepted throughput (Fig. 6): 0/5/200 µs per sample, 1–128 evaluator processes on 16 cores, feedback off/on, 3 repetitions, 12 s windows (24 s from 64 evaluators) | 24 | 5 µs, 1–2 evaluators |
 | `db_traffic` | Worker database bytes and meter coverage, 16 evaluators, 120 s window | 20 | 1 evaluator, 15 s |
 | `campaign` | Campaign controller and dashboard reads, 1,000 children with 2 and 8 active | 8 | 2 children |
 | `gammaloop_ab` | Native versus process GammaLoop (Table 1), 30 s stages, 3 repetitions | 4 | 2,048 samples |
@@ -151,6 +151,18 @@ off/on; `--include-rng` adds compact inference. Batch defaults and exact points
 are in [frontier.toml](../benchmarks/frontier.toml). These are selected scaling
 curves, not an optimization search over every configuration. Readiness, stable
 coverage, complete generation intervals, and accepted progress determine validity.
+
+Each measurement window lasts at least `measurement_seconds` (12 s), or
+`large_fleet_measurement.seconds` (24 s) from `large_fleet_measurement.workers` (64)
+evaluators up; slow batches and generations lengthen it further. Every worker reports
+every 2 s (`telemetry_interval_ms`), so 12 s holds only about six reports, and
+windows at 64–128 evaluators were rejected for drift between the sampler's accepted
+and the evaluators' evaluated counts. The manifest records each fleet size's floor
+(`base_measurement_seconds`) and each result row its actual window
+(`measurement_seconds`). Rows also keep the host's load average at the window's start
+and end (`window_load_average`); the report table shows the 1-minute range per
+configuration (**host load 1m**), so windows taken while the shared host was busy
+stand out. Results saved before these fields existed show — there.
 
 **I/O:** warmed database-path capacities, including serialization, with sampler
 arithmetic or evaluator arithmetic bypassed. Default batches span 256–131,072;
