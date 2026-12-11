@@ -125,6 +125,7 @@ pub struct SamplerQueue<S> {
     work_ready: Arc<Notify>,
     committed_work_hint: Arc<AtomicUsize>,
     work_hint_target: Arc<AtomicUsize>,
+    work_hint_evaluators: Arc<AtomicUsize>,
     work_notifier: JoinHandle<()>,
     result_notifier: JoinHandle<()>,
     result_revision: Arc<AtomicU64>,
@@ -217,6 +218,7 @@ async fn notify_committed_work<S: crate::core::WorkQueueStore>(
     ready: Arc<Notify>,
     committed: Arc<AtomicUsize>,
     target: Arc<AtomicUsize>,
+    evaluators: Arc<AtomicUsize>,
 ) {
     let interval = Duration::from_millis(2);
     let mut last_sent = None;
@@ -241,8 +243,13 @@ async fn notify_committed_work<S: crate::core::WorkQueueStore>(
         if let Some(last) = last_sent {
             tokio::time::sleep_until(last + interval).await;
         }
-        committed.swap(0, Ordering::AcqRel);
-        if let Err(error) = store.notify_work_available(run_id).await {
+        let batches = committed.swap(0, Ordering::AcqRel);
+        // Zero evaluators means the count is not known yet: wake everyone.
+        let hint = match evaluators.load(Ordering::Relaxed) {
+            0 => crate::core::WorkHint::ALL,
+            evaluators => crate::core::WorkHint::for_refill(batches, evaluators),
+        };
+        if let Err(error) = store.notify_work_available(run_id, hint).await {
             tracing::warn!(run_id, %error, "work notification failed; evaluators retain their safety poll");
         }
         last_sent = Some(tokio::time::Instant::now());
@@ -387,12 +394,14 @@ where
         let work_ready = Arc::new(Notify::new());
         let committed_work_hint = Arc::new(AtomicUsize::new(0));
         let work_hint_target = Arc::new(AtomicUsize::new(1));
+        let work_hint_evaluators = Arc::new(AtomicUsize::new(0));
         let work_notifier = io.spawn(notify_committed_work(
             store.clone(),
             run_id,
             work_ready.clone(),
             committed_work_hint.clone(),
             work_hint_target.clone(),
+            work_hint_evaluators.clone(),
         ));
         let result_revision = Arc::new(AtomicU64::new(0));
         let result_notifier =
@@ -422,6 +431,7 @@ where
             work_ready,
             committed_work_hint,
             work_hint_target,
+            work_hint_evaluators,
             work_notifier,
             result_notifier,
             result_revision,
@@ -784,12 +794,14 @@ where
             || self.last_evaluators_at.elapsed() >= Duration::from_secs(1)
         {
             let _io = self.busy.io();
-            self.cached_active_evaluator_count = Some(
-                self.store
-                    .count_active_evaluator_nodes(self.run_id)
-                    .await?
-                    .max(0) as usize,
-            );
+            let evaluators = self
+                .store
+                .count_active_evaluator_nodes(self.run_id)
+                .await?
+                .max(0) as usize;
+            self.cached_active_evaluator_count = Some(evaluators);
+            self.work_hint_evaluators
+                .store(evaluators, Ordering::Relaxed);
             self.last_evaluators_at = Instant::now();
         }
         Ok(())

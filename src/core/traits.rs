@@ -8,8 +8,8 @@ use super::models::{
     RegisteredNode, RunSampleProgress, RunStageSnapshot, RuntimeLogEvent,
     SamplerAggregatorPerformanceSnapshot,
 };
-use crate::core::EvaluationBatch;
 use crate::core::SamplerAggregatorCheckpoint;
+use crate::core::{EvaluationBatch, SubmitAttempt, WorkHint};
 use crate::core::{RunSpec, RunTask, RunTaskInput, SamplerQueueTuning};
 use crate::evaluation::BatchResult;
 use crate::stores::read_models::{
@@ -161,6 +161,18 @@ pub trait ControlPlaneStore: Send + Sync {
     async fn request_all_nodes_shutdown(&self) -> Result<u64, StoreError>;
     async fn request_idle_nodes_shutdown(&self) -> Result<u64, StoreError>;
     async fn node_shutdown_requested(&self, node_uuid: &str) -> Result<bool, StoreError>;
+    /// The node's control poll: whether this registration was asked to shut down,
+    /// and the node's desired assignment, in one read.
+    async fn node_control_state(
+        &self,
+        node_name: &str,
+        node_uuid: &str,
+    ) -> Result<(bool, Option<AssignmentTarget>), StoreError> {
+        Ok((
+            self.node_shutdown_requested(node_uuid).await?,
+            self.get_desired_assignment(node_name).await?,
+        ))
+    }
     async fn expire_node_lease(&self, node_uuid: &str) -> Result<(), StoreError>;
 
     async fn create_run(
@@ -198,13 +210,13 @@ pub trait WorkQueueStore: Send + Sync {
     }
 
     /// Signal that a refill is available. This is a hint; claims stay authoritative.
-    async fn notify_work_available(&self, _run_id: i32) -> Result<(), StoreError> {
+    async fn notify_work_available(&self, _run_id: i32, _hint: WorkHint) -> Result<(), StoreError> {
         Ok(())
     }
 
     /// Wait for a hint, not a claim. Callers must bound the wait and recheck the
     /// durable queue; stores without notifications use that bounded retry.
-    async fn wait_for_work(&self, _run_id: i32) -> Result<(), StoreError> {
+    async fn wait_for_work(&self, _run_id: i32) -> Result<WorkHint, StoreError> {
         std::future::pending().await
     }
 
@@ -267,6 +279,7 @@ pub trait WorkQueueStore: Send + Sync {
         claim_token: &str,
         result: std::sync::Arc<BatchResult>,
         eval_time_ms: f64,
+        _attempt: SubmitAttempt,
     ) -> Result<(), StoreError> {
         self.submit_batch_results(batch_id, node_uuid, claim_token, &result, eval_time_ms)
             .await
@@ -447,6 +460,11 @@ pub trait RunTaskStore: Send + Sync {
 
     async fn maintain_campaign_controls(&self) -> Result<(), StoreError> {
         Ok(())
+    }
+    /// Delete queued batches of failed tasks. Failing a task discards its queue
+    /// right after committing; this sweep covers a crash in between.
+    async fn discard_failed_task_queues(&self) -> Result<u64, StoreError> {
+        Ok(0)
     }
     async fn run_drain_requested(&self, _run: i32) -> Result<bool, StoreError> {
         Ok(false)

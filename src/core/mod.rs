@@ -21,8 +21,8 @@ pub use models::{
     QueueBlocker, RegisteredNode, ResultSourceRef, RollingMetricSnapshot, RunSampleProgress,
     RunStageSnapshot, RuntimeLogEvent, SamplerAggregatorPerformanceSnapshot,
     SamplerPerformanceMetrics, SamplerQueueRollingAverages, SamplerQueueRuntimeMetrics,
-    SamplerWorkRollingAverages, WorkerBusyMetrics, WorkerPerformanceSnapshot, WorkerReportContext,
-    WorkerRole,
+    SamplerWorkRollingAverages, SubmitAttempt, WorkHint, WorkerBusyMetrics,
+    WorkerPerformanceSnapshot, WorkerReportContext, WorkerRole,
 };
 pub use run_spec::{
     AccumulatorConfig, AccumulatorMomentConfig, BatchTransformConfig, CapabilityRequirements,

@@ -613,6 +613,17 @@ pub(crate) async fn discard_failed_task_batches(
     Ok(())
 }
 
+/// Leftovers of `discard_failed_task_batches` interrupted by a crash.
+pub(crate) async fn discard_failed_task_queues(pool: &PgPool) -> Result<u64, sqlx::Error> {
+    let result = sqlx::query(
+        "DELETE FROM batches b USING run_tasks t
+         WHERE b.task_id=t.id AND t.state='failed' AND b.status<>'failed'",
+    )
+    .execute(traffic::write(pool))
+    .await?;
+    Ok(result.rows_affected())
+}
+
 /// `true` when this call failed the task. The caller discards its queue after
 /// committing (see `discard_failed_task_batches`).
 pub(crate) async fn fail_run_task_in_transaction(

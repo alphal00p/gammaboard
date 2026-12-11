@@ -547,21 +547,11 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
                         // Assignment changes and shutdown requests need a bounded
                         // response time, not a database round trip per batch tick.
                         if Instant::now() >= next_control_poll {
-                            let shutdown_requested =
-                                match self.store.node_shutdown_requested(&self.node_uuid).await {
-                                    Ok(value) => value,
-                                    Err(err) if err.is_database_error() => {
-                                        self.sleep_after_database_error(&err).await;
-                                        continue;
-                                    }
-                                    Err(err) => return Err(err),
-                                };
-                            if shutdown_requested {
-                                info!("node shutdown requested by control-plane");
-                                break;
-                            }
-
-                            let desired_target = match self.resolve_desired_target().await {
+                            let (shutdown_requested, desired_target) = match self
+                                .store
+                                .node_control_state(&self.node_name, &self.node_uuid)
+                                .await
+                            {
                                 Ok(value) => value,
                                 Err(err) if err.is_database_error() => {
                                     self.sleep_after_database_error(&err).await;
@@ -569,6 +559,11 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
                                 }
                                 Err(err) => return Err(err),
                             };
+                            if shutdown_requested {
+                                info!("node shutdown requested by control-plane");
+                                break;
+                            }
+
                             if let Err(err) = self.reconcile(desired_target).await {
                                 if err.is_database_error() {
                                     self.sleep_after_database_error(&err).await;

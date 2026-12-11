@@ -37,6 +37,15 @@ the service and every worker together. A worker from before this migration does
 not understand the `relevel` answer from `record_task_performance`, so its
 performance reports stop once a task's series needs coarser bins.
 
+Migration `202612110002_queue_throughput` is additive and changes no data: it
+indexes `nodes.uuid`, drops the unused `last_seen` index (lease renewals become
+heap-only updates), lowers the `nodes` fillfactor and sets per-table autovacuum
+thresholds for `batches`, `batch_inputs` and `batch_results` and their TOAST
+tables, which vacuum no longer truncates. Workers before and
+after it run against either schema. Work notifications now carry a claim share;
+older evaluators ignore it and claim on every notification, and newer evaluators
+treat the empty payload of an older sampler as a request to claim.
+
 Current evaluators require the descriptor-based selected-output API; the old
 `eval_batch`/`eval` methods, fixed `output` cards and observable binary-v1 codec
 are not accepted. Accumulator payloads use one tagged representation, with explicit

@@ -9,7 +9,6 @@ mod run_spec;
 mod runtime_log;
 
 use super::queries;
-use crate::core::EvaluationBatch;
 use crate::core::SamplerAggregatorCheckpoint;
 use crate::core::{
     AggregationStore, AssignmentTarget, BatchClaim, BatchQueueCounts, CompletedBatch,
@@ -17,6 +16,7 @@ use crate::core::{
     RunStageSnapshot, RunTask, RunTaskInput, RunTaskStore, SamplerAggregatorPerformanceSnapshot,
     StoreError, WorkQueueStore, WorkerRole, generated_task_name,
 };
+use crate::core::{EvaluationBatch, SubmitAttempt, WorkHint};
 use crate::core::{IntegrationParams, RunSpec, SamplerQueueTuning, canonical_task_toml};
 use crate::database_traffic as traffic;
 use crate::evaluation::BatchResult;
@@ -32,9 +32,11 @@ type SchemaCache = std::sync::Arc<
         >,
     >,
 >;
-/// Accumulator schemas this process has registered, by id. A task that lacks
-/// one asks for it, so the cache needs no task identity.
-type RegisteredSchemas = std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>;
+/// Accumulator schemas this process has registered, by task (when the submitter
+/// knows it) and id. A task that lacks one asks for it, so a stale entry costs a
+/// round trip, not correctness.
+type RegisteredSchemas =
+    std::sync::Arc<std::sync::Mutex<std::collections::HashSet<(Option<i64>, String)>>>;
 
 #[derive(Clone)]
 pub struct PgStore {
@@ -732,6 +734,25 @@ impl ControlPlaneStore for PgStore {
             .map_err(map_sqlx)
     }
 
+    async fn node_control_state(
+        &self,
+        node_name: &str,
+        node_uuid: &str,
+    ) -> Result<(bool, Option<AssignmentTarget>), StoreError> {
+        let (shutdown, desired) = queries::node_control_state(&self.pool, node_name, node_uuid)
+            .await
+            .map_err(map_sqlx)?;
+        let desired = desired
+            .map(|(role, run_id)| {
+                Ok::<_, StoreError>(AssignmentTarget {
+                    role: role.parse().map_err(store_err)?,
+                    run_id,
+                })
+            })
+            .transpose()?;
+        Ok((shutdown, desired))
+    }
+
     async fn expire_node_lease(&self, node_uuid: &str) -> Result<(), StoreError> {
         queries::expire_node_lease(&self.pool, node_uuid)
             .await
@@ -962,10 +983,11 @@ impl WorkQueueStore for PgStore {
         self.traffic.as_ref().map(|m| m.snapshot(task))
     }
 
-    async fn notify_work_available(&self, run_id: i32) -> Result<(), StoreError> {
+    async fn notify_work_available(&self, run_id: i32, hint: WorkHint) -> Result<(), StoreError> {
         self.measured(None, crate::database_traffic::INPUTS, async {
-            sqlx::query("SELECT pg_notify($1, '')")
+            sqlx::query("SELECT pg_notify($1, $2)")
                 .bind(format!("gammaboard_batches_{run_id}"))
+                .bind(hint.payload())
                 .execute(traffic::write(&self.pool))
                 .await
                 .map_err(map_sqlx)?;
@@ -974,7 +996,7 @@ impl WorkQueueStore for PgStore {
         .await
     }
 
-    async fn wait_for_work(&self, _run_id: i32) -> Result<(), StoreError> {
+    async fn wait_for_work(&self, _run_id: i32) -> Result<WorkHint, StoreError> {
         if let Some(listener) = &self.batch_listener {
             // A reconnect also wakes the caller to recheck the durable queue.
             let mut listener = listener.lock().await;
@@ -984,8 +1006,10 @@ impl WorkQueueStore for PgStore {
                 .map_err(map_sqlx)?
                 .try_recv()
                 .await;
-            listener.finish(result).map_err(map_sqlx)?;
-            Ok(())
+            let notification = listener.finish(result).map_err(map_sqlx)?;
+            Ok(notification.map_or(WorkHint::ALL, |notification| {
+                WorkHint::from_payload(notification.payload())
+            }))
         } else {
             std::future::pending().await
         }
@@ -1179,6 +1203,7 @@ impl WorkQueueStore for PgStore {
             claim_token,
             std::sync::Arc::new(result.clone()),
             eval_time_ms,
+            SubmitAttempt::default(),
         )
         .await
     }
@@ -1190,8 +1215,16 @@ impl WorkQueueStore for PgStore {
         claim_token: &str,
         result: std::sync::Arc<BatchResult>,
         eval_time_ms: f64,
+        attempt: SubmitAttempt,
     ) -> Result<(), StoreError> {
-        self.measured(None, crate::database_traffic::RESULTS, async {
+        self.measured(attempt.task_id, crate::database_traffic::RESULTS, async {
+            // The earlier attempt may have committed before its acknowledgement
+            // was lost: check before encoding and sending the payload again.
+            if attempt.retry
+                && queries::submitted_before(&self.pool, batch_id, node_uuid, claim_token).await?
+            {
+                return Ok(());
+            }
             let encoder = self.queue_encoder.clone();
             let encoded = tokio::task::spawn_blocking(move || {
                 let _trace =
@@ -1222,6 +1255,7 @@ impl WorkQueueStore for PgStore {
                 encoded,
                 &self.registered_schemas,
                 eval_time_ms,
+                attempt.task_id,
             )
             .await
         })
@@ -1731,6 +1765,11 @@ impl RunTaskStore for PgStore {
 
     async fn maintain_campaign_controls(&self) -> Result<(), StoreError> {
         self.reconcile_campaign_controls().await
+    }
+    async fn discard_failed_task_queues(&self) -> Result<u64, StoreError> {
+        queries::discard_failed_task_queues(&self.pool)
+            .await
+            .map_err(map_sqlx)
     }
     async fn run_drain_requested(&self, run: i32) -> Result<bool, StoreError> {
         Ok(

@@ -171,6 +171,67 @@ pub struct BatchClaim {
     pub accumulator: super::AccumulatorConfig,
 }
 
+/// What a submitter knows beyond its claim.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SubmitAttempt {
+    /// The claimed batch's task, when the caller knows it: it keys the schema
+    /// cache and charges traffic even when the attempt fails.
+    pub task_id: Option<i64>,
+    /// An earlier attempt may have been stored before its acknowledgement was
+    /// lost. Check before sending the payload again.
+    pub retry: bool,
+}
+
+/// A work notification reaches every idle evaluator of the run. `claim_share`
+/// is the fraction of them that should claim at once: the others wait for a
+/// later hint or their backed-off poll. Without it, a refill of a few batches
+/// sends every idle evaluator to the queue, and at 128 evaluators nearly all
+/// of those claims come back empty.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WorkHint {
+    pub claim_share: f64,
+}
+
+impl WorkHint {
+    pub const ALL: Self = Self { claim_share: 1.0 };
+    const PAYLOAD_PREFIX: &'static str = "claim=";
+
+    /// Claimers expected per refill: twice the new batches, plus a floor. Idle
+    /// evaluators that skip a hint still poll, and every winner prefetches its
+    /// next batch, so batches a draw leaves unclaimed are picked up quickly.
+    pub fn for_refill(batches: usize, evaluators: usize) -> Self {
+        let claimers = batches.saturating_mul(2).saturating_add(8);
+        if evaluators <= claimers {
+            return Self::ALL;
+        }
+        Self {
+            claim_share: claimers as f64 / evaluators as f64,
+        }
+    }
+
+    pub fn payload(self) -> String {
+        if self.claim_share >= 1.0 {
+            String::new()
+        } else {
+            format!("{}{:.6}", Self::PAYLOAD_PREFIX, self.claim_share)
+        }
+    }
+
+    /// Anything unrecognised, including the empty payload of older samplers,
+    /// asks every evaluator to claim.
+    pub fn from_payload(payload: &str) -> Self {
+        payload
+            .strip_prefix(Self::PAYLOAD_PREFIX)
+            .and_then(|share| share.parse::<f64>().ok())
+            .filter(|share| *share > 0.0 && *share < 1.0)
+            .map_or(Self::ALL, |claim_share| Self { claim_share })
+    }
+
+    pub fn should_claim(self) -> bool {
+        self.claim_share >= 1.0 || rand::random::<f64>() < self.claim_share
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CompletedBatch {
     pub batch_id: i64,

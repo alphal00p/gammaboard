@@ -64,7 +64,12 @@ Insertion jobs use the sampler I/O runtime. A semaphore limits active transactio
 waiting bundles can start when a permit becomes free without waiting for another
 sampler tick. Notifications advertise committed work and contain no sample data.
 They are coalesced during insertion waves; the database rows remain authoritative
-if a notification is missed.
+if a notification is missed. Every idle evaluator of the run receives each
+notification, so it carries a claim share: about twice the newly committed
+packets plus eight, divided by the active evaluators. Each idle evaluator claims
+with that probability and otherwise keeps waiting. Before thinning, a 128-evaluator
+zero-delay benchmark ran about 59 claim queries per packet obtained. While the
+evaluator count is unknown, and for small fleets, every idle evaluator claims.
 
 ## Encoding and compression boundaries
 
@@ -100,7 +105,9 @@ Result submission runs asynchronously and is bounded, allowing it to overlap the
 next evaluation. Claim tokens and task identity guard retries and stale results.
 
 An idle evaluator backs off between empty claims, from 50 ms up to about one
-claim per second with jitter; a work notification still claims at once. Each
+claim per second with jitter; a work notification it draws claims at once. Packets
+a draw leaves unclaimed go to the next winner's prefetch, the next notification or
+these polls, which across a large fleet arrive every few milliseconds. Each
 result is validated once, right after evaluation, and submitted in one statement
 (`submit_batch_result`) that checks the claim, stores the result and completes
 the batch, committed asynchronously. A result the store refuses (for example, one
@@ -108,7 +115,10 @@ that cannot be encoded) fails its batch like an evaluation error and counts towa
 `max_batch_retries`. A claim lost because its evaluator stopped renewing its lease
 is requeued and counted separately; after `max_batch_reclaims` such losses the
 batch fails, and so does its task. A failed task's unfinished batches are deleted,
-and its failed ones kept for their `last_error`. Batch ids come from the wall
+and its failed ones kept for their `last_error`; the task-control leader repeats
+that deletion every minute in case a crash interrupted it. A retried submission
+whose acknowledgement was lost first checks whether its result was stored and
+does not send it again. Batch ids come from the wall
 clock, and a sampler starts its generator above its checkpoint cursor, so a
 resumed sampler on a host with a slower clock still issues ids above it.
 

@@ -129,12 +129,6 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
         }
     }
 
-    pub(super) async fn resolve_desired_target(
-        &self,
-    ) -> Result<Option<AssignmentTarget>, StoreError> {
-        self.store.get_desired_assignment(&self.node_name).await
-    }
-
     pub(super) async fn reconcile(
         &mut self,
         desired_target: Option<AssignmentTarget>,

@@ -10,12 +10,14 @@ async fn committed_round_wakes_early_without_unbounded_broadcasts_or_waits() {
     let ready = Arc::new(Notify::new());
     let committed = Arc::new(AtomicUsize::new(0));
     let target = Arc::new(AtomicUsize::new(8));
+    let evaluators = Arc::new(AtomicUsize::new(0));
     let notifier = tokio::spawn(notify_committed_work(
         store.clone(),
         1,
         ready.clone(),
         committed.clone(),
         target.clone(),
+        evaluators.clone(),
     ));
     let commit = |count| {
         committed.fetch_add(count, Ordering::Release);
@@ -61,7 +63,50 @@ async fn committed_round_wakes_early_without_unbounded_broadcasts_or_waits() {
         4,
         "single-packet work wakes immediately after idle"
     );
+    // Until the evaluator count is known, every hint wakes everyone. Then a
+    // small refill asks only about twice its batches, plus a floor, to claim.
+    assert!(
+        store
+            .work_hints
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|hint| *hint == crate::core::WorkHint::ALL)
+    );
+    evaluators.store(128, Ordering::Relaxed);
+    tokio::time::advance(Duration::from_millis(2)).await;
+    commit(1);
+    tokio::task::yield_now().await;
+    assert_eq!(hints(), 5);
+    let hint = *store.work_hints.lock().unwrap().last().unwrap();
+    assert_eq!(hint, crate::core::WorkHint::for_refill(1, 128));
+    assert!((hint.claim_share - 10.0 / 128.0).abs() < 1e-12);
     notifier.abort();
+}
+
+#[test]
+fn work_hint_shares_round_trip_and_default_to_everyone() {
+    use crate::core::WorkHint;
+    assert_eq!(WorkHint::for_refill(4, 12), WorkHint::ALL);
+    assert_eq!(WorkHint::for_refill(64, 128), WorkHint::ALL);
+    let share = WorkHint::for_refill(2, 128);
+    assert!((share.claim_share - 12.0 / 128.0).abs() < 1e-12);
+    let parsed = WorkHint::from_payload(&share.payload());
+    assert!((parsed.claim_share - share.claim_share).abs() < 1e-6);
+    assert_eq!(WorkHint::ALL.payload(), "");
+    // Older samplers send an empty payload; malformed shares wake everyone.
+    for payload in [
+        "",
+        "claim=",
+        "claim=nan",
+        "claim=0",
+        "claim=-1",
+        "claim=1.5",
+        "other",
+    ] {
+        assert_eq!(WorkHint::from_payload(payload), WorkHint::ALL, "{payload}");
+    }
+    assert!(WorkHint::ALL.should_claim());
 }
 
 fn latent_batch_with_weight(weight: f64) -> EvaluationBatch {

@@ -50,6 +50,7 @@ pub(crate) struct RecordingStore {
     pub(crate) cleanup_sizes: Arc<Mutex<std::collections::VecDeque<u64>>>,
     pub(crate) queue_count_errors: Arc<Mutex<std::collections::VecDeque<StoreError>>>,
     pub(crate) work_notifications: Arc<Mutex<usize>>,
+    pub(crate) work_hints: Arc<Mutex<Vec<crate::core::WorkHint>>>,
     pub(crate) tasks: Arc<Vec<RunTask>>,
     pub(crate) current_accumulator: Option<JsonValue>,
     pub(crate) latest_stage_snapshot: Option<TaskStageSnapshot>,
@@ -94,8 +95,13 @@ impl crate::core::RunSpecStore for RecordingStore {
 
 #[async_trait]
 impl WorkQueueStore for RecordingStore {
-    async fn notify_work_available(&self, _run_id: i32) -> Result<(), StoreError> {
+    async fn notify_work_available(
+        &self,
+        _run_id: i32,
+        hint: crate::core::WorkHint,
+    ) -> Result<(), StoreError> {
         *self.work_notifications.lock().unwrap() += 1;
+        self.work_hints.lock().unwrap().push(hint);
         Ok(())
     }
 

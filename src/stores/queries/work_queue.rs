@@ -342,6 +342,10 @@ pub(crate) async fn claim_batch<'e>(
                 claim_token = $3
             FROM next_batch n
             WHERE b.id = n.id
+              -- A claim lost in a database crash only returns its batch to the
+              -- queue; the evaluator's submit then reports lost ownership. Skip
+              -- the WAL flush, as submits do.
+              AND set_config('synchronous_commit', 'off', true) IS NOT NULL
             RETURNING b.id, b.task_id, b.requires_training_values
         )
         SELECT c.id, c.task_id, c.requires_training_values, i.latent_batch
@@ -397,25 +401,62 @@ pub(crate) async fn release_claimed_batches_for_worker(
     Ok(result.rows_affected())
 }
 
+/// Whether an earlier attempt of this claim's result was stored. `false`: the
+/// claim is still open and the result must be sent.
+pub(crate) async fn submitted_before(
+    pool: &PgPool,
+    batch_id: i64,
+    node_uuid: &str,
+    claim_token: &str,
+) -> Result<bool, StoreError> {
+    let row = sqlx::query_as::<_, (String, bool)>(
+        "SELECT b.status::text, EXISTS(SELECT 1 FROM batch_results r WHERE r.batch_id=b.id)
+         FROM batches b WHERE b.id=$1 AND b.claimed_by_node_uuid=$2 AND b.claim_token=$3",
+    )
+    .bind(batch_id)
+    .bind(node_uuid)
+    .bind(claim_token)
+    .fetch_optional(traffic::read(pool))
+    .await?;
+    match row
+        .as_ref()
+        .map(|(status, stored)| (status.as_str(), *stored))
+    {
+        Some(("claimed", _)) => Ok(false),
+        Some(("completed", true)) => Ok(true),
+        Some(("completed", false)) => Err(StoreError::store(format!(
+            "completed batch {batch_id} has no result"
+        ))),
+        _ => Err(StoreError::batch_ownership_lost(batch_id, node_uuid)),
+    }
+}
+
 /// One round trip per result: `submit_batch_result` checks the claim, stores the
 /// result and completes the batch in one statement, committed asynchronously.
 /// `registered` remembers schemas sent before; a task that lacks one answers
 /// `schema` and the result is sent again with it.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn submit_batch_results(
     pool: &PgPool,
     batch_id: i64,
     node_uuid: &str,
     claim_token: &str,
     encoded: EncodedBatchResult,
-    registered: &std::sync::Mutex<std::collections::HashSet<String>>,
+    registered: &std::sync::Mutex<std::collections::HashSet<(Option<i64>, String)>>,
     eval_time_ms: f64,
+    known_task: Option<i64>,
 ) -> Result<(), StoreError> {
     let _trace = crate::utils::pipeline_trace::Span::new("submit", 0, batch_id, 0);
     let schema = encoded.accumulator.schema.as_deref();
     let schema_id = schema.map(|schema| schema.id.as_str());
     let result_bytes =
         encoded.values.as_ref().map_or(0, Vec::len) + encoded.accumulator.bytes.len();
-    let mut with_schema = schema.is_some_and(|s| !registered.lock().unwrap().contains(&s.id));
+    let mut with_schema = schema.is_some_and(|s| {
+        !registered
+            .lock()
+            .unwrap()
+            .contains(&(known_task, s.id.clone()))
+    });
     loop {
         let definition = schema.filter(|_| with_schema);
         let answer = sqlx::query_as::<_, (String, Option<i64>)>(
@@ -432,7 +473,11 @@ pub(crate) async fn submit_batch_results(
         .fetch_one(traffic::write(pool))
         .await;
         // The payload was sent whether or not the statement committed.
-        let task = answer.as_ref().ok().and_then(|(_, task)| *task);
+        let task = answer
+            .as_ref()
+            .ok()
+            .and_then(|(_, task)| *task)
+            .or(known_task);
         let charge = |category, n| match task {
             Some(task) => traffic::bytes_for(task, true, category, n),
             None => traffic::bytes(true, category, n),
@@ -450,7 +495,7 @@ pub(crate) async fn submit_batch_results(
                     if cache.len() >= 512 {
                         cache.clear();
                     }
-                    cache.insert(id.to_owned());
+                    cache.insert((known_task, id.to_owned()));
                 }
                 return Ok(());
             }

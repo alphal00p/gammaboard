@@ -816,6 +816,31 @@ pub(crate) async fn request_idle_nodes_shutdown(pool: &PgPool) -> Result<u64, sq
     Ok(result.rows_affected())
 }
 
+/// A shutdown request belongs to the registration (uuid) that was asked; the
+/// desired assignment belongs to the name.
+pub(crate) async fn node_control_state(
+    pool: &PgPool,
+    node_name: &str,
+    node_uuid: &str,
+) -> Result<(bool, Option<(String, i32)>), sqlx::Error> {
+    let row = sqlx::query_as::<_, (bool, Option<String>, Option<i32>)>(
+        r#"
+        SELECT uuid = $2 AND shutdown_requested_at IS NOT NULL, desired_role, desired_run_id
+        FROM nodes
+        WHERE name = $1
+        "#,
+    )
+    .bind(node_name)
+    .bind(node_uuid)
+    .fetch_optional(pool)
+    .await?;
+    Ok(match row {
+        Some((shutdown, Some(role), Some(run_id))) => (shutdown, Some((role, run_id))),
+        Some((shutdown, _, _)) => (shutdown, None),
+        None => (false, None),
+    })
+}
+
 pub(crate) async fn node_shutdown_requested(
     pool: &PgPool,
     node_uuid: &str,

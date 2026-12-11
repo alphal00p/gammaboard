@@ -217,11 +217,14 @@ where
                 && let Some(deadline) = deadline
             {
                 // Waiting for new work is idle time, not database I/O activity.
-                // The backed-off safety retry covers missed hints.
-                if let Ok(result) =
-                    tokio::time::timeout(deadline, store.wait_for_work(run_id)).await
+                // The backed-off safety retry covers missed and skipped hints.
+                let deadline = tokio::time::Instant::now() + deadline;
+                while let Ok(hint) =
+                    tokio::time::timeout_at(deadline, store.wait_for_work(run_id)).await
                 {
-                    result?;
+                    if !hint?.should_claim() {
+                        continue;
+                    }
                     // A hint should refill the background slot directly, even
                     // while the node is busy publishing telemetry or finishing
                     // its previous result. Keep the same idempotent claim token.
@@ -382,6 +385,8 @@ struct ResultSubmitBuffer<S> {
     max_batch_retries: i32,
     store: S,
     submission: Option<Arc<Submission>>,
+    /// Attempts started for the current submission.
+    attempts: u32,
     pending_submit: Option<JoinHandle<Result<Submitted, StoreError>>>,
 }
 
@@ -411,6 +416,7 @@ where
             store,
             busy,
             submission: None,
+            attempts: 0,
             pending_submit: None,
         }
     }
@@ -422,6 +428,7 @@ where
     fn start_submit(&mut self, submission: Submission) {
         assert!(self.is_idle());
         self.submission = Some(Arc::new(submission));
+        self.attempts = 0;
         self.ensure_submit();
     }
 
@@ -436,6 +443,12 @@ where
         let node_uuid = self.node_uuid.clone();
         let busy = self.busy.clone();
         let (run_id, max_batch_retries) = (self.run_id, self.max_batch_retries);
+        // A failed attempt may still have committed; the store checks first.
+        let attempt = crate::core::SubmitAttempt {
+            task_id: Some(submission.task_id),
+            retry: self.attempts > 0,
+        };
+        self.attempts += 1;
         self.pending_submit = Some(tokio::spawn(async move {
             let _io = busy.io();
             let started = Instant::now();
@@ -446,6 +459,7 @@ where
                     &submission.claim_token,
                     submission.result.clone(),
                     submission.outcome.total_time_ms,
+                    attempt,
                 )
                 .await
             {

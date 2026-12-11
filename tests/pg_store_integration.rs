@@ -1,6 +1,6 @@
 use gammaboard::core::{
     AccumulatorMetricName, BatchFailOutcome, ControlPlaneStore, RunReadStore, RunTaskInput,
-    RunTaskSpec, RunTaskStore, SampleStopCondition, StoreError, TaskMeasurementOutput,
+    RunTaskSpec, RunTaskStore, SampleStopCondition, StoreError, TaskMeasurementOutput, WorkHint,
     WorkQueueStore, WorkerRole, next_batch_ids,
 };
 use gammaboard::{Batch, LatentBatch, MeasurementResult, PgStore, Point};
@@ -961,22 +961,41 @@ async fn batch_notifications_survive_cancelled_waits_and_use_the_existing_pool()
             .unwrap()
             .is_none()
     );
-    store.notify_work_available(run_id).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(2), store.wait_for_work(run_id))
+    store
+        .notify_work_available(run_id, WorkHint::ALL)
+        .await
+        .unwrap();
+    let hint = tokio::time::timeout(Duration::from_secs(2), store.wait_for_work(run_id))
         .await
         .expect("hint must not be lost between claim and wait")
         .unwrap();
+    assert_eq!(hint, WorkHint::ALL);
     assert_eq!(pool.size(), 2);
+
+    // A thinned hint carries its claim share to every listener.
+    let thinned = WorkHint::for_refill(2, 128);
+    store.notify_work_available(run_id, thinned).await.unwrap();
+    let hint = tokio::time::timeout(Duration::from_secs(2), store.wait_for_work(run_id))
+        .await
+        .expect("thinned hint must arrive")
+        .unwrap();
+    assert!((hint.claim_share - thinned.claim_share).abs() < 1e-6);
 
     // Cancelling a wait leaves the listener usable, and another run cannot
     // wake it. Unlike the runner's safety wait, this store wait has no timer.
-    store.notify_work_available(run_id - 1).await.unwrap();
+    store
+        .notify_work_available(run_id - 1, WorkHint::ALL)
+        .await
+        .unwrap();
     assert!(
         tokio::time::timeout(Duration::from_millis(20), store.wait_for_work(run_id))
             .await
             .is_err()
     );
-    store.notify_work_available(run_id).await.unwrap();
+    store
+        .notify_work_available(run_id, WorkHint::ALL)
+        .await
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(2), store.wait_for_work(run_id))
         .await
         .expect("cancelled wait must not lose the subscription")
@@ -1011,7 +1030,10 @@ async fn batch_notifications_survive_cancelled_waits_and_use_the_existing_pool()
         })
         .await
         .expect("claims must reconnect after the listener backend dies");
-        store.notify_work_available(run_id).await.unwrap();
+        store
+            .notify_work_available(run_id, WorkHint::ALL)
+            .await
+            .unwrap();
         tokio::time::timeout(Duration::from_secs(2), store.wait_for_work(run_id))
             .await
             .expect("reconnection must restore LISTEN")
@@ -2953,6 +2975,99 @@ async fn idle_evaluator_publishes_current_task_without_receiving_work() {
     runner.stop().await.unwrap();
     store.expire_node_lease(&node).await.unwrap();
     store.remove_run(run).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires postgres with project migrations applied"]
+async fn node_control_state_reads_shutdown_by_uuid_and_desired_role_by_name() {
+    use gammaboard::core::AssignmentTarget;
+    let (_guard, store) = locked_test_store().await;
+    let (run, _task, node, _ids) = reliability_fixture(&store, 1).await;
+    assert_eq!(
+        store.node_control_state(&node, &node).await.unwrap(),
+        (false, None)
+    );
+    store
+        .assign_worker_pool(&node, WorkerRole::Evaluator, run)
+        .await
+        .unwrap();
+    let evaluator = Some(AssignmentTarget {
+        role: WorkerRole::Evaluator,
+        run_id: run,
+    });
+    assert_eq!(
+        store.node_control_state(&node, &node).await.unwrap(),
+        (false, evaluator)
+    );
+    // The desired role belongs to the name; a stale process with another uuid
+    // still reads it, as the separate lookup by name did.
+    assert_eq!(
+        store.node_control_state(&node, "other-uuid").await.unwrap(),
+        (false, evaluator)
+    );
+
+    store.request_node_shutdown(&node).await.unwrap();
+    assert_eq!(
+        store.node_control_state(&node, &node).await.unwrap(),
+        (true, None),
+        "a shutdown request also drops the desired role"
+    );
+    assert_eq!(
+        store.node_control_state(&node, "other-uuid").await.unwrap(),
+        (false, None),
+        "a request aimed at one process must not stop another under that name"
+    );
+    assert_eq!(
+        store
+            .node_control_state("missing-node", "missing-uuid")
+            .await
+            .unwrap(),
+        (false, None)
+    );
+    store.expire_node_lease(&node).await.unwrap();
+    store.remove_run(run).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires postgres with project migrations applied"]
+async fn failed_task_sweep_discards_only_open_batches_of_failed_tasks() {
+    let (_guard, store) = locked_test_store().await;
+    let (failed_run, failed_task, failed_node, failed_ids) = reliability_fixture(&store, 3).await;
+    let (live_run, _live_task, live_node, live_ids) = reliability_fixture(&store, 2).await;
+    // One batch already failed for good: its inputs stay for diagnosis.
+    sqlx::query("UPDATE batches SET status='failed', last_error='kept' WHERE id=$1")
+        .bind(failed_ids[0])
+        .execute(store.pool())
+        .await
+        .unwrap();
+    // A task failure committed, but its queue was never discarded (a crash
+    // between the two).
+    sqlx::query("UPDATE run_tasks SET state='failed' WHERE id=$1")
+        .bind(failed_task)
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+    assert!(store.discard_failed_task_queues().await.unwrap() >= 2);
+    let remaining = |ids: Vec<i64>| {
+        let pool = store.pool().clone();
+        async move {
+            sqlx::query_scalar::<_, String>(
+                "SELECT status FROM batches WHERE id = ANY($1) ORDER BY id",
+            )
+            .bind(ids)
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(remaining(failed_ids.clone()).await, ["failed"]);
+    assert_eq!(remaining(live_ids.clone()).await, ["pending", "pending"]);
+
+    for (run, node) in [(failed_run, failed_node), (live_run, live_node)] {
+        store.expire_node_lease(&node).await.unwrap();
+        store.remove_run(run).await.unwrap();
+    }
 }
 
 #[tokio::test]
