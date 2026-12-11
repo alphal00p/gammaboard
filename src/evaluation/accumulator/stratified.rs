@@ -553,7 +553,7 @@ impl StratifiedAccumulatorState {
                         let mut receiver = batch.definition.accumulator();
                         receiver
                             .merge_delta(&batch.delta)
-                            .map_err(observable_error)?;
+                            .map_err(|error| batch.rejected(error))?;
                         Ok(receiver)
                     })
                     .collect::<Result<Vec<_>, EngineError>>()?
@@ -592,7 +592,7 @@ impl StratifiedAccumulatorState {
             .map(|(receiver, batch)| {
                 receiver
                     .prepare_merge_delta(&batch.delta)
-                    .map_err(observable_error)
+                    .map_err(|error| batch.rejected(error))
             })
             .collect::<Result<Vec<_>, _>>()?;
         if let (Some(left), Some(right)) = (&mut self.pooled, other.pooled) {

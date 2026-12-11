@@ -2,6 +2,21 @@
 
 ## Unreleased — FeynKit observable protocol 5 (fresh deployment)
 
+- Evaluator builds and GammaLoop calls still restore the thread's MXCSR, and now
+  also log a warning the first time native code changes it at each call site. The
+  warning names the bits that changed (FTZ, DAZ, rounding, exception masks) and
+  gives the MXCSR values before and after.
+- When FeynKit rejects observable moments, at evaluation, submission or merge, the
+  error now names the histogram, bin, entry count, mean, and the raw and centered
+  sums that disagree. FeynKit's message follows as the cause.
+- The GammaLoop preparation helper writes `gammaboard.provenance` (schema 1) into the
+  state. It records the compiler version, the integrand compile flags, and any
+  `crtfastmath.o` in the libraries. Evaluator builds and `gb local run validate` warn
+  when fast-math flags were compiled by GCC before 13. They also warn when the
+  provenance is unknown and the build changed the floating-point environment.
+  States without the file remain readable.
+- The unit evaluator gains `observables.weight_scale` and
+  `emulate_fast_math_library` for reproducing subnormal-weight failures.
 - Performance telemetry is stored as additive series. Each report is one statement
   that adds the change since the worker's previous report to 2-second bins covering
   the task's last five minutes, to all-time bins (at most 600 per role, coarsened by

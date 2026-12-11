@@ -168,6 +168,11 @@ pub struct RunValidation {
     pub name: String,
     pub tasks_validated: usize,
     pub runtime_probes: usize,
+    /// Distinct evaluator-state warnings, such as GammaLoop libraries compiled
+    /// with fast-math by GCC < 13 or a probe whose build changed the
+    /// floating-point environment. Warnings do not fail validation.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Validate using the same preflight as creation, without touching the database.
@@ -177,22 +182,38 @@ pub fn validate_run(config: RunDefinition, probe: bool) -> Result<RunValidation,
     let mut context = prepared_context(&processed)?;
     let tasks = &processed.task_queue;
     let mut probes = 0;
+    let mut warnings = Vec::new();
+    let mut warn = |new: Vec<String>| {
+        for warning in new {
+            if !warnings.contains(&warning) {
+                warnings.push(warning);
+            }
+        }
+    };
     for (index, task) in tasks.iter().enumerate() {
         context.validate_task(task)?;
         if probe {
             for child in super::run_definition::preflight_children(&task.task)? {
-                probes += validate_run(child, true)?.runtime_probes;
+                let child = validate_run(child, true)?;
+                probes += child.runtime_probes;
+                warn(child.warnings);
             }
         }
-        if probe && task.task.runs_on_sampler_worker() {
-            let evaluator = context
+        let probed = probe && task.task.runs_on_sampler_worker();
+        if !probed && let Some(evaluator) = context.current_evaluator.as_ref() {
+            // Recorded provenance only; nothing is loaded.
+            warn(evaluator.state_warnings(None));
+        }
+        if probed {
+            let (evaluator, report) = context
                 .current_evaluator
                 .as_ref()
                 .ok_or_else(|| ApiError::BadRequest(format!("task_queue[{index}]: no evaluator")))?
-                .build()
-                .map_err(|err| {
-                    ApiError::BadRequest(format!("task_queue[{index}].evaluator probe: {err}"))
-                })?;
+                .build_with_report();
+            warn(report.warnings);
+            let evaluator = evaluator.map_err(|err| {
+                ApiError::BadRequest(format!("task_queue[{index}].evaluator probe: {err}"))
+            })?;
             if evaluator.domain() != domain {
                 return Err(ApiError::BadRequest(format!(
                     "task_queue[{index}]: probed evaluator domain differs from run domain"
@@ -244,6 +265,7 @@ pub fn validate_run(config: RunDefinition, probe: bool) -> Result<RunValidation,
         name: processed.name,
         tasks_validated: tasks.len(),
         runtime_probes: probes,
+        warnings,
     })
 }
 

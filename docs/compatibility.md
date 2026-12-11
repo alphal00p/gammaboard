@@ -18,6 +18,7 @@ helper revisions. Package versions alone do not establish format compatibility.
 | Performance responses | 2 |
 | Management API | `/api/v1` |
 | Result export/import bundle | 5 |
+| GammaLoop state provenance (`gammaboard.provenance`) | 1 (optional) |
 
 [Runtime checks](../src/compatibility.rs) reject unsupported formats. Model 22 is a
 fresh deployment for FeynKit observable protocol 5 (independent aggregates 3) with
@@ -47,6 +48,14 @@ worker together; mixed revisions are not supported.
 - `202612110004_result_waiters` adds the unlogged `run_result_waiters` table.
   The result trigger announces results only while the run's sampler has asked
   for them, and on every result for a run without a request.
+
+GammaLoop state provenance is an optional file written by the pinned preparation
+helper and bound to the state's metadata revision. If it is absent, has another
+schema or belongs to another revision, the provenance counts as unknown: states
+stay loadable, and only the warnings in
+[compiler provenance](gammaloop-observables.md#compiler-provenance-and-the-floating-point-environment)
+change. A later provenance schema must keep reading schema 1, or report it as
+unknown, without failing a state.
 
 Current evaluators require the descriptor-based selected-output API; the old
 `eval_batch`/`eval` methods, fixed `output` cards and observable binary-v1 codec

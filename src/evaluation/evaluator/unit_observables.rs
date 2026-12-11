@@ -74,7 +74,7 @@ pub(super) fn sample(
         let mut bins = (0..config.filled_bins_per_sample)
             .map(|j| BinContribution {
                 index: (start + i + j) % config.bins,
-                weight: value * (weight(j) / total) * point.total_weight(),
+                weight: value * (weight(j) / total) * point.total_weight() * config.weight_scale,
                 entry_count: 1,
                 mitigated_fill_count: 0,
             })

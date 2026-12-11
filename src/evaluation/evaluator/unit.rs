@@ -60,9 +60,25 @@ impl UnitEvaluator {
         evaluator.value_coordinate = params.value_coordinate;
         evaluator.sample_cost = params.sample_cost;
         evaluator.observables = params.observables;
+        if params.emulate_fast_math_library {
+            emulate_crtfastmath()?;
+        }
         Ok(evaluator)
     }
+}
 
+/// What the `crtfastmath.o` constructor does to the thread loading a library.
+fn emulate_crtfastmath() -> Result<(), EngineError> {
+    use crate::utils::float_env::FloatEnvironment;
+    const FTZ_DAZ: u32 = 0x8040;
+    let current = FloatEnvironment::current()
+        .ok_or_else(|| EngineError::build("unit emulate_fast_math_library requires x86-64"))?;
+    FloatEnvironment::from_mxcsr(current.mxcsr() | FTZ_DAZ)
+        .apply()
+        .map_err(EngineError::build)
+}
+
+impl UnitEvaluator {
     fn should_fail_on_batch(&self, batch_nr: usize) -> bool {
         self.fail_on_batch_nrs
             .iter()
@@ -91,6 +107,11 @@ pub struct UnitEvaluatorParams {
     /// Synthetic histogram layout and per-sample occupancy. Requires gammaloop.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub observables: Option<UnitObservablesParams>,
+    /// Turn on flush-to-zero and denormals-are-zero while building, as loading a
+    /// library linked with `crtfastmath.o` does (x86-64 only). Exercises the
+    /// floating-point guard; see `crate::utils::float_env`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub emulate_fast_math_library: bool,
 }
 
 /// Reproducible stragglers keyed by sample coordinates, never batch number.
@@ -150,6 +171,13 @@ pub struct UnitObservablesParams {
     /// Vary the relative contributions to exercise less compressible payloads.
     pub vary_weights: bool,
     pub seed: u64,
+    /// Multiply every observable weight, e.g. by 1e-155 to make second moments subnormal.
+    #[serde(skip_serializing_if = "is_one")]
+    pub weight_scale: f64,
+}
+
+fn is_one(value: &f64) -> bool {
+    *value == 1.0
 }
 
 impl Default for UnitObservablesParams {
@@ -160,6 +188,7 @@ impl Default for UnitObservablesParams {
             filled_bins_per_sample: 1,
             vary_weights: false,
             seed: 0,
+            weight_scale: 1.0,
         }
     }
 }
@@ -185,9 +214,11 @@ impl UnitEvaluatorParams {
                     .histograms
                     .checked_mul(config.bins)
                     .is_none_or(|n| n > 1_000_000)
+                || !config.weight_scale.is_finite()
+                || config.weight_scale <= 0.0
             {
                 return Err(EngineError::invalid_input(
-                    "unit observables require positive histogram/bin counts, 1 <= filled_bins_per_sample <= bins, and at most 1,000,000 total bins",
+                    "unit observables require positive histogram/bin counts, 1 <= filled_bins_per_sample <= bins, at most 1,000,000 total bins and a finite positive weight_scale",
                 ));
             }
             #[cfg(not(feature = "symbolica"))]
@@ -226,6 +257,7 @@ impl Default for UnitEvaluatorParams {
             sample_cost: UnitSampleCost::default(),
             cpu_iterations_per_sample: 0,
             observables: None,
+            emulate_fast_math_library: false,
         }
     }
 }
@@ -427,6 +459,7 @@ mod tests {
                     filled_bins_per_sample: 4,
                     vary_weights,
                     seed: 42,
+                    ..Default::default()
                 }),
                 ..Default::default()
             };

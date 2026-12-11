@@ -177,6 +177,20 @@ fn execute(prepared: Prepared) -> Result<()> {
         prepared.output.display()
     );
     println!("Prepared GammaLoop state at {}", prepared.output.display());
+    // Compiler and flags of the integrand libraries, read back by evaluator
+    // builds and run validation. A state without it is still usable.
+    use gammaboard::evaluation::gammaloop_provenance;
+    match gammaloop_provenance::record(&prepared.output, "prepare_gammaloop") {
+        Ok(provenance) => {
+            for line in gammaloop_provenance::describe(&provenance) {
+                println!("{line}");
+            }
+        }
+        Err(err) => eprintln!(
+            "Warning: compiler provenance was not recorded in {}: {err}",
+            prepared.output.display()
+        ),
+    }
     Ok(())
 }
 
