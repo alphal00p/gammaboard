@@ -79,6 +79,22 @@ count = 128
 "#,
     );
 
+    // The sampler deletes consumed batches, inputs included, about once a second,
+    // so polling `batch_inputs` can miss a batch that is produced, evaluated and
+    // consumed between two polls. Keep a copy of every input as it is inserted.
+    sqlx::raw_sql(
+        "CREATE TABLE e2e_seen_batch_inputs (batch_id bigint, task_id bigint, latent_batch bytea);
+         CREATE FUNCTION e2e_keep_batch_input() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             INSERT INTO e2e_seen_batch_inputs
+             SELECT NEW.batch_id, b.task_id, NEW.latent_batch FROM batches b WHERE b.id = NEW.batch_id;
+             RETURN NEW;
+         END $$;
+         CREATE TRIGGER e2e_keep_batch_input AFTER INSERT ON batch_inputs
+         FOR EACH ROW EXECUTE FUNCTION e2e_keep_batch_input();",
+    )
+    .execute(&harness.pool)
+    .await?;
     harness.add_run(&config);
     let run_id = harness.run_id("symbolica-havana-pdf-1d2d-e2e").await?;
 
@@ -105,26 +121,25 @@ count = 128
     let mut min_z = f64::INFINITY;
     let mut max_z = f64::NEG_INFINITY;
     let mut observed_points = 0usize;
-    let mut last_seen_batch_id = 0_i64;
     let sampling_deadline = Instant::now() + Duration::from_secs(180);
     while seen_grid_points.len() < expected_points {
+        // Concurrent insert bundles can commit out of id order: ask for every
+        // batch not seen yet, not just those above the highest id seen.
+        let seen: Vec<i64> = seen_batch_ids.iter().copied().collect();
         let rows: Vec<(i64, Vec<u8>)> = sqlx::query_as(
             r#"
-            SELECT b.id, bi.latent_batch
-            FROM batch_inputs bi
-            JOIN batches b ON b.id = bi.batch_id
-            WHERE b.run_id = $1 AND b.task_id = $2 AND b.id > $3
-            ORDER BY b.id ASC
+            SELECT batch_id, latent_batch
+            FROM e2e_seen_batch_inputs
+            WHERE task_id = $1 AND NOT (batch_id = ANY($2))
+            ORDER BY batch_id ASC
             "#,
         )
-        .bind(run_id)
         .bind(pdf_task_id)
-        .bind(last_seen_batch_id)
+        .bind(&seen)
         .fetch_all(&harness.pool)
         .await?;
 
         for (batch_id, payload) in rows {
-            last_seen_batch_id = last_seen_batch_id.max(batch_id);
             if !seen_batch_ids.insert(batch_id) {
                 continue;
             }
@@ -209,6 +224,7 @@ count = 128
             }
         })
         .await?;
+    wait_for_bounded_queue(&harness, run_id, Duration::from_secs(10)).await?;
 
     let persisted = harness
         .latest_task_persisted_observable(run_id, "pdf-2d")

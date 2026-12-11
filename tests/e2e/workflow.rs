@@ -460,6 +460,8 @@ target_batch_eval_ms = 1.0
         }).await?;
         let progress = harness.run_sample_progress(run_id).await?;
         assert_eq!(progress, (1024, 1024));
+        // 64 consumed batches per run, from two evaluators.
+        wait_for_bounded_queue(&harness, run_id, Duration::from_secs(10)).await?;
         let diagnostics: JsonValue = sqlx::query_scalar("SELECT metrics->'engine_diagnostics' FROM sampler_aggregator_performance_latest WHERE run_id=$1 ORDER BY created_at DESC LIMIT 1")
             .bind(run_id).fetch_one(&harness.pool).await?;
         assert_eq!(diagnostics["synthetic"], true);
