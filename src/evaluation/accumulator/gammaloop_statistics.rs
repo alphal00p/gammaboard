@@ -90,6 +90,18 @@ impl GammaLoopAccumulatorState {
                 ));
             }
             super::gammaloop::validate_histogram_bundle(&self.bundle)?;
+            // Every representation must count the same draws as the estimate, so
+            // a corrupt payload fails its own batch rather than a later merge.
+            if self
+                .bundle
+                .histograms
+                .values()
+                .any(|h| h.sample_count as i64 != self.estimate.projection().state.count)
+            {
+                return Err(crate::EngineError::eval(
+                    "observable snapshot and estimate sample counts differ",
+                ));
+            }
             if let Some(receiver) = &self.observable_accumulator
                 && receiver.histograms.values().any(|h| {
                     h.total_sample_count() as i64 != self.estimate.projection().state.count

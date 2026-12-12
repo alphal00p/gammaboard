@@ -198,16 +198,17 @@ pub(super) fn write_hwu(bundle: &Value) -> Result<String, ApiError> {
         )
         .unwrap();
         for (index, bin) in bins.iter().enumerate() {
+            // A discrete bin without edges spans [id, id + 1], as in FeynKit's HwU.
             let number = |key: &str| {
                 bin.get(key)
                     .and_then(Value::as_f64)
                     .or_else(|| match key {
                         "start" => bin["x_min"]
                             .as_f64()
-                            .or_else(|| bin["bin_id"].as_i64().map(|v| v as f64 - 0.5)),
+                            .or_else(|| bin["bin_id"].as_i64().map(|v| v as f64)),
                         "stop" => bin["x_max"]
                             .as_f64()
-                            .or_else(|| bin["bin_id"].as_i64().map(|v| v as f64 + 0.5)),
+                            .or_else(|| bin["bin_id"].as_i64().map(|v| v as f64 + 1.0)),
                         _ => None,
                     })
                     .filter(|value| value.is_finite())
@@ -548,6 +549,32 @@ mod tests {
 mod partial_export_tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn discrete_bins_export_as_unit_ranges_starting_at_their_id() {
+        // Discrete estimate payloads carry ids and no edges.
+        let bin = |id: i64, value: f64| {
+            json!({"start": null, "stop": null, "x_min": null, "x_max": null,
+                "bin_id": id, "value": value, "error": 0.5})
+        };
+        let bundle = json!({"histograms": {"channel": {"title": "Channel", "kind": "discrete",
+            "bins": [bin(10, 2.0), bin(11, 3.0)]}}});
+        let exported = write_hwu(&bundle).unwrap();
+        assert!(
+            exported
+                .contains("  1.0000000000000000e1   1.1000000000000000e1   2.0000000000000000e0"),
+            "{exported}"
+        );
+        // Re-imported, bin 10 starts at 10, so the dashboard keys it as id 10.
+        let imported = super::super::histogram_import::import_hwu(exported)
+            .await
+            .unwrap()
+            .0;
+        let bins = &imported["histograms"]["channel"]["bins"];
+        assert_eq!(bins[0]["start"], 10.0);
+        assert_eq!(bins[0]["stop"], 11.0);
+        assert_eq!(bins[1]["start"], 11.0);
+    }
     #[test]
     fn campaign_partial_json_retains_unknown_errors_and_coverage() {
         let result = json!({"observables":{"statistics_kind":"independent_child_estimates",

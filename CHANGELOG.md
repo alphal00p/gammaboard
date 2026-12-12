@@ -75,6 +75,22 @@
   flow, total, dyadic node or bin pair), the failed check, the counts and both sums,
   and the validating thread's floating-point environment. `InvalidMoments` remains
   for structural failures only.
+- Each completed batch must carry the evaluator's declared training projection and,
+  when the descriptor has an observable schema, its observable definition. The
+  first batch used to set both for the run, so a stale or misconfigured worker
+  could finish first and make every correct batch fail. JSON evaluation responses
+  are now pinned to the descriptor's schema as binary ones were.
+- Dense observable snapshots whose sample counts differ from the batch's draw
+  count are rejected when the batch arrives, instead of failing the next merge.
+- The digest's primary histogram is the same however the state is stored: the
+  first explicitly ordered discrete histogram by name, else the first by name.
+- Campaign observables: layouts that differ only in bin labels combine; a
+  histogram's sample count covers only the children in the estimate; and a
+  coefficient change republishes the derived result even when no child changed.
+- HwU export writes a discrete bin without edges as `[id, id + 1]`, as FeynKit
+  does, so it imports back to the same bin.
+- Native GammaLoop and Symbolica evaluators refuse to build outside x86-64. The
+  floating-point environment guard restores only MXCSR, and aarch64 is untested.
 - **Upgrade:** database model 22 is a fresh single-schema deployment; result bundles use
   format 5. Earlier observable snapshots, accumulators, checkpoints, campaign baselines and
   result bundles are not read. Recreate databases and runs from their cards. The schema

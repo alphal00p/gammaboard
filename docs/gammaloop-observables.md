@@ -35,6 +35,13 @@ the thread's MXCSR afterwards. The first time this happens at each call site, th
 process logs a warning naming the bits that changed and the MXCSR values before
 and after.
 
+The guard covers only x86-64's MXCSR. On aarch64, `crtfastmath.o` from GCC before
+13 sets FPCR.FZ the same way, and nothing restores it. Native GammaLoop and
+Symbolica evaluators therefore refuse to build on other architectures. The unit
+and process evaluators are unaffected, though a process host that embeds a native
+evaluator refuses it the same way. Supporting aarch64 needs an FPCR guard and
+testing on that hardware.
+
 The pinned helper writes `gammaboard.provenance` (JSON, provenance schema 1) next
 to the saved state. It records the compiler's name and version from
 `<compiler> --version`, each integrand's compile command from its frozen

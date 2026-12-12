@@ -112,6 +112,17 @@ impl EvaluatorConfig {
     }
 
     fn build_native(&self) -> Result<Box<dyn Evaluator>, EngineError> {
+        // `FpControlGuard` restores only x86-64's MXCSR. Elsewhere a loaded library
+        // could leave flush-to-zero set (FPCR.FZ on aarch64) and break histogram
+        // moments, so the untested platforms are refused.
+        #[cfg(not(target_arch = "x86_64"))]
+        if matches!(self, Self::Gammaloop { .. } | Self::Symbolica { .. }) {
+            return Err(EngineError::build(format!(
+                "native GammaLoop and Symbolica evaluators require x86-64, not {}: \
+                 the floating-point environment guard covers only MXCSR",
+                std::env::consts::ARCH
+            )));
+        }
         match self {
             Self::Gammaloop { params } => {
                 Ok(Box::new(GammaLoopEvaluator::from_params(params.clone())?))
@@ -173,6 +184,21 @@ impl EvaluatorConfig {
             return params.resolve_descriptor();
         }
         self.descriptor_for_domain(self.resolve_domain()?)
+    }
+
+    /// The descriptor known without spawning a process: GammaLoop reads its
+    /// saved metadata, and a process evaluator needs a discovered descriptor.
+    pub fn declared_descriptor(
+        &self,
+        domain: &Domain,
+    ) -> Result<Option<crate::EvaluatorDescriptor>, EngineError> {
+        match self {
+            Self::ProcessEvaluator { params } if params.descriptor.is_none() => Ok(None),
+            Self::ProcessEvaluator { params } => params.resolve_descriptor().map(Some),
+            #[cfg(feature = "gammaloop")]
+            Self::Gammaloop { .. } => self.resolve_descriptor().map(Some),
+            _ => self.descriptor_for_domain(domain.clone()).map(Some),
+        }
     }
 
     /// Reuse an already validated run domain when checking output capabilities.

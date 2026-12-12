@@ -152,6 +152,8 @@ pub struct SamplerAggregatorRunner<S> {
     task: RunTask,
     sampler: Box<dyn Sampler>,
     observable_state: AccumulatorState,
+    /// Every batch is checked against it before merging.
+    declared_observables: Option<crate::evaluation::accumulator::DeclaredObservables>,
     evaluation_plan: Option<crate::core::StratificationPlan>,
     evaluator_config: EvaluatorConfig,
     sampler_config: SamplingConfig,
@@ -438,6 +440,15 @@ where
         evaluator_config
             .validate_accumulator_config(&observable_state.config(), evaluator_domain)
             .map_err(|e| StoreError::store(e.to_string()))?;
+        let declared_observables = evaluator_config
+            .declared_descriptor(evaluator_domain)
+            .and_then(|descriptor| {
+                descriptor
+                    .as_ref()
+                    .map(crate::evaluation::accumulator::DeclaredObservables::from_descriptor)
+                    .transpose()
+            })
+            .map_err(|e| StoreError::store(e.to_string()))?;
         let evaluation_plan = crate::evaluation::stratification::prepare_estimator(
             &task.task,
             &sampler_config,
@@ -507,6 +518,7 @@ where
             task,
             sampler,
             observable_state,
+            declared_observables,
             evaluation_plan,
             evaluator_config,
             sampler_config,
@@ -1444,7 +1456,13 @@ where
                     batch.batch_id,
                     batch.batch_size,
                 );
-                self.observable_state.merge(batch.result.accumulator)
+                self.declared_observables
+                    .as_ref()
+                    .map_or(Ok(()), |declared| declared.check(&batch.result.accumulator))
+                    .map_err(|error| {
+                        EngineError::engine(format!("batch {}: {error}", batch.batch_id))
+                    })
+                    .and_then(|()| self.observable_state.merge(batch.result.accumulator))
             };
             if let Err(error) = outcome {
                 self.pipeline_error = Some(error.to_string());

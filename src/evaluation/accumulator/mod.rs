@@ -1,3 +1,4 @@
+mod declared;
 mod discrete_bins;
 mod empty;
 mod full;
@@ -22,6 +23,7 @@ use crate::evaluation::batch::Point;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value as JsonValue;
 
+pub use self::declared::DeclaredObservables;
 pub use self::discrete_bins::{DiscreteProjectionBinState, discrete_bin_key};
 pub use self::empty::EmptyAccumulatorState;
 pub use self::full::{FullAccumulatorProgress, FullVectorAccumulatorState};
