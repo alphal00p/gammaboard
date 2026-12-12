@@ -6,7 +6,7 @@ Current reference numbers, and where each one comes from, are in
 
 Two things are kept here:
 
-- [`2026-12-10/baseline`](2026-12-10/baseline): the figures of the current baseline
+- [`2026-12-12/baseline`](2026-12-12/baseline): the figures of the current baseline
   run (process API overhead, amortization and throughput scaling), as the baseline
   page shows them.
 - The [automatic scheduling comparison](automatic-scheduling-20261205.md), with

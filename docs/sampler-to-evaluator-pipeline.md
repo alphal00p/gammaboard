@@ -53,12 +53,12 @@ floor. Explicit fixed sizes bypass the selector. See the
 
 | Mechanism | Source and approximate lines |
 | --- | --- |
-| Owner-loop order, progress and periodic checkpoints | [sampler runner](../src/runners/sampler_aggregator.rs), `tick` / `maybe_checkpoint`, 798–1100 |
-| Budget checks, generation and packet policy | [sampler runner](../src/runners/sampler_aggregator.rs), `produce`, 1455–1800 |
+| Owner-loop order, progress and periodic checkpoints | [sampler runner](../src/runners/sampler_aggregator.rs), `tick` / `maybe_checkpoint`, 806–984 |
+| Budget checks, generation and packet policy | [sampler runner](../src/runners/sampler_aggregator.rs), `produce`, 1475–1668 |
 | Draw splitting, remaining window and original feedback boundaries | [generation buffer](../src/sampling/generation.rs), `buffer_draw` / `take_batches` / `accept_feedback`, 120–290 |
 | Automatic selector and guided sizes | [training scheduler](../src/runners/training_schedule.rs), `begin_draw` / `observe` / `guided_packet_size`, 45–220 |
-| Local insertion backlog, permits and retries | [queue](../src/runners/queue.rs), `ingest` / `flush_inserts` / `spawn_insert_task`, 806–1290 |
-| Binary COPY, ledger views and committed work notifications | [database work queue](../src/stores/queries/work_queue.rs), `insert_batches`, 152–290 |
+| Local insertion backlog, permits and retries | [queue](../src/runners/queue.rs), `ingest` / `flush_inserts` / `spawn_insert_task`, 892–1403 |
+| Binary COPY, ledger views and committed work notifications | [database work queue](../src/stores/queries/work_queue.rs), `insert_batches`, 161–302 |
 
 Insertion jobs use the sampler I/O runtime. A semaphore limits active transactions;
 waiting bundles can start when a permit becomes free without waiting for another
@@ -69,10 +69,11 @@ gives each live evaluator of the run a view of up to two packets, counting the
 packets it already holds (its current claim and prefetch) and its unclaimed view.
 Free slots are filled one per evaluator, in random order, before any evaluator
 gets a second. Packets beyond the free slots, and guided packets always, go to
-the shared section, which any evaluator claims from. A view packet returns to
-the shared section when its evaluator leaves the run or its lease lapses, when
-it is requeued or reclaimed, or when it has waited about two packet durations
-(250 ms to 5 s), checked every 200 ms.
+the shared section, which any evaluator claims from. A claim clears the
+packet's view, so a requeued or reclaimed packet is shared. An unclaimed view
+packet returns to the shared section when its evaluator leaves the run or its
+lease lapses, or when it has waited about two packet durations (250 ms to 5 s),
+checked every 200 ms while views are handed out.
 
 Notifications advertise committed work and contain no sample data.
 They are coalesced during insertion waves; the database rows remain authoritative
@@ -145,12 +146,12 @@ resumed sampler on a host with a slower clock still issues ids above it.
 
 | Mechanism | Source and approximate lines |
 | --- | --- |
-| Input prefetch and decode | [evaluator runner](../src/runners/evaluator.rs), `LatentPrefetchBuffer`, 110–240 |
-| Submission overlap | [evaluator runner](../src/runners/evaluator.rs), submission queue, 280–405 |
-| Task context, evaluation and reduction | [evaluator runner](../src/runners/evaluator.rs), `tick` / `evaluate_claim`, 702–920 |
-| Claim fencing and result transaction | [database work queue](../src/stores/queries/work_queue.rs), `claim_batch` / `submit_batch_results`, 334–480 |
-| Fetch past unfinished queue IDs and ordered delivery | [queue](../src/runners/queue.rs), processed-result prefetch/consumption, 1048–1104 and 1309 onward |
-| Database result window | [database work queue](../src/stores/queries/work_queue.rs), `fetch_completed_window`, 43–105 |
+| Input prefetch and decode | [evaluator runner](../src/runners/evaluator.rs), `LatentPrefetchBuffer`, 122–281 |
+| Submission overlap | [evaluator runner](../src/runners/evaluator.rs), submission queue, 282–551 |
+| Task context, evaluation and reduction | [evaluator runner](../src/runners/evaluator.rs), `tick` / `evaluate_claim`, 865–1052 |
+| Claim fencing and result transaction | [database work queue](../src/stores/queries/work_queue.rs), `claim_batch` / `submit_batch_results`, 347–593 |
+| Fetch past unfinished queue IDs and ordered delivery | [queue](../src/runners/queue.rs), processed-result prefetch/consumption, 1164–1219 and 1423–1513 |
+| Database result window | [database work queue](../src/stores/queries/work_queue.rs), `fetch_completed_window`, 42–113 |
 
 The sampler fetches completed results at most every 50 ms on its own. The
 database announces a stored result only while the sampler waits for one. While
@@ -159,9 +160,9 @@ is still merging earlier results), or a tick had nothing else to do, it asks for
 announcements for 250 ms, renews the request while it keeps waiting, and
 fetches once more after each request to pick up results stored just before it
 took effect. A sampler that is producing or merging without waiting on feedback,
-as in inference, thus causes no notification per result. A run whose sampler never asked (an older sampler, or a database after
-crash recovery, since the request table is unlogged) is notified on every
-result.
+as in inference, thus causes no notification per result. A run without a
+request, before its sampler's first one or after crash recovery empties the
+unlogged request table, is notified on every result.
 
 Completed results may be fetched and decoded past an unfinished earlier packet,
 but feedback is released only as a contiguous queue prefix and assembled in

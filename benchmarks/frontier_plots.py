@@ -37,7 +37,7 @@ def report(directory):
                 max_samples_per_second=winner["rate_max"],
                 repetitions=winner["trials"],
                 batches_per_second=winner["batches_per_second"],
-                host_load_1m=load_text(winner.get("window_load_1m", [])),
+                host_load_1m=load_text(winner["window_load_1m"]),
             )
         )
         bench.write_json(

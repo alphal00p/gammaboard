@@ -4,14 +4,13 @@
 -- older of the heads of its own view and of the shared section, so idle
 -- evaluators no longer race for the head of one queue, and a work notification
 -- names the evaluators that received batches instead of waking all of them.
--- Requeued, reclaimed and aged view batches return to the shared section.
--- Older workers ignore the column: their samplers insert shared batches only,
--- and their evaluators may also claim from views, which stays correct.
+-- A claim clears the view, so requeued and reclaimed batches are shared. Views
+-- of evaluators that leave, or that stay unclaimed too long, return to the
+-- shared section.
 ALTER TABLE batches ADD COLUMN view_node_uuid text;
 
 -- Claim order within the shared section and within each view. Together they
--- cover every pending batch, so current evaluators no longer use the
--- all-pending claim index.
+-- cover every pending batch and replace the all-pending claim index.
 DROP INDEX IF EXISTS idx_batches_pending_run_created;
 CREATE INDEX idx_batches_pending_shared ON batches (run_id, created_at, id)
     WHERE status = 'pending' AND view_node_uuid IS NULL;

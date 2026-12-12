@@ -7,25 +7,18 @@ use crate::test_support::RecordingStore;
 #[tokio::test(start_paused = true)]
 async fn committed_round_wakes_early_without_unbounded_broadcasts_or_waits() {
     let store = RecordingStore::default();
-    let ready = Arc::new(Notify::new());
-    let committed = Arc::new(AtomicUsize::new(0));
-    let target = Arc::new(AtomicUsize::new(8));
-    let evaluators = Arc::new(AtomicUsize::new(0));
-    let views = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-    let notifier = tokio::spawn(notify_committed_work(
-        store.clone(),
-        1,
-        ready.clone(),
-        committed.clone(),
-        target.clone(),
-        evaluators.clone(),
-        views.clone(),
-    ));
-    let commit = |count| {
-        committed.fetch_add(count, Ordering::Release);
-        ready.notify_one();
+    let state = Arc::new(WorkHintState::default());
+    let (ready, target, evaluators) = (&state.ready, &state.target, &state.evaluators);
+    target.store(8, Ordering::Relaxed);
+    let notifier = tokio::spawn(notify_committed_work(store.clone(), 1, state.clone()));
+    let commit_views = |count, views: &[&str]| {
+        state.record(
+            count,
+            &mut views.iter().map(|view| view.to_string()).collect(),
+        )
     };
-    let hints = || *store.work_notifications.lock().unwrap();
+    let commit = |count| commit_views(count, &[]);
+    let hints = || store.work_hints.lock().unwrap().len();
     commit(4);
     tokio::task::yield_now().await;
     assert_eq!(hints(), 0, "wait for the rest of the initial worker round");
@@ -86,19 +79,14 @@ async fn committed_round_wakes_early_without_unbounded_broadcasts_or_waits() {
     assert!((hint.claim_share - 10.0 / 128.0).abs() < 1e-12);
     // Batches in views name their evaluators; only the rest are shared.
     tokio::time::advance(Duration::from_millis(2)).await;
-    views
-        .lock()
-        .unwrap()
-        .extend(["a".to_owned(), "b".to_owned()]);
-    commit(2);
+    commit_views(3, &["b", "a", "b"]);
     tokio::task::yield_now().await;
     assert_eq!(hints(), 6);
     let hint = last_hint();
-    assert_eq!(hint.views, ["a", "b"]);
+    assert_eq!(hint.views, ["a", "b"], "a view named once per hint");
     assert_eq!(hint.claim_share, 0.0, "no shared batch, no extra claimers");
     tokio::time::advance(Duration::from_millis(2)).await;
-    views.lock().unwrap().push("c".to_owned());
-    commit(3);
+    commit_views(3, &["c"]);
     tokio::task::yield_now().await;
     let hint = last_hint();
     assert_eq!(hint.views, ["c"]);
@@ -118,7 +106,7 @@ fn work_hint_shares_round_trip_and_default_to_everyone() {
     assert!((parsed.claim_share - share.claim_share).abs() < 1e-6);
     assert!(parsed.views.is_empty());
     assert_eq!(WorkHint::ALL.payloads(), [""]);
-    // Older samplers send an empty payload; malformed hints wake everyone.
+    // The empty payload is a full share; malformed hints wake everyone too.
     for payload in [
         "",
         "claim=",
@@ -249,7 +237,7 @@ async fn committed_work_target_covers_prefetch_but_not_more_than_the_queued_work
         let mut queue = recording_queue(RecordingStore::default());
         queue.cached_active_evaluator_count = Some(8);
         queue.ingest(vec![latent_batch_with_weight(1.0); packets], false);
-        assert_eq!(queue.work_hint_target.load(Ordering::Relaxed), expected);
+        assert_eq!(queue.work_hint.target.load(Ordering::Relaxed), expected);
         queue.flush().await.unwrap();
     }
 }
@@ -548,7 +536,7 @@ async fn concurrent_insert_tasks_keep_batch_ids_in_production_order() {
         "second insert commits first"
     );
     tokio::time::timeout(Duration::from_secs(2), async {
-        while *store.work_notifications.lock().unwrap() == 0 {
+        while store.work_hints.lock().unwrap().is_empty() {
             tokio::task::yield_now().await;
         }
     })
@@ -557,15 +545,15 @@ async fn concurrent_insert_tasks_keep_batch_ids_in_production_order() {
     commit_first.notify_one();
     queue.flush().await.expect("queue flush");
     tokio::time::timeout(Duration::from_secs(2), async {
-        while *store.work_notifications.lock().unwrap() < 2 {
+        while store.work_hints.lock().unwrap().len() < 2 {
             tokio::task::yield_now().await;
         }
     })
     .await
     .unwrap();
-    let notifications = *store.work_notifications.lock().unwrap();
+    let notifications = store.work_hints.lock().unwrap().len();
     queue.flush().await.unwrap();
-    assert_eq!(*store.work_notifications.lock().unwrap(), notifications);
+    assert_eq!(store.work_hints.lock().unwrap().len(), notifications);
 
     let recorded = store.recorded_inserts();
     assert_eq!(recorded.len(), 2);

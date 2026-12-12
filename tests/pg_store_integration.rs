@@ -236,7 +236,13 @@ async fn saved_worker_restoration_never_starts_separately_stopped_workers() {
     }
     // C is explicitly stopped before the deployment shuts down.
     store.request_node_shutdown(&names[2]).await.unwrap();
-    assert!(store.node_shutdown_requested(&ids[2]).await.unwrap());
+    assert!(
+        store
+            .node_control_state(&names[2], &ids[2])
+            .await
+            .unwrap()
+            .0
+    );
     // C has acknowledged Stop but is still draining with a live lease.
     assert_eq!(store.save_workers_for_restart().await.unwrap(), 2);
     assert_eq!(store.save_workers_for_restart().await.unwrap(), 0);
@@ -1626,13 +1632,13 @@ async fn sampler_aggregator_desired_and_current_assignments_are_unique_per_run()
         .await
         .expect_err("second current sampler should fail");
     match err {
-        StoreError::InvalidInput(message) => {
+        StoreError::RetryActivation(message) => {
             assert!(
                 message.contains("current sampler_aggregator"),
                 "unexpected error message: {message}"
             );
         }
-        other => panic!("expected invalid input, got {other}"),
+        other => panic!("expected a retry, got {other}"),
     }
 
     store.remove_run(run_id).await.expect("cleanup run");
@@ -2014,9 +2020,10 @@ async fn shutdown_requests_clear_desired_assignments_and_spare_replacement_nodes
         .expect("announce replacement node");
     assert!(
         !store
-            .node_shutdown_requested(&new_uuid)
+            .node_control_state(&replacement, &new_uuid)
             .await
             .expect("consume replacement shutdown request")
+            .0
     );
 
     // Stopping everything reaches every live node and drops all desired roles.
@@ -5602,8 +5609,9 @@ async fn results_are_announced_only_while_the_sampler_waits_or_never_asked() {
                 .is_ok(),
         );
     }
-    // Without a request every result is announced, as older samplers expect.
-    // A lapsed request silences them, and a current one announces them again.
+    // Without a request (none yet, or emptied by crash recovery) every result
+    // is announced. A lapsed request silences them, a current one announces
+    // them again.
     assert_eq!(announced, vec![true, false, true]);
     // The request goes with its run. The listener holds one of two connections.
     drop(sampler);

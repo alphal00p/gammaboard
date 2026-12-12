@@ -822,8 +822,8 @@ pub(crate) async fn node_control_state(
     pool: &PgPool,
     node_name: &str,
     node_uuid: &str,
-) -> Result<(bool, Option<(String, i32)>), sqlx::Error> {
-    let row = sqlx::query_as::<_, (bool, Option<String>, Option<i32>)>(
+) -> Result<Option<(bool, Option<String>, Option<i32>)>, sqlx::Error> {
+    sqlx::query_as(
         r#"
         SELECT uuid = $2 AND shutdown_requested_at IS NOT NULL, desired_role, desired_run_id
         FROM nodes
@@ -833,30 +833,7 @@ pub(crate) async fn node_control_state(
     .bind(node_name)
     .bind(node_uuid)
     .fetch_optional(pool)
-    .await?;
-    Ok(match row {
-        Some((shutdown, Some(role), Some(run_id))) => (shutdown, Some((role, run_id))),
-        Some((shutdown, _, _)) => (shutdown, None),
-        None => (false, None),
-    })
-}
-
-pub(crate) async fn node_shutdown_requested(
-    pool: &PgPool,
-    node_uuid: &str,
-) -> Result<bool, sqlx::Error> {
-    let requested = sqlx::query_scalar(
-        r#"
-        SELECT EXISTS(
-            SELECT 1 FROM nodes WHERE uuid = $1 AND shutdown_requested_at IS NOT NULL
-        )
-        "#,
-    )
-    .bind(node_uuid)
-    .fetch_one(pool)
-    .await?;
-
-    Ok(requested)
+    .await
 }
 
 pub(crate) async fn expire_node_lease(pool: &PgPool, node_uuid: &str) -> Result<(), sqlx::Error> {

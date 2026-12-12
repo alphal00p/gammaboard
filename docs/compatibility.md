@@ -30,33 +30,23 @@ specific to that upgrade; it does not prohibit database migrations for subsequen
 changes. Generate GammaLoop states (format 27, metadata schema 5) with the pinned
 helper; see [state preparation and observable contracts](gammaloop-observables.md).
 
-Migration `202612110001_queue_liveness` is additive within model 22: it applies to an
-existing model-22 database in place. It adds a per-batch reclaim count, drops unused
-queue indexes, and changes the performance and result-submit functions. Upgrade
-the service and every worker together. A worker from before this migration does
-not understand the `relevel` answer from `record_task_performance`, so its
-performance reports stop once a task's series needs coarser bins.
+Migrations `202612110001` to `202612110004` are additive within model 22 and
+apply to an existing model-22 database in place. Upgrade the service and every
+worker together; mixed revisions are not supported.
 
-Migration `202612110002_queue_throughput` is additive and changes no data: it
-indexes `nodes.uuid`, drops the unused `last_seen` index (lease renewals become
-heap-only updates), lowers the `nodes` fillfactor and sets per-table autovacuum
-thresholds for `batches`, `batch_inputs` and `batch_results` and their TOAST
-tables, which vacuum no longer truncates. Workers before and
-after it run against either schema. Work notifications now carry a claim share;
-older evaluators ignore it and claim on every notification, and newer evaluators
-treat the empty payload of an older sampler as a request to claim.
-
-Migrations `202612110003_queue_views` and `202612110004_result_waiters` are
-additive within model 22 and change no data. The first adds `batches.view_node_uuid`
-for ledger views and replaces the all-pending claim index with one for the shared
-section and one for views. The second adds the unlogged `run_result_waiters`
-table and makes the result trigger announce results only while the run's sampler
-has asked for them, or always if it never asked. Current workers need both
-migrations. Older workers run against the new schema: their samplers insert only
-shared batches and get every result announced, and their evaluators may claim
-from any view, which stays correct but no longer uses a matching index. Older
-evaluators do not parse the named views in a notification and claim on every
-notification.
+- `202612110001_queue_liveness` adds a per-batch reclaim count, drops unused
+  queue indexes, and changes the performance and result-submit functions.
+- `202612110002_queue_throughput` indexes `nodes.uuid`, drops the unused
+  `last_seen` index (lease renewals become heap-only updates), lowers the `nodes`
+  fillfactor and sets per-table autovacuum thresholds for `batches`,
+  `batch_inputs` and `batch_results` and their TOAST tables, which vacuum no
+  longer truncates.
+- `202612110003_queue_views` adds `batches.view_node_uuid` for ledger views and
+  replaces the all-pending claim index with one for the shared section and one
+  for views.
+- `202612110004_result_waiters` adds the unlogged `run_result_waiters` table.
+  The result trigger announces results only while the run's sampler has asked
+  for them, and on every result for a run without a request.
 
 Current evaluators require the descriptor-based selected-output API; the old
 `eval_batch`/`eval` methods, fixed `output` cards and observable binary-v1 codec

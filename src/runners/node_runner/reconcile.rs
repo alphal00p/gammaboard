@@ -391,7 +391,8 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
         // its campaign placement while the scheduler reassigns the slot. Own the
         // run's unique sampler slot before recovery or activation writes
         // anything, so the loser cannot roll back, re-checkpoint or fail the
-        // run of the winner. It waits for the slot instead of exiting.
+        // run of the winner. It waits for the slot instead of exiting. `start`
+        // claims again, which fails if the slot was lost during the build.
         let worker = ActiveWorker::new(
             self.store.clone(),
             self.node_name.clone(),
@@ -399,13 +400,7 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
             target.role,
             target.run_id,
         );
-        worker
-            .mark_active_with_log()
-            .await
-            .map_err(|err| match err {
-                StoreError::InvalidInput(message) => StoreError::retry_activation(message),
-                other => other,
-            })?;
+        worker.mark_active_with_log().await?;
         let built = self.build_claimed_sampler_runner(target).await;
         if !matches!(built, Ok(Some(_))) {
             worker.mark_inactive_with_log().await;
@@ -440,25 +435,16 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
             .with_traffic(traffic)
             .listen_for_results(target.run_id)
             .await?;
-        let worker = ActiveWorker::new(
-            self.store.clone(),
-            self.node_name.clone(),
-            self.node_uuid.clone(),
-            target.role,
-            target.run_id,
-        );
+        let run_id = target.run_id;
 
-        let Some(mut task) = self
-            .load_active_sampler_task(&role_store, worker.run_id)
-            .await?
-        else {
+        let Some(mut task) = self.load_active_sampler_task(&role_store, run_id).await? else {
             return Ok(None);
         };
 
         role_store.select_database_task(task.id);
-        crate::runners::activity::context(worker.run_id, task.id);
+        crate::runners::activity::context(run_id, task.id);
         crate::runners::activity::set("initializing runtime");
-        let latest_snapshot = role_store.load_sampler_checkpoint(worker.run_id).await?;
+        let latest_snapshot = role_store.load_sampler_checkpoint(run_id).await?;
         let initial_batch_size_hint = latest_snapshot
             .as_ref()
             .filter(|snapshot| snapshot.task_id != task.id)
@@ -476,14 +462,14 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
             .cloned();
 
         let (evaluator_config, sampler_initialization, batch_transforms) = self
-            .resolve_effective_sampler_context_with_store(&role_store, worker.run_id, &task)
+            .resolve_effective_sampler_context_with_store(&role_store, run_id, &task)
             .await?;
         let evaluator_domain = evaluator_config.resolve_domain().map_err(|err| {
             StoreError::store(format!("failed to resolve evaluator domain: {err}"))
         })?;
         if evaluator_domain != spec.domain {
             self.fail_task_activation_and_pause_run(
-                worker.run_id,
+                run_id,
                 task.id,
                 &format!(
                     "task evaluator domain {:?} does not match run domain {:?}",
@@ -495,11 +481,11 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
             return Ok(None);
         }
         let base_stage_snapshot = role_store
-            .load_latest_stage_snapshot_before_sequence(worker.run_id, task.sequence_nr)
+            .load_latest_stage_snapshot_before_sequence(run_id, task.sequence_nr)
             .await?;
         let accumulator_source_snapshot = resolve_task_source_snapshot(
             &role_store,
-            worker.run_id,
+            run_id,
             &task,
             task.task.sample_accumulator_source(),
         )
@@ -515,7 +501,7 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
             Err(err) => {
                 let reason = format!("failed to resolve evaluator metadata: {err}");
                 self.fail_task_activation_and_pause_run(
-                    worker.run_id,
+                    run_id,
                     task.id,
                     &reason,
                     "task activation failed during evaluator metadata resolution",
@@ -525,7 +511,7 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
             }
         };
         role_store
-            .record_evaluator_metadata(worker.run_id, &evaluator_metadata)
+            .record_evaluator_metadata(run_id, &evaluator_metadata)
             .await?;
 
         let sampler_config = sampler_initialization.config().clone();
@@ -539,7 +525,7 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
             Err(err) => {
                 let reason = format!("failed to build sampler: {err}");
                 self.fail_task_activation_and_pause_run(
-                    worker.run_id,
+                    run_id,
                     task.id,
                     &reason,
                     "task activation failed during sampler build",
@@ -553,7 +539,7 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
             diagnostic_accumulator_config.or(task.task.new_accumulator_config().store_err()?);
 
         let observable_state = Self::resolve_observable_state_for_sampler_task(
-            worker.run_id,
+            run_id,
             task.id,
             restored_snapshot.as_ref(),
             accumulator_source_snapshot.as_ref(),
@@ -569,7 +555,7 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
         );
         if let Some(checkpoint) = &restored_snapshot {
             role_store
-                .restore_sampler_checkpoint(worker.run_id, checkpoint)
+                .restore_sampler_checkpoint(run_id, checkpoint)
                 .await?;
             task = role_store
                 .load_run_task(task.id)
@@ -577,7 +563,7 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
                 .ok_or_else(|| StoreError::store("task disappeared during recovery"))?;
         }
         let run_progress = role_store
-            .load_run_sample_progress(worker.run_id)
+            .load_run_sample_progress(run_id)
             .await?
             .unwrap_or_default();
 
@@ -606,7 +592,7 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
         if let Some(checkpoint) = &restored_snapshot {
             role_store
                 .record_checkpoint_status(
-                    worker.run_id,
+                    run_id,
                     &serde_json::json!({
                         "state":"restored", "restored_at":chrono::Utc::now(),
                         "restored_task_id":task.id, "restored_samples":checkpoint.completed_samples,
@@ -619,7 +605,7 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
 
         let mut runner = SamplerAggregatorRunner::new(
             role_store,
-            worker.run_id,
+            run_id,
             self.node_name.clone(),
             self.node_uuid.clone(),
             task,

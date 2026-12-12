@@ -36,7 +36,7 @@ type SchemaCache = std::sync::Arc<
 /// knows it) and id. A task that lacks one asks for it, so a stale entry costs a
 /// round trip, not correctness.
 type RegisteredSchemas =
-    std::sync::Arc<std::sync::Mutex<std::collections::HashSet<(Option<i64>, String)>>>;
+    std::sync::Arc<std::sync::Mutex<crate::stores::queries::RegisteredSchemas>>;
 
 #[derive(Clone)]
 pub struct PgStore {
@@ -266,9 +266,10 @@ fn map_insert_error(error: sqlx::Error) -> StoreError {
 pub(crate) fn map_sqlx(err: sqlx::Error) -> StoreError {
     if let sqlx::Error::Database(db_err) = &err {
         if db_err.code().as_deref() == Some("23505") {
+            // The holder may be about to stop; whoever wants the slot waits.
             if db_err.constraint() == Some("idx_nodes_current_sampler_run") {
-                return StoreError::invalid_input(
-                    "run already has a current sampler_aggregator node; clear the existing current sampler before starting another node",
+                return StoreError::retry_activation(
+                    "run already has a current sampler_aggregator node",
                 );
             }
             if db_err.constraint() == Some("run_tasks_name_unique") {
@@ -728,28 +729,19 @@ impl ControlPlaneStore for PgStore {
             .map_err(map_sqlx)
     }
 
-    async fn node_shutdown_requested(&self, node_uuid: &str) -> Result<bool, StoreError> {
-        queries::node_shutdown_requested(&self.pool, node_uuid)
-            .await
-            .map_err(map_sqlx)
-    }
-
     async fn node_control_state(
         &self,
         node_name: &str,
         node_uuid: &str,
     ) -> Result<(bool, Option<AssignmentTarget>), StoreError> {
-        let (shutdown, desired) = queries::node_control_state(&self.pool, node_name, node_uuid)
-            .await
-            .map_err(map_sqlx)?;
-        let desired = desired
-            .map(|(role, run_id)| {
-                Ok::<_, StoreError>(AssignmentTarget {
-                    role: role.parse().map_err(store_err)?,
-                    run_id,
-                })
-            })
-            .transpose()?;
+        let Some((shutdown, role, run_id)) =
+            queries::node_control_state(&self.pool, node_name, node_uuid)
+                .await
+                .map_err(map_sqlx)?
+        else {
+            return Ok((false, None));
+        };
+        let desired = decode_node_assignment(role, run_id, "invalid node assignment row")?;
         Ok((shutdown, desired))
     }
 

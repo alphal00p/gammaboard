@@ -49,7 +49,6 @@ pub(crate) struct RecordingStore {
     pub(crate) completed_ids: Arc<Mutex<Vec<i64>>>,
     pub(crate) cleanup_sizes: Arc<Mutex<std::collections::VecDeque<u64>>>,
     pub(crate) queue_count_errors: Arc<Mutex<std::collections::VecDeque<StoreError>>>,
-    pub(crate) work_notifications: Arc<Mutex<usize>>,
     pub(crate) work_hints: Arc<Mutex<Vec<crate::core::WorkHint>>>,
     pub(crate) result_waits: Arc<Mutex<Vec<std::time::Duration>>>,
     pub(crate) tasks: Arc<Vec<RunTask>>,
@@ -101,7 +100,6 @@ impl WorkQueueStore for RecordingStore {
         _run_id: i32,
         hint: crate::core::WorkHint,
     ) -> Result<(), StoreError> {
-        *self.work_notifications.lock().unwrap() += 1;
         self.work_hints.lock().unwrap().push(hint);
         Ok(())
     }
@@ -645,7 +643,11 @@ impl ControlPlaneStore for RecordingStore {
         unreachable!("unused in test")
     }
 
-    async fn node_shutdown_requested(&self, _node_uuid: &str) -> Result<bool, StoreError> {
+    async fn node_control_state(
+        &self,
+        _node_name: &str,
+        _node_uuid: &str,
+    ) -> Result<(bool, Option<AssignmentTarget>), StoreError> {
         unreachable!("unused in test")
     }
 

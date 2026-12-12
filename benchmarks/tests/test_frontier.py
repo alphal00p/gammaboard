@@ -129,7 +129,7 @@ class FrontierTests(unittest.TestCase):
         self.assertEqual(load, dict(start=[10.0, 11.0, 12.0], end=[20.0, 21.0, 22.0]))
         self.assertIn("24s", calls[0])
 
-    def test_summary_and_report_show_window_load_and_read_older_results(self):
+    def test_summary_and_report_show_window_load_only_where_read(self):
         from benchmarks import frontier_plots
 
         def row(rate, load=None):
@@ -158,9 +158,6 @@ class FrontierTests(unittest.TestCase):
         )
         self.assertEqual(frontier_plots.load_text(new["frontier"][0]["window_load_1m"]), "300–420")
         self.assertIn("load average across these windows: 300–420", f.markdown(new))
-        # Saved summaries from before the field existed still render.
-        legacy = dict(frontier=[{k: v for k, v in old["frontier"][0].items() if k != "window_load_1m"}])
-        self.assertNotIn("load average", f.markdown(legacy))
 
         for rows, expected in [([row(1e6)], "—"), ([row(1e6, (5.0, 7.0))], "5–7")]:
             with self.subTest(expected=expected), tempfile.TemporaryDirectory() as tmp:

@@ -248,8 +248,8 @@ impl WorkHint {
             .collect()
     }
 
-    /// Anything unrecognised, including the empty payload of older samplers,
-    /// asks every evaluator to claim.
+    /// The empty payload of a full share, and anything unrecognised, asks
+    /// every evaluator to claim.
     pub fn from_payload(payload: &str) -> Self {
         let mut parts = payload.split(';');
         let Some(claim_share) = parts

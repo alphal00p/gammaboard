@@ -118,6 +118,15 @@ const PG_COPY_BINARY_HEADER: &[u8] = b"PGCOPY\n\xff\r\n\0";
 /// batch and its prefetch) plus pending ones assigned to it.
 const VIEW_DEPTH: i64 = 2;
 
+/// A node `n` that may hold a ledger view of run `run`: a live evaluator of the
+/// run that is not shutting down. Views go to these nodes and stay with them.
+fn view_holder(run: &str) -> String {
+    format!(
+        "n.active_run_id = {run} AND n.active_role = 'evaluator'
+         AND n.lease_expires_at > now() AND n.shutdown_requested_at IS NULL"
+    )
+}
+
 fn encode_batch_inputs_copy_binary(
     batch_ids: &[i64],
     batches: &[crate::core::EvaluationBatch],
@@ -199,7 +208,9 @@ pub(crate) async fn insert_batches(
     // Guided packets (no prefetch) always do: their tail must go to whoever is
     // free. Concurrent inserts may both count a slot as free; that only makes a
     // view one batch deeper until the owner or aging takes it.
-    let views: Vec<Option<String>> = sqlx::query_scalar(
+    // `held` reads claimed rows and pending view rows separately, so neither
+    // part visits the shared backlog.
+    let views: Vec<Option<String>> = sqlx::query_scalar(&format!(
         r#"
         WITH input AS (
             SELECT i.id, i.batch_size,
@@ -208,20 +219,21 @@ pub(crate) async fn insert_batches(
             FROM unnest($4::bigint[], $5::integer[], $6::boolean[])
                 WITH ORDINALITY AS i(id, batch_size, viewable, ord)
         ), held AS (
-            SELECT CASE WHEN b.status = 'claimed' THEN b.claimed_by_node_uuid
-                        ELSE b.view_node_uuid END AS uuid,
-                   count(*) AS batches
-            FROM batches b
-            WHERE b.run_id = $1 AND b.status IN ('pending', 'claimed')
-              AND (b.status = 'claimed' OR b.view_node_uuid IS NOT NULL)
-            GROUP BY 1
+            SELECT h.uuid, count(*) AS batches
+            FROM (
+                SELECT b.claimed_by_node_uuid AS uuid FROM batches b
+                WHERE b.run_id = $1 AND b.status = 'claimed'
+                UNION ALL
+                SELECT b.view_node_uuid FROM batches b
+                WHERE b.run_id = $1 AND b.status = 'pending' AND b.view_node_uuid IS NOT NULL
+            ) h
+            GROUP BY h.uuid
         ), slots AS (
             SELECT n.uuid, row_number() OVER (ORDER BY s.depth, random()) AS slot
             FROM nodes n
             LEFT JOIN held h ON h.uuid = n.uuid
             CROSS JOIN LATERAL generate_series(COALESCE(h.batches, 0) + 1, $7) AS s(depth)
-            WHERE n.active_run_id = $1 AND n.active_role = 'evaluator'
-              AND n.lease_expires_at > now() AND n.shutdown_requested_at IS NULL
+            WHERE {holder}
               AND (SELECT count(*) FROM input WHERE slot IS NOT NULL) > 0
         )
         INSERT INTO batches (
@@ -231,7 +243,8 @@ pub(crate) async fn insert_batches(
         FROM input i LEFT JOIN slots s ON s.slot = i.slot
         RETURNING view_node_uuid
         "#,
-    )
+        holder = view_holder("$1"),
+    ))
     .bind(run_id)
     .bind(task_id)
     .bind(requires_training_values)
@@ -389,7 +402,9 @@ pub(crate) async fn claim_batch<'e>(
                 ),
                 claimed_by_node_uuid = $1,
                 claimed_at = now(),
-                claim_token = $3
+                claim_token = $3,
+                -- Only pending batches have a view, so no requeue restores one.
+                view_node_uuid = NULL
             FROM next_batch n
             WHERE b.id = n.id
               -- A claim lost in a database crash only returns its batch to the
@@ -431,34 +446,33 @@ pub(crate) async fn release_claimed_batches_for_worker(
     run_id: i32,
     node_uuid: &str,
 ) -> Result<u64, sqlx::Error> {
-    let result = sqlx::query(
+    // Its unclaimed view goes back to the shared section with its claims. The
+    // two updates touch disjoint rows: claimed ones and pending view ones.
+    let released: i64 = sqlx::query_scalar(
         r#"
-        UPDATE batches
-        SET status = 'pending',
-            claimed_by_node_name = NULL,
-            claimed_by_node_uuid = NULL,
-            claim_token = NULL,
-            claimed_at = NULL,
-            view_node_uuid = NULL
-        WHERE run_id = $1
-          AND status = 'claimed'
-          AND claimed_by_node_uuid = $2
+        WITH released AS (
+            UPDATE batches
+            SET status = 'pending',
+                claimed_by_node_name = NULL,
+                claimed_by_node_uuid = NULL,
+                claim_token = NULL,
+                claimed_at = NULL
+            WHERE run_id = $1
+              AND status = 'claimed'
+              AND claimed_by_node_uuid = $2
+            RETURNING 1
+        ), unviewed AS (
+            UPDATE batches SET view_node_uuid = NULL
+            WHERE run_id = $1 AND status = 'pending' AND view_node_uuid = $2
+        )
+        SELECT count(*) FROM released
         "#,
     )
     .bind(run_id)
     .bind(node_uuid)
-    .execute(traffic::write(pool))
+    .fetch_one(traffic::write(pool))
     .await?;
-    // Its unclaimed view goes back to the shared section with it.
-    sqlx::query(
-        "UPDATE batches SET view_node_uuid = NULL
-         WHERE run_id = $1 AND status = 'pending' AND view_node_uuid = $2",
-    )
-    .bind(run_id)
-    .bind(node_uuid)
-    .execute(traffic::write(pool))
-    .await?;
-    Ok(result.rows_affected())
+    Ok(released as u64)
 }
 
 /// Whether an earlier attempt of this claim's result was stored. `false`: the
@@ -484,12 +498,23 @@ pub(crate) async fn submitted_before(
     {
         Some(("claimed", _)) => Ok(false),
         Some(("completed", true)) => Ok(true),
-        Some(("completed", false)) => Err(StoreError::store(format!(
-            "completed batch {batch_id} has no result"
-        ))),
-        _ => Err(StoreError::batch_ownership_lost(batch_id, node_uuid)),
+        Some(("completed", false)) => Err(closed_claim(batch_id, node_uuid, true)),
+        _ => Err(closed_claim(batch_id, node_uuid, false)),
     }
 }
+
+/// Why a result cannot be stored for a claim that is no longer open.
+fn closed_claim(batch_id: i64, node_uuid: &str, completed_without_result: bool) -> StoreError {
+    if completed_without_result {
+        StoreError::store(format!("completed batch {batch_id} has no result"))
+    } else {
+        StoreError::batch_ownership_lost(batch_id, node_uuid)
+    }
+}
+
+/// Accumulator schema ids each task (or, before it is known, no task) holds.
+pub(crate) type RegisteredSchemas =
+    std::collections::HashMap<Option<i64>, std::collections::HashSet<String>>;
 
 /// One round trip per result: `submit_batch_result` checks the claim, stores the
 /// result and completes the batch in one statement, committed asynchronously.
@@ -502,7 +527,7 @@ pub(crate) async fn submit_batch_results(
     node_uuid: &str,
     claim_token: &str,
     encoded: EncodedBatchResult,
-    registered: &std::sync::Mutex<std::collections::HashSet<(Option<i64>, String)>>,
+    registered: &std::sync::Mutex<RegisteredSchemas>,
     eval_time_ms: f64,
     known_task: Option<i64>,
 ) -> Result<(), StoreError> {
@@ -515,7 +540,8 @@ pub(crate) async fn submit_batch_results(
         !registered
             .lock()
             .unwrap()
-            .contains(&(known_task, s.id.clone()))
+            .get(&known_task)
+            .is_some_and(|ids| ids.contains(&s.id))
     });
     loop {
         let definition = schema.filter(|_| with_schema);
@@ -550,22 +576,18 @@ pub(crate) async fn submit_batch_results(
         match outcome.as_str() {
             "ok" => {
                 crate::utils::pipeline_trace::event("submitted", 0, batch_id, 0);
-                if let Some(id) = schema_id {
+                if let Some(id) = schema_id.filter(|_| with_schema) {
                     let mut cache = registered.lock().unwrap();
-                    if cache.len() >= 512 {
+                    if cache.values().map(|ids| ids.len()).sum::<usize>() >= 512 {
                         cache.clear();
                     }
-                    cache.insert((known_task, id.to_owned()));
+                    cache.entry(known_task).or_default().insert(id.to_owned());
                 }
                 return Ok(());
             }
             "schema" if !with_schema => with_schema = true,
-            "missing" => {
-                return Err(StoreError::store(format!(
-                    "completed batch {batch_id} has no result"
-                )));
-            }
-            _ => return Err(StoreError::batch_ownership_lost(batch_id, node_uuid)),
+            "missing" => return Err(closed_claim(batch_id, node_uuid, true)),
+            _ => return Err(closed_claim(batch_id, node_uuid, false)),
         }
     }
 }
@@ -595,7 +617,6 @@ fn reclaim_set(cap: &str, reason: &str) -> String {
             claimed_by_node_uuid = NULL,
             claim_token = NULL,
             claimed_at = NULL,
-            view_node_uuid = NULL,
             reclaim_count = b.reclaim_count + 1,
             last_error = CASE WHEN b.reclaim_count + 1 >= {cap}
                 THEN format('claim lost %s times without a result or failure report', b.reclaim_count + 1)
@@ -702,7 +723,7 @@ pub(crate) async fn release_stale_views(
     run_id: i32,
     max_age: std::time::Duration,
 ) -> Result<u64, sqlx::Error> {
-    let result = sqlx::query(
+    let result = sqlx::query(&format!(
         r#"
         UPDATE batches b
         SET view_node_uuid = NULL
@@ -712,17 +733,12 @@ pub(crate) async fn release_stale_views(
           AND (
               b.created_at < now() - make_interval(secs => $2)
               OR NOT EXISTS (
-                  SELECT 1
-                  FROM nodes n
-                  WHERE n.uuid = b.view_node_uuid
-                    AND n.active_run_id = b.run_id
-                    AND n.active_role = 'evaluator'
-                    AND n.lease_expires_at > now()
-                    AND n.shutdown_requested_at IS NULL
+                  SELECT 1 FROM nodes n WHERE n.uuid = b.view_node_uuid AND {holder}
               )
           )
         "#,
-    )
+        holder = view_holder("b.run_id"),
+    ))
     .bind(run_id)
     .bind(max_age.as_secs_f64())
     .execute(traffic::write(pool))
@@ -803,7 +819,7 @@ pub(crate) async fn fail_batch(
         // failure notification after a lost commit acknowledgement.
         sqlx::query(
             "UPDATE batches SET status=$2, retry_count=$3, last_error=$4,
-                     claimed_at=NULL, completed_at=NULL, view_node_uuid=NULL WHERE id=$1",
+                     claimed_at=NULL, completed_at=NULL WHERE id=$1",
         )
         .bind(batch_id)
         .bind(&status)

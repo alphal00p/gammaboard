@@ -35,7 +35,7 @@ pub struct TaskControlLoop<S> {
     node_name: String,
     node_uuid: String,
     /// The leader's next sweep for queues of failed tasks.
-    next_sweep: std::sync::Mutex<tokio::time::Instant>,
+    next_sweep: tokio::time::Instant,
 }
 
 /// Failing a task discards its queue right after committing; only a crash in
@@ -54,18 +54,8 @@ impl<S> TaskControlLoop<S> {
             config,
             node_name,
             node_uuid,
-            next_sweep: std::sync::Mutex::new(tokio::time::Instant::now()),
+            next_sweep: tokio::time::Instant::now(),
         }
-    }
-
-    fn sweep_due(&self) -> bool {
-        let mut next = self.next_sweep.lock().unwrap();
-        let now = tokio::time::Instant::now();
-        if now < *next {
-            return false;
-        }
-        *next = now + FAILED_QUEUE_SWEEP_INTERVAL;
-        true
     }
 }
 
@@ -82,7 +72,7 @@ where
         + Sync
         + 'static,
 {
-    pub async fn run(self, mut shutdown: watch::Receiver<bool>) {
+    pub async fn run(mut self, mut shutdown: watch::Receiver<bool>) {
         loop {
             if *shutdown.borrow() {
                 break;
@@ -112,7 +102,7 @@ where
     }
 
     /// Whether this node leads. Followers poll less often.
-    async fn tick(&self) -> Result<bool, StoreError> {
+    async fn tick(&mut self) -> Result<bool, StoreError> {
         if !self.is_current_leader().await? {
             return Ok(false);
         }
@@ -125,7 +115,9 @@ where
             return Ok(false);
         }
         self.store.maintain_campaign_controls().await?;
-        if self.sweep_due() {
+        let now = tokio::time::Instant::now();
+        if now >= self.next_sweep {
+            self.next_sweep = now + FAILED_QUEUE_SWEEP_INTERVAL;
             let discarded = self.store.discard_failed_task_queues().await?;
             if discarded > 0 {
                 warn!(

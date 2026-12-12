@@ -499,7 +499,7 @@ def choose(rows):
 
 
 def window_load_1m(rows):
-    """1-minute host load at each window's start and end; older rows have none."""
+    """1-minute host load at each window's start and end, if it was read."""
     return [
         [r["window_load_average"]["start"][0], r["window_load_average"]["end"][0]]
         if r.get("window_load_average")
@@ -1048,7 +1048,7 @@ def markdown(summary):
         lines.append(
             f'| {"on" if mode == "training" else "off"} | {delay} | ' + " | ".join(cells) + " |"
         )
-    load = load_range([w for r in rows for w in r.get("window_load_1m", [])])
+    load = load_range([w for r in rows for w in r["window_load_1m"]])
     if load:
         lines += [
             "",

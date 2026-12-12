@@ -160,19 +160,13 @@ pub trait ControlPlaneStore: Send + Sync {
     async fn request_node_shutdown(&self, node_name: &str) -> Result<u64, StoreError>;
     async fn request_all_nodes_shutdown(&self) -> Result<u64, StoreError>;
     async fn request_idle_nodes_shutdown(&self) -> Result<u64, StoreError>;
-    async fn node_shutdown_requested(&self, node_uuid: &str) -> Result<bool, StoreError>;
     /// The node's control poll: whether this registration was asked to shut down,
     /// and the node's desired assignment, in one read.
     async fn node_control_state(
         &self,
         node_name: &str,
         node_uuid: &str,
-    ) -> Result<(bool, Option<AssignmentTarget>), StoreError> {
-        Ok((
-            self.node_shutdown_requested(node_uuid).await?,
-            self.get_desired_assignment(node_name).await?,
-        ))
-    }
+    ) -> Result<(bool, Option<AssignmentTarget>), StoreError>;
     async fn expire_node_lease(&self, node_uuid: &str) -> Result<(), StoreError>;
 
     async fn create_run(

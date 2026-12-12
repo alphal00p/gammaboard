@@ -1,9 +1,9 @@
 # Performance baseline
 
 Reference numbers for the current architecture: database model 22, FeynKit observable
-protocol 5, additive task-performance series, cached campaign reductions and automatic
-training-batch scheduling. Earlier experiments, raw data and superseded designs are in
-git history (up to `07ee365c`).
+protocol 5, additive task-performance series, cached campaign reductions, automatic
+training-batch scheduling and per-evaluator queue views. Earlier experiments, raw data
+and superseded designs are in git history (up to `07ee365c`).
 
 Each number says where it comes from:
 
@@ -14,25 +14,25 @@ Each number says where it comes from:
 
 ## Measured on this build
 
-All numbers below except the image build come from one run of
-`python -m benchmarks baseline` (the commands are in the
-[benchmark guide](benchmarking.md)) on 10 December 2026, on the commit that follows
-`461cc6a6`. Release binaries ran on itphlies, an AMD EPYC 9754 host, restricted to
-physical cores 0–127. The host is shared: other users kept its 1-minute load average
-between 140 and 610, mostly near 300, during the 2.4-hour run, so treat times as
+All numbers below come from one run of `python -m benchmarks baseline` (the commands
+are in the [benchmark guide](benchmarking.md)) on 12 December 2026, on the commit that
+follows `2481b16c`. Release binaries ran on itphlies, an AMD EPYC 9754 host,
+restricted to physical cores 0–127. The host is shared: other users kept its 1-minute
+load average between 183 and 603 during the 2.6-hour run, so treat times as
 indicative; byte counts are the stable numbers. Every role was pinned to its own
 cores, but nothing was reserved. The figures are copied to
-[`benchmarks/2026-12-10/baseline`](benchmarks/2026-12-10/baseline); the run also
-writes PDF versions of them. The image was built on a UBELIX allocation.
+[`benchmarks/2026-12-12/baseline`](benchmarks/2026-12-12/baseline); the run also
+writes PDF versions of them.
 
-The architectural work in this release went into small-batch work, stricter and
-consistent storage, and above all fast feedback to the user. The campaign table shows
-the last: with 1,000 children, every dashboard read after the one-time cache build
-returns within 0.75 s and the controller tick takes about 0.2 s, with 2 or 8 children
-active. The highest-throughput end (amortization with 16 evaluators and large batches,
-throughput past 16 evaluators) came out lower than earlier runs on a quiet host. That
-is plausible after these changes, but it needs confirming on a quiet host before it
-counts as a regression.
+This round went into the work queue: each evaluator process claims from its own view
+of the ledger, work notifications say how many claims they are for, and the sampler
+is told about finished results only while it is waiting for them. The throughput
+table shows the effect: past 16 evaluator processes, throughput now stays at 2.3–3.0
+million samples/s with 128 evaluators in three of the four configurations, where the
+previous baseline fell to 1.1–1.3 million. Campaign reads stay fast: with 1,000
+children, every dashboard read after the one-time cache build returns within 0.6 s
+and the controller tick takes 0.11–0.17 s, with 2 or 8 children active. Amortization
+with 16 evaluators and large batches is the noisiest corner and needs a quiet host.
 
 ### Process API overhead
 
@@ -44,29 +44,28 @@ parentheses.
 
 | Samples per call | Sampler | Sampler + feedback | Evaluator | Evaluator + feedback |
 |---:|---:|---:|---:|---:|
-| 16 | 77 (4.8) | 169 (11) | 137 (8.6) | 132 (8.2) |
-| 64 | 74 (1.2) | 139 (2.2) | 144 (2.2) | 143 (2.2) |
-| 256 | 104 (0.41) | 167 (0.65) | 253 (0.99) | 245 (0.96) |
-| 1,024 | 216 (0.21) | 282 (0.28) | 445 (0.43) | 367 (0.36) |
-| 4,096 | 615 (0.15) | 784 (0.19) | 1,453 (0.35) | 1,384 (0.34) |
-| 16,384 | 2,674 (0.16) | 2,515 (0.15) | 4,768 (0.29) | 4,969 (0.30) |
-| 32,768 | 4,343 (0.13) | 4,752 (0.15) | 8,744 (0.27) | 9,404 (0.29) |
-| 131,072 | 19,912 (0.15) | 22,057 (0.17) | 106,007 (0.81) | 98,703 (0.75) |
+| 16 | 57 (3.6) | 119 (7.4) | 108 (6.7) | 106 (6.6) |
+| 64 | 70 (1.1) | 115 (1.8) | 129 (2.0) | 121 (1.9) |
+| 256 | 66 (0.26) | 101 (0.39) | 162 (0.63) | 173 (0.68) |
+| 1,024 | 116 (0.11) | 164 (0.16) | 327 (0.32) | 337 (0.33) |
+| 4,096 | 472 (0.12) | 537 (0.13) | 896 (0.22) | 1,190 (0.29) |
+| 16,384 | 2,132 (0.13) | 2,524 (0.15) | 3,444 (0.21) | 3,495 (0.21) |
+| 32,768 | 4,616 (0.14) | 4,886 (0.15) | 7,799 (0.24) | 7,874 (0.24) |
+| 131,072 | 19,294 (0.15) | 19,631 (0.15) | 34,045 (0.26) | 42,531 (0.32) |
 
-![Process API overhead per cycle and per sample](benchmarks/2026-12-10/baseline/overhead.png)
+![Process API overhead per cycle and per sample](benchmarks/2026-12-12/baseline/overhead.png)
 
-From about 1,000 samples per call the overhead stays below 0.5 µs per sample. The
-evaluator's 131,072 point is the noisiest: its three repetitions span 0.25–0.9 µs per
-sample.
+From about 1,000 samples per call the overhead stays below 0.35 µs per sample.
 
 ### Database I/O
 
 Workers against a private database with no evaluation cost, so only the database path
-is measured. With 256 samples per batch the sampler moves 0.4–0.8 million samples/s
-and the evaluator 0.3. From 4,096 per batch both sit at 2.4–4.5 million, apart from
-three sampler readings (0.76, 1.60 and 1.63 million) that follow no setting. More
-sampler I/O threads (up to 8) gave no consistent gain on this host. The full table is
-in the run's `summary.md`.
+is measured. With 256 samples per batch the sampler moves 0.56–0.91 million samples/s
+and the evaluator 0.4. From 4,096 per batch the sampler sits at 2.0–4.7 million, apart
+from one reading of 0.84 million (feedback, 2 I/O threads), and the evaluator at
+3.0–4.3 million. More sampler I/O threads (up to 8) gave no consistent gain on this
+host. The sampler's I/O lane was 96–100% busy in every configuration. The full table
+is in the run's `summary.md`.
 
 ### Amortization
 
@@ -80,67 +79,69 @@ kept.
 
 | Evaluators | Feedback | 128 per batch | 2,048 per batch | 32,768 per batch |
 | ---: | --- | ---: | ---: | ---: |
-| 1 | off | 138% (129 to 166) | 12% (12 to 16) | 6.5% (−2.1 to 27) |
-| 1 | on | 196% (138 to 279) | 7.8% (6.5 to 29) | 2.2% (2.2 to 2.3) |
-| 16 | off | 940% (807 to 1,046) | 102% (73 to 105) | 27% (5.5 to 248) |
-| 16 | on | 1,089% (904 to 1,112) | 122% (119 to 218) | 14% (−9.3 to 655) |
+| 1 | off | 98% (90 to 169) | 5.7% (0.4 to 8.2) | 1.6% (1.2 to 2.6) |
+| 1 | on | 116% (104 to 158) | 5.3% (4.2 to 11) | −0.7% (−0.7 to −0.5) |
+| 16 | off | 923% (838 to 940) | 93% (34 to 224) | 51% (12 to 90) |
+| 16 | on | 1,213% (877 to 1,963) | 73% (38 to 106) | 42% (1.0 to 89) |
 
 164 ms of work per batch, so the per-sample cost falls as the batch grows:
 
-| Evaluators | Feedback | 128 per batch (1.25 ms/sample) | 2,048 (78 µs/sample) | 32,768 (5 µs/sample) |
+| Evaluators | Feedback | 128 per batch (1.2 ms/sample) | 2,048 (78 µs/sample) | 32,768 (4.9 µs/sample) |
 | ---: | --- | ---: | ---: | ---: |
-| 1 | off | 2.9% (2.7 to 8.9) | 5.0% (0.0 to 7.5) | 7.3% (4.2 to 27) |
-| 1 | on | 6.7% (2.1 to 11) | 2.1% (0.1 to 6.9) | 4.9% (2.4 to 19) |
-| 16 | off | 1.9% (−0.3 to 2.1) | 1.6% (0.4 to 3.6) | 19% (1.0 to 100) |
-| 16 | on | 2.7% (0.5 to 3.8) | 7.4% (5.0 to 11) | 18% (2.7 to 78) |
+| 1 | off | 1.2% (1.1 to 2.6) | 1.9% (−1.7 to 6.7) | 4.2% (2.2 to 22) |
+| 1 | on | 2.6% (1.0 to 3.5) | 2.7% (1.5 to 7.9) | 3.9% (1.4 to 7.4) |
+| 16 | off | −0.2% (−2.3 to 4.0) | 0.0% (−3.7 to 0.5) | 16% (2.4 to 56) |
+| 16 | on | 0.4% (−3.9 to 3.1) | 1.8% (1.0 to 2.1) | 11% (8.4 to 26) |
 
-![Extra runtime against a direct pipeline](benchmarks/2026-12-10/baseline/amortization.png)
+![Extra runtime against a direct pipeline](benchmarks/2026-12-12/baseline/amortization.png)
 
 What matters is the time per batch. A 128-sample batch at 5 µs/sample is 0.6 ms of
 work, and the round trip through the database costs more than that. Once a batch holds
-about 160 ms of work, the extra runtime drops to 2–7%. The exception is 16 evaluators
-at 5 µs/sample, which still costs 14–27%: that fleet consumes 3.2 million samples/s,
-which is where database I/O tops out on this host (above). Ranges at 32,768 are wide
-because a single repetition on the busy host can be several times slower; the
-large-batch end needs a quiet-host run before it is compared with earlier numbers.
+about 160 ms of work, the extra runtime drops to 1–4% with one evaluator and to within
+±2% with 16 evaluators up to 2,048 samples per batch. The exception is 16 evaluators
+at 5 µs/sample, which still costs 11–16% at 164 ms per batch and 42–51% with 32,768
+samples per batch: that fleet consumes 3.2 million samples/s, which is where database
+I/O tops out on this host (above). Those 16-evaluator, large-batch ranges are wide
+(1–90%) because a single repetition on the busy host can be several times slower;
+that end needs a quiet-host run before it is compared with other numbers.
 
 ### Throughput scaling
 
 Accepted samples per second as the number of evaluator processes grows. The
 evaluators simulate a fixed delay per sample (a sleep, not CPU work) and share 16
-physical cores; the sampler (4 I/O threads) and the database have 4 cores each. Other
-users' work already kept even the least busy of these cores 46–60% busy when the run
-started. Million samples/s, median over 3 repetitions with the range in parentheses.
+physical cores; the sampler (4 I/O threads) and the database have 4 cores each. The
+host's 1-minute load average stayed between 183 and 603 across the measured windows.
+Million samples/s, median over 3 repetitions with the range in parentheses.
 
 | Feedback | Delay | 1 | 4 | 16 | 64 | 128 |
 |:---|---:|---:|---:|---:|---:|---:|
-| off | zero | 1.42 (1.37–1.67) | 2.30 (2.19–2.45) | 3.28 (3.11–3.31) | 2.18 (1.79–2.27) | 1.12 (0.90–1.14) |
-| off | 5 µs | 0.187 (0.178–0.190) | 0.743 (0.725–0.752) | 2.64 (1.92–2.91) | 2.35 (1.43–2.61) | 1.18 (0.70–1.54) |
-| off | 200 µs | 0.0048 | 0.0194 | 0.0791 | 0.311 | 0.618 |
-| on | zero | 0.962 (0.894–1.33) | 1.51 (1.42–2.01) | 2.44 (1.49–2.54) | 1.64 (1.36–2.04) | 1.16 (1.08–1.75) |
-| on | 5 µs | 0.182 (0.172–0.189) | 0.732 (0.727–0.734) | 2.67 (1.88–2.69) | 1.53 (1.38–2.06) | 1.26 (one repetition) |
-| on | 200 µs | 0.0049 | 0.0200 | 0.0794 | 0.316 | 0.627 |
+| off | zero | 1.49 (1.08–1.60) | 2.69 (1.73–2.97) | 4.30 (1.68–5.08) | 4.08 (1.59–4.33) | 3.00 (1.62–3.03) |
+| off | 5 µs | 0.185 (0.182–0.191) | 0.751 (0.729–0.760) | 2.48 (1.46–2.80) | 3.33 (1.71–3.50) | 2.44 (2.28–3.38) |
+| off | 200 µs | 0.0049 | 0.0202 | 0.0796 | 0.319 | 0.632 |
+| on | zero | 1.66 (1.38–1.67) | 2.74 (2.27–2.97) | 3.17 (2.83–3.46) | 2.73 (2.02–2.99) | 1.16 (0.58–3.38) |
+| on | 5 µs | 0.185 (0.174–0.189) | 0.740 (0.736–0.749) | 2.66 (2.50–2.76) | 2.24 (1.99–3.45) | 2.29 (1.43–3.93) |
+| on | 200 µs | 0.0049 | 0.0208 | 0.0783 | 0.320 | 0.619 |
 
-![Accepted throughput against evaluator processes](benchmarks/2026-12-10/baseline/frontier.png)
+![Accepted throughput against evaluator processes](benchmarks/2026-12-12/baseline/frontier.png)
 
 At 200 µs, and at 5 µs up to 4 evaluators, throughput is what the delay allows (the
-dotted lines), so the pipeline keeps up. The ceiling is 2.4–3.3 million samples/s at
-16 evaluators, the same range as the database I/O above. Past 16 processes on 16
-cores it falls, to 1.1–1.3 million at 128. Two of the three repetitions of the
-feedback, 5 µs, 128-evaluator case were rejected because the sampler's accepted count
-and the evaluators' completed count drifted more than 10% apart during the window,
-so that cell rests on one repetition. The ceiling and the fall past 16 processes need
-a quiet-host run to confirm.
+dotted lines), so the pipeline keeps up. The ceiling is 2.7–4.3 million samples/s,
+reached at 16 or 64 evaluators. With 128 processes on 16 cores, three of the four
+configurations keep 2.3–3.0 million. Feedback with zero delay drops to 1.16 million
+there, but its repetitions span 0.58–3.38 million, so that cell says little. Every
+window passed the drift check (the sampler's accepted count and the evaluators'
+completed count stayed within 10% of each other). The ceiling needs a quiet-host run
+to confirm.
 
 ### Worker database traffic
 
-16 synthetic evaluators and 1 sampler at ~436 samples/s; 120 s measured after a 120 s
+16 synthetic evaluators and 1 sampler at ~440 samples/s; 120 s measured after a 120 s
 warmup ([details](../benchmarks/db_traffic/README.md)).
 
 | Role | Wire up / down (KiB/s) | Meter coverage up / down | Largest items |
 | --- | --- | --- | --- |
-| Evaluator, per worker | 6.8 / 3.9 (109 / 63 for all 16) | 77% / 73% | Batch completion ~70 KiB/s up and claims ~47 KiB/s down, all evaluators together; a performance report sends 3.1 kB and gets 117 B back |
-| Sampler | 317 / 85 | 96% / 82% | Histogram publication ~245 KiB/s up; queue window ~77 KiB/s down |
+| Evaluator, per worker | 6.6 / 3.8 (106 / 60 for all 16) | 81% / 77% | Batch completion ~72 KiB/s up and claims ~47 KiB/s down, all evaluators together; a performance report sends 3.1 kB and gets 117 B back |
+| Sampler | 315 / 85 | 96% / 83% | Histogram publication ~243 KiB/s up; queue window ~77 KiB/s down |
 
 The meter counts encoded payloads only. SQL text, protocol framing, leases and control
 polling are not in it, so it undercounts.
@@ -155,25 +156,25 @@ repeats.
 | Resource | Cold (ms) | Unchanged (ms) | After a change (ms) | Response |
 | --- | --- | --- | --- | --- |
 | **2 active** | | | | |
-| Controller tick | 1,175 | 145 | 203 | — |
-| Overview 30 s / 300 s / all | 2,401 / 1,254 / 452 | 579 / 147 / 57 | 89 / 115 / 86 | 6 kB |
-| Diagnostics | 1,200 | 5.4 | 36 | 29 kB |
-| Result and child table | 288 | 251 | 250 | 282 kB |
-| Observables | 9,827 | 103 | 725 | 71 kB |
-| Child catalog | 110 | 126 | 146 | 1.0 MB |
+| Controller tick | 1,169 | 108 | 168 | — |
+| Overview 30 s / 300 s / all | 1,886 / 1,057 / 435 | 71 / 82 / 54 | 81 / 98 / 69 | 6 kB |
+| Diagnostics | 1,141 | 6.8 | 29 | 29 kB |
+| Result and child table | 349 | 211 | 195 | 282 kB |
+| Observables | 10,327 | 94 | 526 | 71 kB |
+| Child catalog | 114 | 97 | 96 | 1.0 MB |
 | **8 active** | | | | |
-| Controller tick | 971 | 153 | 204 | — |
-| Overview 30 s / 300 s / all | 1,604 / 1,142 / 508 | 601 / 290 / 166 | 161 / 203 / 124 | 6 kB |
-| Diagnostics | 1,096 | 10 | 41 | 29 kB |
-| Result and child table | 267 | 285 | 212 | 284 kB |
-| Observables | 11,829 | 106 | 665 | 71 kB |
-| Child catalog | 143 | 147 | 120 | 1.0 MB |
+| Controller tick | 1,216 | 119 | 174 | — |
+| Overview 30 s / 300 s / all | 1,228 / 368 / 140 | 125 / 192 / 112 | 136 / 203 / 116 | 6 kB |
+| Diagnostics | 1,093 | 5.7 | 30 | 29 kB |
+| Result and child table | 256 | 176 | 174 | 284 kB |
+| Observables | 9,972 | 95 | 568 | 71 kB |
+| Child catalog | 120 | 100 | 108 | 1.0 MB |
 
 The controller tick is one `IntegrationCampaignRunner::tick()`: list the children,
 read the cached result view (reducing only dirty children), plan the allocation and
-write the controller output. Going from 2 to 8 active children barely moves the
-unchanged and changed reads. The 30 s overview is still settling over its three
-unchanged repeats. Seeding both fixtures (2,000 children) took 23.6 min.
+write the controller output. Going from 2 to 8 active children barely moves the tick,
+the diagnostics, the tables and the observables; the overview reads grow from
+54–98 ms to 112–203 ms. Seeding both fixtures (2,000 children) took 23.2 min.
 
 ### GammaLoop: native versus process evaluator
 
@@ -184,10 +185,10 @@ had their own cores.
 
 | Stage | Samples | Native (s) | Process (s) | Process / native |
 |---|---:|---:|---:|---:|
-| Training | 75,776 | 21.06 ± 0.80 | 21.88 ± 3.28 | 1.04 |
-| Inference | 120,832 | 30.36 ± 6.07 | 32.27 ± 3.94 | 1.06 |
+| Training | 126,976 | 31.68 ± 1.94 | 29.23 ± 3.51 | 0.92 |
+| Inference | 114,688 | 25.04 ± 2.59 | 25.54 ± 2.00 | 1.02 |
 
-The process path costs 4–6% here, which is inside the repetition spread. In all 6
+The two paths are within the repetition spread of each other (0.92–1.02). In all 6
 native/process pairs (3 repetitions × 2 stages) the integral, the histograms and the
 diagnostic counters came out identical.
 
@@ -198,34 +199,17 @@ The same gg → HHH evaluator without a database: 8,192 samples per configuratio
 
 | Batch | Values: native | Values: process | Ratio | Observables: native | Observables: process | Ratio |
 |---:|---:|---:|---:|---:|---:|---:|
-| 128 | 181.1 | 182.8 | 1.01 | 238.0 | 309.2 | 1.30 |
-| 512 | 168.3 | 172.6 | 1.03 | 305.0 | 202.6 | 0.66 |
-| 1,024 | 170.5 | 176.5 | 1.04 | 212.9 | 190.8 | 0.90 |
+| 128 | 167.1 | 160.9 | 0.96 | 255.8 | 264.0 | 1.03 |
+| 512 | 240.5 | 242.6 | 1.01 | 186.1 | 186.4 | 1.00 |
+| 1,024 | 166.1 | 161.2 | 0.97 | 186.7 | 189.2 | 1.01 |
 
-Values-only transport costs 1–4%. The observable columns swing both ways (0.66–1.30)
-with the host load, so they set no ratio; a quiet machine is needed for that.
+Both payload kinds stay within 4% of native. The 512-sample values row is slower for
+both paths alike, which points at host load rather than transport; a quiet machine is
+needed before these ratios are quoted more precisely.
 
-### Image build
-
-`slurm.py build gammaboard` in a fresh workspace, so every cache was empty: one job on
-UBELIX `epyc2` with 32 CPUs and 128 GB (peak RSS 6.8 GiB). Built from `461cc6a6`.
-
-| Phase | Seconds |
-| --- | --- |
-| Builder base image | 53 |
-| Runtime base image | 37 |
-| Application image (of which `cargo build` 2,706) | 2,740 |
-| Provider smoke image | 11 |
-| Smoke test | 25 |
-| Whole job | 2,878 (48 min) |
-
-The image is 434 MiB. The smoke test generated and loaded a native GammaLoop state, ran
-FORM, started the services, took 32 samples through a sampler and an evaluator, and ran
-an external sampler image.
-
-Not yet measured on this build: the GL638 hybrid link (needs a deployment of this
-release), protocol-5 observable payload sizes, and a 128-evaluator run on separate
-nodes.
+Not yet measured on this build: the image build (carried over below), the GL638
+hybrid link (needs a deployment of this release), protocol-5 observable payload sizes,
+and a 128-evaluator run on separate nodes.
 
 ## Carried over
 
@@ -237,6 +221,7 @@ re-investigating before it is cited as current.
 
 | Topic | Result | Source |
 | --- | --- | --- |
+| Image build | `slurm.py build gammaboard` with every cache empty, one UBELIX `epyc2` job with 32 CPUs and 128 GB (peak RSS 6.8 GiB): 48 min in total, of which `cargo build` 45 min. The image is 434 MiB; its smoke test generated and loaded a native GammaLoop state, ran FORM and took 32 samples through a sampler and an evaluator. | `461cc6a6` |
 | Automatic training scheduling (603 trials) | `auto` cut task time by 14.5% with one slow worker, 9.1% with 5k-window stragglers and 6.7% in the 19-worker straggler case versus `cf423e10`. Summed NLO with full observables and 1k windows: 231.1 s on `36bd97a9`, 64.0 s on `cf423e10`, 61.7 s with `auto`. | [Automatic scheduling](benchmarks/automatic-scheduling-20261205.md), `faf8dc73`; selector unchanged |
 | Campaign reduction cache | 1,000 children, 2 active: changed controller tick 3,962 → 176 ms, unchanged tick 4,329 → 116 ms, Diagnostics 201 → 26 ms; all 105 saved comparisons equal. | [Campaign resources](campaign-incremental-resources.md), `93e39751` |
 | Observable requests | Unchanged large-campaign Observables read 530 → 7.22 ms; a 64 × 1024-bin regular response 10.9 MB → 210 kB. | `e12e44ee` |
