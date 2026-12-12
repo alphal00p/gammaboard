@@ -4,7 +4,6 @@ pub mod contract;
 #[cfg(feature = "symbolica")]
 pub(crate) mod observable_checkpoint;
 #[cfg(feature = "symbolica")]
-pub mod observable_diagnostics;
 #[cfg(feature = "symbolica")]
 pub(crate) mod observable_estimates;
 #[cfg(feature = "symbolica")]

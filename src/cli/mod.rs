@@ -272,7 +272,7 @@ async fn dispatch_async(cli: Cli) -> Result<()> {
                         thread: thread.parse().map_err(anyhow::Error::msg)?,
                         float_environment: mxcsr
                             .as_deref()
-                            .map(gammaboard::utils::float_env::FloatEnvironment::parse)
+                            .map(gammaboard::utils::float_env::FpControl::parse)
                             .transpose()
                             .map_err(anyhow::Error::msg)?,
                     };

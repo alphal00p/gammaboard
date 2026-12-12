@@ -32,7 +32,7 @@ pub use unit::{UnitEvaluatorParams, UnitObservablesParams};
 pub struct BuildReport {
     /// What native code did to the building thread's floating-point control
     /// state. It has already been restored.
-    pub float_environment_change: Option<crate::utils::float_env::FloatEnvironmentChange>,
+    pub float_environment_change: Option<crate::utils::float_env::FpControlChange>,
     /// Compiler-provenance warnings for the evaluator's physics state.
     pub warnings: Vec<String>,
 }
@@ -92,7 +92,7 @@ impl EvaluatorConfig {
     /// Reads metadata only; no library is loaded.
     pub fn state_warnings(
         &self,
-        build_change: Option<&crate::utils::float_env::FloatEnvironmentChange>,
+        build_change: Option<&crate::utils::float_env::FpControlChange>,
     ) -> Vec<String> {
         #[cfg(feature = "gammaloop")]
         if let Self::Gammaloop { params } = self {

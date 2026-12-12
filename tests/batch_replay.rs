@@ -7,11 +7,10 @@
 #![cfg(all(feature = "symbolica", target_arch = "x86_64"))]
 
 use gammaboard::core::{AccumulatorConfig, WorkQueueStore, next_batch_ids};
-use gammaboard::evaluation::observable_diagnostics::MomentLocation;
 use gammaboard::runners::batch_replay::{
     ReplayOptions, ReplayOutcome, ReplayReport, ReplayStage, ReplayThread, replay_batch,
 };
-use gammaboard::utils::float_env::FloatEnvironment;
+use gammaboard::utils::float_env::FpControl;
 use gammaboard::{Batch, LatentBatch, PgStore, Point};
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
@@ -112,8 +111,8 @@ fn assert_build_changed_the_environment(report: &ReplayReport) {
     let trace = &report.float_environment;
     let change = trace.build_change.as_ref().expect("the build sets FTZ/DAZ");
     assert!(change.enables_flush_to_zero(), "{change}");
-    assert_eq!(trace.before_build, Some(FloatEnvironment::IEEE_DEFAULT));
-    assert_eq!(trace.after_build, Some(FloatEnvironment::IEEE_DEFAULT));
+    assert_eq!(trace.before_build, Some(FpControl::IEEE_DEFAULT));
+    assert_eq!(trace.after_build, Some(FpControl::IEEE_DEFAULT));
 }
 
 #[tokio::test]
@@ -139,9 +138,8 @@ async fn replay_reproduces_flush_to_zero_failures_without_writing() {
     assert_build_changed_the_environment(&report);
     assert_eq!(
         report.float_environment.evaluation,
-        Some(FloatEnvironment::IEEE_DEFAULT)
+        Some(FpControl::IEEE_DEFAULT)
     );
-    assert!(report.inconsistencies.is_empty(), "{report:#?}");
     assert!(report.evaluation_validation.as_ref().unwrap().valid);
     assert!(
         report
@@ -173,7 +171,7 @@ async fn replay_reproduces_flush_to_zero_failures_without_writing() {
     // subnormal squares, and DAZ reads N·mean² as zero, so the evaluation
     // thread accepts the result. Submission validates with the IEEE default
     // environment and rejects it, as for batch 7536951070391349762 of run 8.
-    let ftz = FloatEnvironment::parse("0x9fc0").unwrap();
+    let ftz = FpControl::parse("0x9fc0").unwrap();
     let report = replay_batch(
         &url,
         ReplayOptions {
@@ -194,6 +192,11 @@ async fn replay_reproduces_flush_to_zero_failures_without_writing() {
         )),
         "{error}"
     );
+    // FTZ dropped the squares: the raw sum of squares is zero.
+    assert!(
+        error.contains("raw sum of squares 0e0, centered state implies "),
+        "{error}"
+    );
     assert!(
         error.ends_with("; validating thread: gradual underflow"),
         "{error}"
@@ -211,27 +214,9 @@ async fn replay_reproduces_flush_to_zero_failures_without_writing() {
             .any(|w| w.contains("submission validation rejects")),
         "{report:#?}"
     );
-    let bin = &report.inconsistencies[0];
-    assert_eq!(bin.observable, "synthetic_000000");
-    assert_eq!(
-        bin.location,
-        MomentLocation::Bin {
-            index: 1,
-            flow: None
-        }
-    );
-    assert_eq!((bin.entries, bin.samples), (Some(ENTRIES), DRAWS));
-    let mean = DRAW_WEIGHTS.iter().sum::<f64>() * 1e-155 / DRAWS as f64;
-    assert!((bin.mean - mean).abs() <= 1e-3 * mean, "{bin:?}");
-    assert_eq!(bin.failing, "square", "{bin:?}");
-    assert!(
-        bin.raw_square == 0.0 && bin.centered_square > 0.0,
-        "{bin:?}"
-    );
     let json = serde_json::to_value(&report).unwrap();
     assert_eq!(json["outcome"], "invalid");
     assert_eq!(json["float_environment"]["forced"]["mxcsr"], "0x9fc0");
-    assert_eq!(json["inconsistencies"][0]["location"]["kind"], "bin");
 
     // Only GammaLoop evaluators have a state folder, and the batch must exist.
     let error = replay_batch(

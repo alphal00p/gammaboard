@@ -14,7 +14,7 @@
 //! it describes; after the state is saved again it counts as unknown. States
 //! prepared before it existed have no provenance.
 use crate::EngineError;
-use crate::utils::float_env::FloatEnvironmentChange;
+use crate::utils::float_env::FpControlChange;
 use gammaloop_api::state_metadata::{ArtifactKind, StateMetadata, StateMetadataReader};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -212,13 +212,13 @@ pub fn read(state_folder: &Path, current_revision: &str) -> ProvenanceStatus {
 pub fn assess(
     state_folder: &Path,
     status: &ProvenanceStatus,
-    build_change: Option<&FloatEnvironmentChange>,
+    build_change: Option<&FpControlChange>,
 ) -> Option<String> {
     let state = state_folder.display();
     let regenerate = "GammaBoard restores the environment after loading and around every \
         GammaLoop call; regenerate the state with prepare-gammaloop in an image with GCC 13 or \
         newer to drop crtfastmath.o";
-    let observed = |change: Option<&FloatEnvironmentChange>| {
+    let observed = |change: Option<&FpControlChange>| {
         change.map_or_else(String::new, |change| {
             format!("; loading it changed the floating-point environment ({change})")
         })
@@ -534,11 +534,11 @@ mod tests {
 
     #[test]
     fn evaluator_warnings_depend_on_provenance_and_observed_changes() {
-        use crate::utils::float_env::FloatEnvironment;
+        use crate::utils::float_env::FpControl;
         let folder = Path::new("/states/nlo");
-        let change = FloatEnvironmentChange {
-            before: FloatEnvironment::IEEE_DEFAULT,
-            after: FloatEnvironment::from_mxcsr(0x9fc0),
+        let change = FpControlChange {
+            before: FpControl::IEEE_DEFAULT,
+            after: FpControl::from_mxcsr(0x9fc0),
         };
         let old = ProvenanceStatus::Recorded(Box::new(provenance(
             "g++ (Debian 12.2.0-14) 12.2.0",

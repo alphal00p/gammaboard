@@ -284,7 +284,7 @@ impl GammaLoopAccumulatorState {
             let mut receiver = batch.definition.accumulator();
             receiver
                 .merge_delta(&batch.delta)
-                .map_err(|error| batch.rejected(error))?;
+                .map_err(observable_error)?;
             Ok(receiver)
         } else {
             self.bundle
@@ -322,7 +322,7 @@ impl GammaLoopAccumulatorState {
                 .or(restored.as_mut())
                 .unwrap()
                 .prepare_merge_delta(&batch.delta)
-                .map_err(|error| batch.rejected(error))?
+                .map_err(observable_error)?
                 .commit();
             if let Some(receiver) = restored {
                 self.observable_accumulator = Some(receiver);

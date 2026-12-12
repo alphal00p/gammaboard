@@ -21,30 +21,18 @@ pub struct BatchContribution {
 }
 
 impl BatchContribution {
-    /// A rejected delta names the inconsistent histogram entries, with FeynKit's
-    /// message as the cause; see [`super::observable_diagnostics`].
+    /// FeynKit's error for a rejected delta names the histogram entry, the
+    /// failed check, its numbers and the validating thread's environment.
     pub fn validate(&self) -> Result<(), EngineError> {
         self.delta
             .validate(&self.definition)
-            .map_err(|error| self.rejected(error))
-    }
-    /// Entries of the delta that FeynKit's raw-versus-centered checks reject.
-    pub fn inconsistencies(&self) -> Vec<super::observable_diagnostics::MomentInconsistency> {
-        super::observable_diagnostics::diagnose(&self.definition, &self.delta)
-    }
-    /// Maps a FeynKit error about this delta to an engine error that locates it.
-    pub(crate) fn rejected(&self, error: ObservableError) -> EngineError {
-        observable_error(super::observable_diagnostics::diagnose_error(
-            &self.definition,
-            &self.delta,
-            error,
-        ))
+            .map_err(observable_error)
     }
     pub fn snapshot(&self) -> Result<ObservableSnapshotBundle, EngineError> {
         let mut receiver = self.definition.accumulator();
         receiver
             .merge_delta(&self.delta)
-            .map_err(|error| self.rejected(error))?;
+            .map_err(observable_error)?;
         Ok(receiver.snapshot_bundle())
     }
     pub fn merge_into(&self, snapshot: &mut ObservableSnapshotBundle) -> Result<(), EngineError> {
@@ -58,7 +46,7 @@ impl BatchContribution {
         };
         receiver
             .merge_delta(&self.delta)
-            .map_err(|error| self.rejected(error))?;
+            .map_err(observable_error)?;
         *snapshot = receiver.snapshot_bundle();
         Ok(())
     }

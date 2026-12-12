@@ -6,9 +6,6 @@
   also log a warning the first time native code changes it at each call site. The
   warning names the bits that changed (FTZ, DAZ, rounding, exception masks) and
   gives the MXCSR values before and after.
-- When FeynKit rejects observable moments, at evaluation, submission or merge, the
-  error now names the histogram, bin, entry count, mean, and the raw and centered
-  sums that disagree. FeynKit's message follows as the cause.
 - The GammaLoop preparation helper writes `gammaboard.provenance` (schema 1) into the
   state. It records the compiler version, the integrand compile flags, and any
   `crtfastmath.o` in the libraries. Evaluator builds and `gb local run validate` warn

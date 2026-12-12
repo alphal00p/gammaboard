@@ -320,8 +320,9 @@ The report gives:
 
 - `outcome`: `valid`, `invalid` or `failed`.
 - `stage` and `error`: where it failed (`build`, `materialize`, `evaluate` or
-  `validate`) and the message. For rejected observables, the message names the
-  histogram, bin, entry count, mean and both sums.
+  `validate`) and the message. For rejected observables, FeynKit's message names
+  the histogram entry, the failed check, its numbers and whether the validating
+  thread had gradual underflow.
 - The stored batch's status, retry count and last error.
 - `float_environment`: the MXCSR before and after the build, what the build
   changed (GammaBoard restores it), any forced value, and the value during
@@ -330,7 +331,6 @@ The report gives:
   validation on the evaluation thread, and the same validation with the IEEE
   default environment, as at submission. The outcome is `invalid` if either
   rejects the result.
-- `inconsistencies`: each histogram entry whose raw and centered moments disagree.
 - `warnings`: compiler-provenance warnings for the state, and disagreements
   between the two validations.
 

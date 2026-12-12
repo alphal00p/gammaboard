@@ -69,11 +69,11 @@ impl UnitEvaluator {
 
 /// What the `crtfastmath.o` constructor does to the thread loading a library.
 fn emulate_crtfastmath() -> Result<(), EngineError> {
-    use crate::utils::float_env::FloatEnvironment;
+    use crate::utils::float_env::FpControl;
     const FTZ_DAZ: u32 = 0x8040;
-    let current = FloatEnvironment::current()
+    let current = FpControl::current()
         .ok_or_else(|| EngineError::build("unit emulate_fast_math_library requires x86-64"))?;
-    FloatEnvironment::from_mxcsr(current.mxcsr() | FTZ_DAZ)
+    FpControl::from_mxcsr(current.mxcsr() | FTZ_DAZ)
         .apply()
         .map_err(EngineError::build)
 }

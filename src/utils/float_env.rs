@@ -43,7 +43,7 @@ impl CallSite {
     #[cold]
     #[inline(never)]
     #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
-    fn report(&self, change: &FloatEnvironmentChange) {
+    fn report(&self, change: &FpControlChange) {
         if self.reported.swap(true, Ordering::Relaxed) {
             return;
         }
@@ -68,14 +68,14 @@ pub(crate) static GAMMALOOP_CALL: CallSite = CallSite::new("gammaloop call");
 /// Restores the floating-point control state on drop, including during unwinding.
 /// Sticky exception status flags are left as they are.
 #[must_use]
-pub(crate) struct FloatEnvironmentGuard {
+pub(crate) struct FpControlGuard {
     #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     site: &'static CallSite,
     #[cfg(target_arch = "x86_64")]
     saved: u32,
 }
 
-impl FloatEnvironmentGuard {
+impl FpControlGuard {
     pub(crate) fn new(site: &'static CallSite) -> Self {
         Self {
             site,
@@ -85,21 +85,21 @@ impl FloatEnvironmentGuard {
     }
 
     /// Restore now and return what the guarded code changed, if anything.
-    pub(crate) fn finish(self) -> Option<FloatEnvironmentChange> {
+    pub(crate) fn finish(self) -> Option<FpControlChange> {
         let mut guard = std::mem::ManuallyDrop::new(self);
         guard.restore()
     }
 
     #[inline]
-    fn restore(&mut self) -> Option<FloatEnvironmentChange> {
+    fn restore(&mut self) -> Option<FpControlChange> {
         #[cfg(target_arch = "x86_64")]
         {
             let current = mxcsr::read();
             if current & mxcsr::CONTROL != self.saved & mxcsr::CONTROL {
                 mxcsr::write((current & mxcsr::STATUS_FLAGS) | (self.saved & mxcsr::CONTROL));
-                let change = FloatEnvironmentChange {
-                    before: FloatEnvironment::from_mxcsr(self.saved),
-                    after: FloatEnvironment::from_mxcsr(current),
+                let change = FpControlChange {
+                    before: FpControl::from_mxcsr(self.saved),
+                    after: FpControl::from_mxcsr(current),
                 };
                 self.site.report(&change);
                 return Some(change);
@@ -109,7 +109,7 @@ impl FloatEnvironmentGuard {
     }
 }
 
-impl Drop for FloatEnvironmentGuard {
+impl Drop for FpControlGuard {
     fn drop(&mut self) {
         self.restore();
     }
@@ -118,7 +118,7 @@ impl Drop for FloatEnvironmentGuard {
 /// Run native code, then restore the caller's floating-point control state.
 #[cfg(test)]
 pub(crate) fn preserve<T>(site: &'static CallSite, action: impl FnOnce() -> T) -> T {
-    let _guard = FloatEnvironmentGuard::new(site);
+    let _guard = FpControlGuard::new(site);
     action()
 }
 
@@ -127,8 +127,8 @@ pub(crate) fn preserve<T>(site: &'static CallSite, action: impl FnOnce() -> T) -
 pub(crate) fn observe<T>(
     site: &'static CallSite,
     action: impl FnOnce() -> T,
-) -> (T, Option<FloatEnvironmentChange>) {
-    let guard = FloatEnvironmentGuard::new(site);
+) -> (T, Option<FpControlChange>) {
+    let guard = FpControlGuard::new(site);
     let value = action();
     (value, guard.finish())
 }
@@ -136,7 +136,7 @@ pub(crate) fn observe<T>(
 /// The x86-64 MXCSR control state (bits 6-15): DAZ, exception masks, rounding
 /// mode and FTZ. Sticky exception status flags are not part of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FloatEnvironment {
+pub struct FpControl {
     control: u32,
 }
 
@@ -170,7 +170,7 @@ const EXCEPTIONS: [(u32, &str); 6] = [
     (1 << 12, "precision"),
 ];
 
-impl FloatEnvironment {
+impl FpControl {
     const FLUSH_TO_ZERO: u32 = 1 << 15;
     const DENORMALS_ARE_ZERO: u32 = 1 << 6;
     const ROUNDING: u32 = 0b11 << 13;
@@ -276,7 +276,7 @@ fn on_off(value: bool) -> &'static str {
     if value { "on" } else { "off" }
 }
 
-impl fmt::Display for FloatEnvironment {
+impl fmt::Display for FpControl {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
@@ -290,10 +290,10 @@ impl fmt::Display for FloatEnvironment {
     }
 }
 
-impl Serialize for FloatEnvironment {
+impl Serialize for FpControl {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let mut state = serializer.serialize_struct("FloatEnvironment", 6)?;
+        let mut state = serializer.serialize_struct("FpControl", 6)?;
         state.serialize_field("mxcsr", &format!("{:#06x}", self.control))?;
         state.serialize_field("flush_to_zero", &self.flush_to_zero())?;
         state.serialize_field("denormals_are_zero", &self.denormals_are_zero())?;
@@ -306,12 +306,12 @@ impl Serialize for FloatEnvironment {
 
 /// A control-state change made by native code, as seen by a guard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FloatEnvironmentChange {
-    pub before: FloatEnvironment,
-    pub after: FloatEnvironment,
+pub struct FpControlChange {
+    pub before: FpControl,
+    pub after: FpControl,
 }
 
-impl FloatEnvironmentChange {
+impl FpControlChange {
     /// FTZ or DAZ was switched on: subnormal results or inputs become zero.
     pub fn enables_flush_to_zero(&self) -> bool {
         (self.after.flush_to_zero() && !self.before.flush_to_zero())
@@ -319,7 +319,7 @@ impl FloatEnvironmentChange {
     }
 }
 
-impl fmt::Display for FloatEnvironmentChange {
+impl fmt::Display for FpControlChange {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let (before, after) = (self.before, self.after);
         let mut parts = Vec::new();
@@ -361,10 +361,10 @@ impl fmt::Display for FloatEnvironmentChange {
     }
 }
 
-impl Serialize for FloatEnvironmentChange {
+impl Serialize for FpControlChange {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let mut state = serializer.serialize_struct("FloatEnvironmentChange", 3)?;
+        let mut state = serializer.serialize_struct("FpControlChange", 3)?;
         state.serialize_field("before", &self.before)?;
         state.serialize_field("after", &self.after)?;
         state.serialize_field("summary", &self.to_string())?;
@@ -414,7 +414,7 @@ pub(crate) mod mxcsr {
 
 #[cfg(all(test, target_arch = "x86_64"))]
 pub(crate) mod tests {
-    use super::{CallSite, FloatEnvironment, FloatEnvironmentChange, mxcsr, observe, preserve};
+    use super::{CallSite, FpControl, FpControlChange, mxcsr, observe, preserve};
     use std::sync::{Arc, Mutex};
 
     const FAST_MATH: u32 = mxcsr::FLUSH_TO_ZERO | mxcsr::DENORMALS_ARE_ZERO;
@@ -519,7 +519,7 @@ pub(crate) mod tests {
             let ((), change) = observe(&TEST_SITE, load_fast_math_library);
             let change = change.expect("FTZ/DAZ change");
             assert!(change.enables_flush_to_zero());
-            assert_eq!(change.before, FloatEnvironment::IEEE_DEFAULT);
+            assert_eq!(change.before, FpControl::IEEE_DEFAULT);
             assert_eq!(change.after.mxcsr(), 0x9fc0);
             assert_eq!(
                 change.to_string(),
@@ -527,9 +527,9 @@ pub(crate) mod tests {
             );
             assert_eq!(mxcsr::read() & FAST_MATH, 0);
         });
-        let change = FloatEnvironmentChange {
-            before: FloatEnvironment::IEEE_DEFAULT,
-            after: FloatEnvironment::from_mxcsr(0x7d80 | 0x3f),
+        let change = FpControlChange {
+            before: FpControl::IEEE_DEFAULT,
+            after: FpControl::from_mxcsr(0x7d80 | 0x3f),
         };
         assert!(!change.enables_flush_to_zero());
         assert_eq!(
@@ -570,18 +570,15 @@ pub(crate) mod tests {
 
     #[test]
     fn control_values_parse_and_apply() {
-        assert_eq!(FloatEnvironment::parse("0x9fc0").unwrap().mxcsr(), 0x9fc0);
-        assert_eq!(FloatEnvironment::parse("9FE0").unwrap().mxcsr(), 0x9fc0);
-        assert!(FloatEnvironment::parse("0x10000").is_err());
-        assert!(FloatEnvironment::parse("ftz").is_err());
+        assert_eq!(FpControl::parse("0x9fc0").unwrap().mxcsr(), 0x9fc0);
+        assert_eq!(FpControl::parse("9FE0").unwrap().mxcsr(), 0x9fc0);
+        assert!(FpControl::parse("0x10000").is_err());
+        assert!(FpControl::parse("ftz").is_err());
         on_default_thread(|| {
-            FloatEnvironment::parse("0x9fc0").unwrap().apply().unwrap();
+            FpControl::parse("0x9fc0").unwrap().apply().unwrap();
             assert_eq!(mxcsr::read() & FAST_MATH, FAST_MATH);
-            FloatEnvironment::IEEE_DEFAULT.apply().unwrap();
-            assert_eq!(
-                FloatEnvironment::current(),
-                Some(FloatEnvironment::IEEE_DEFAULT)
-            );
+            FpControl::IEEE_DEFAULT.apply().unwrap();
+            assert_eq!(FpControl::current(), Some(FpControl::IEEE_DEFAULT));
         });
     }
 

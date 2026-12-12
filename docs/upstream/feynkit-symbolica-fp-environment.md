@@ -1,9 +1,37 @@
 # Floating-point environment: proposals for FeynKit and Symbolica
 
-Status: draft, not sent upstream. Line numbers refer to FeynKit
+Status: sent upstream; answered in GammaLoop `323cf460c33a8e15bbb1e69fd3f3608477e43488`
+(PR #412), which GammaBoard now pins. Line numbers below refer to FeynKit
 (`crates/feynkit-observables` in the GammaLoop repository) at
 `bedb753f596671ef2398985e8128b0eb2d0655f6`, and Symbolica at
-`8eb7c3729d6abefc916decc1bdf0c06536f8af80`.
+`8eb7c3729d6abefc916decc1bdf0c06536f8af80`, as when the proposals were written.
+
+## Outcome
+
+Implemented in `323cf460c3`:
+
+- **Proposal 1.** Finite moment mismatches return
+  `ObservableError::InconsistentMoments(Box<MomentMismatch>)`. The error names the
+  histogram, the location (bin, flow bin, total, aggregate, dyadic node or bin pair),
+  the check, the sample and entry counts, the mean, the co-moment, the actual and
+  expected values and the tolerance. `InvalidMoments` remains for structural failures
+  only: non-finite or negative values and shape mismatches.
+- **Proposal 2, option 1.** `MomentMismatch::float_environment` holds
+  `FloatEnvironment::current()` of the validating thread, from the two probes above.
+- `ObservableError` and the new types are `#[non_exhaustive]`, and the documentation
+  states that moments must be accumulated with gradual underflow.
+
+Declined or out of scope:
+
+- A wider FTZ tolerance or an opt-in: FeynKit keeps rejecting, as recommended below.
+- Proposal 2, option 2: detecting FTZ/DAZ where the data is accumulated.
+- The Symbolica MXCSR save/restore. GammaLoop's development environment builds with
+  GCC 15 or later, which no longer links `crtfastmath.o` into shared objects.
+  Evaluators compiled with GCC before 13 still need GammaBoard's own guard
+  (`src/utils/float_env.rs`).
+
+GammaBoard therefore reports FeynKit's error unchanged and no longer repeats the
+moment checks itself to locate a failure.
 
 ## Summary
 

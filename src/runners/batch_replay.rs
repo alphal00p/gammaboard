@@ -12,7 +12,7 @@ use crate::core::{
 use crate::evaluation::{Batch, BatchResult, EvalBatchOptions, Evaluator, EvaluatorBatch};
 use crate::runners::stage_context::{SamplerInitialization, resolve_stage_context};
 use crate::utils::domain::Domain;
-use crate::utils::float_env::{FloatEnvironment, FloatEnvironmentChange};
+use crate::utils::float_env::{FpControl, FpControlChange};
 use anyhow::{Context, bail};
 use serde::Serialize;
 use sqlx::postgres::PgPoolOptions;
@@ -55,7 +55,7 @@ pub struct ReplayOptions {
     pub thread: ReplayThread,
     /// Load this MXCSR control state on the evaluation thread before evaluating,
     /// e.g. `0x9fc0` to evaluate under FTZ/DAZ like a pre-guard worker.
-    pub float_environment: Option<FloatEnvironment>,
+    pub float_environment: Option<FpControl>,
 }
 
 /// The stored batch row, as it was before the replay.
@@ -95,19 +95,19 @@ pub enum ReplayStage {
 
 /// MXCSR control states during the replay. `None` on architectures without MXCSR.
 #[derive(Debug, Clone, Default, Serialize)]
-pub struct FloatEnvironmentTrace {
+pub struct FpControlTrace {
     /// The build thread before building.
-    pub before_build: Option<FloatEnvironment>,
+    pub before_build: Option<FpControl>,
     /// What native code changed while building; it has been restored.
-    pub build_change: Option<FloatEnvironmentChange>,
+    pub build_change: Option<FpControlChange>,
     /// The build thread after building: what a worker evaluates with.
-    pub after_build: Option<FloatEnvironment>,
+    pub after_build: Option<FpControl>,
     /// The state requested with `--mxcsr`.
-    pub forced: Option<FloatEnvironment>,
+    pub forced: Option<FpControl>,
     /// The evaluation thread immediately before evaluating.
-    pub evaluation: Option<FloatEnvironment>,
+    pub evaluation: Option<FpControl>,
     /// The evaluation thread after evaluating and validating.
-    pub after_evaluation: Option<FloatEnvironment>,
+    pub after_evaluation: Option<FpControl>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -139,7 +139,7 @@ pub struct ReplayReport {
     pub stage: Option<ReplayStage>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    pub float_environment: FloatEnvironmentTrace,
+    pub float_environment: FpControlTrace,
     /// The worker's validation of the result, on the evaluation thread.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub evaluation_validation: Option<ValidationOutcome>,
@@ -147,10 +147,6 @@ pub struct ReplayReport {
     /// The outcome is `invalid` if either rejects the result.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_environment_validation: Option<ValidationOutcome>,
-    /// Observable entries whose raw and centered moments disagree.
-    #[cfg(feature = "symbolica")]
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub inconsistencies: Vec<crate::evaluation::observable_diagnostics::MomentInconsistency>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -296,8 +292,8 @@ async fn load(pool: &sqlx::PgPool, options: &ReplayOptions) -> anyhow::Result<Re
 /// What happened on the evaluation thread.
 #[derive(Default)]
 struct Evaluation {
-    evaluation: Option<FloatEnvironment>,
-    after_evaluation: Option<FloatEnvironment>,
+    evaluation: Option<FpControl>,
+    after_evaluation: Option<FpControl>,
     failure: Option<(ReplayStage, String)>,
     result: Option<(BatchResult, usize)>,
     validation: Option<Result<(), EngineError>>,
@@ -319,14 +315,12 @@ fn execute(inputs: ReplayInputs, options: &ReplayOptions) -> ReplayReport {
         outcome: ReplayOutcome::Failed,
         stage: None,
         error: None,
-        float_environment: FloatEnvironmentTrace {
+        float_environment: FpControlTrace {
             forced: options.float_environment,
             ..Default::default()
         },
         evaluation_validation: None,
         default_environment_validation: None,
-        #[cfg(feature = "symbolica")]
-        inconsistencies: Vec::new(),
         warnings: Vec::new(),
         eval_time_ms: None,
     };
@@ -334,9 +328,9 @@ fn execute(inputs: ReplayInputs, options: &ReplayOptions) -> ReplayReport {
     let forced = options.float_environment;
     let thread = options.thread;
     let built = on_thread("replay-build", || {
-        let before = FloatEnvironment::current();
+        let before = FpControl::current();
         let (evaluator, build) = inputs.evaluator_config.build_with_report();
-        let after = FloatEnvironment::current();
+        let after = FpControl::current();
         let built = match evaluator {
             Err(err) => Built::Failed(err.to_string()),
             Ok(mut evaluator) if thread == ReplayThread::Build => {
@@ -382,7 +376,7 @@ fn execute(inputs: ReplayInputs, options: &ReplayOptions) -> ReplayReport {
     report.eval_time_ms = evaluation.eval_time_ms;
     if forced.is_none()
         && let Some(environment) = evaluation.evaluation
-        && environment != FloatEnvironment::IEEE_DEFAULT
+        && environment != FpControl::IEEE_DEFAULT
     {
         report.warnings.push(format!(
             "the evaluation thread ran with {environment}, not the IEEE default"
@@ -397,27 +391,15 @@ fn execute(inputs: ReplayInputs, options: &ReplayOptions) -> ReplayReport {
         return report;
     };
     report.evaluation_validation = evaluation.validation.map(ValidationOutcome::from);
-    // Validation and diagnosis read subnormal values, which DAZ treats as zero.
-    // Repeat both as submission does, with the IEEE default environment.
+    // Validation reads subnormal values, which DAZ treats as zero. Repeat it as
+    // submission does, with the IEEE default environment.
     let requires_training_values = inputs.stored.requires_training_values;
     let checked = on_thread("replay-validate", || {
-        let _ = FloatEnvironment::IEEE_DEFAULT.apply();
-        let validation =
-            ValidationOutcome::from(result.validate_for_batch(samples, requires_training_values));
-        #[cfg(feature = "symbolica")]
-        let found = inconsistencies(&result);
-        #[cfg(not(feature = "symbolica"))]
-        let found = ();
-        (validation, found)
+        let _ = FpControl::IEEE_DEFAULT.apply();
+        ValidationOutcome::from(result.validate_for_batch(samples, requires_training_values))
     });
     match checked {
-        Ok((validation, _found)) => {
-            report.default_environment_validation = Some(validation);
-            #[cfg(feature = "symbolica")]
-            {
-                report.inconsistencies = _found;
-            }
-        }
+        Ok(validation) => report.default_environment_validation = Some(validation),
         Err(err) => report.warnings.push(err),
     }
     let thread = report.evaluation_validation.clone();
@@ -453,7 +435,7 @@ fn execute(inputs: ReplayInputs, options: &ReplayOptions) -> ReplayReport {
 fn evaluate(
     evaluator: &mut dyn Evaluator,
     inputs: &ReplayInputs,
-    forced: Option<FloatEnvironment>,
+    forced: Option<FpControl>,
 ) -> Evaluation {
     let mut evaluation = Evaluation::default();
     if let Some(environment) = forced
@@ -462,13 +444,13 @@ fn evaluate(
         evaluation.failure = Some((ReplayStage::Evaluate, err));
         return evaluation;
     }
-    evaluation.evaluation = FloatEnvironment::current();
+    evaluation.evaluation = FpControl::current();
     let materialized = guarded(|| materialize(inputs));
     let (batch, labels) = match materialized {
         Ok(materialized) => materialized,
         Err(err) => {
             evaluation.failure = Some((ReplayStage::Materialize, err));
-            evaluation.after_evaluation = FloatEnvironment::current();
+            evaluation.after_evaluation = FpControl::current();
             return evaluation;
         }
     };
@@ -493,7 +475,7 @@ fn evaluate(
         }
         Err(err) => evaluation.failure = Some((ReplayStage::Evaluate, err)),
     }
-    evaluation.after_evaluation = FloatEnvironment::current();
+    evaluation.after_evaluation = FpControl::current();
     evaluation
 }
 
@@ -527,26 +509,6 @@ fn materialize(inputs: &ReplayInputs) -> Result<(Batch, Option<Vec<usize>>), Eng
         ))
     })?;
     Ok((batch, labels))
-}
-
-#[cfg(feature = "symbolica")]
-fn inconsistencies(
-    result: &BatchResult,
-) -> Vec<crate::evaluation::observable_diagnostics::MomentInconsistency> {
-    use crate::evaluation::AccumulatorState;
-    match &result.accumulator {
-        AccumulatorState::Gammaloop(state) => state
-            .observable_batch
-            .iter()
-            .flat_map(|batch| batch.inconsistencies())
-            .collect(),
-        AccumulatorState::Stratified(state) => state
-            .histogram_batches
-            .iter()
-            .flat_map(|batch| batch.inconsistencies())
-            .collect(),
-        _ => Vec::new(),
-    }
 }
 
 fn guarded<T>(action: impl FnOnce() -> Result<T, EngineError>) -> Result<T, String> {
