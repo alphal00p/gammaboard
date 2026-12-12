@@ -72,8 +72,12 @@
 - The Python observables demo publishes FeynKit's flow-bin geometry (underflow ends at
   `x_min`, overflow starts at `x_max`); the host rejected its edgeless flow bins. The
   Python batch validator now reports wrong flow-bin geometry before the host does.
-- Pin GammaLoop/FeynKit to `bedb753f59` (observable protocol 5, metadata schema 5,
-  independent aggregates 3; state format 27 unchanged).
+- Pin GammaLoop/FeynKit to `323cf460c3` (observable protocol 5, metadata schema 5,
+  independent aggregates 3; state format 27 unchanged). FeynKit reports inconsistent
+  moments as `InconsistentMoments`, which names the histogram, the location (bin,
+  flow, total, dyadic node or bin pair), the failed check, the counts and both sums,
+  and the validating thread's floating-point environment. `InvalidMoments` remains
+  for structural failures only.
 - **Upgrade:** database model 22 is a fresh single-schema deployment; result bundles use
   format 5. Earlier observable snapshots, accumulators, checkpoints, campaign baselines and
   result bundles are not read. Recreate databases and runs from their cards. The schema

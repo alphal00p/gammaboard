@@ -190,12 +190,12 @@ async fn replay_reproduces_flush_to_zero_failures_without_writing() {
     let error = report.error.as_deref().unwrap();
     assert!(
         error.starts_with(&format!(
-            "evaluation error: observables: histogram 'synthetic_000000' bin 1 ({ENTRIES} entries in {DRAWS} samples, mean "
+            "evaluation error: observables: inconsistent histogram moments: histogram 'synthetic_000000' bin 1 ({ENTRIES} entries in {DRAWS} samples, mean "
         )),
         "{error}"
     );
     assert!(
-        error.ends_with("; caused by: non-finite or inconsistent histogram moments"),
+        error.ends_with("; validating thread: gradual underflow"),
         "{error}"
     );
     assert!(

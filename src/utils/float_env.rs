@@ -639,20 +639,24 @@ pub(crate) mod tests {
 
         #[test]
         fn flush_to_zero_moments_fail_validation_on_default_threads() {
+            use crate::evaluation::observables::{MomentCheck, MomentLocation, ObservableError};
             let contribution = flushed_contribution();
-            let error = on_default_thread(|| contribution.validate()).unwrap_err();
-            let message = error.to_string();
-            // The original FeynKit message remains as the cause, after the diagnosis.
-            assert!(
-                message.starts_with("evaluation error: observables: histogram 'h' bin 1 "),
-                "{message}"
-            );
-            assert!(
-                message.ends_with("; caused by: non-finite or inconsistent histogram moments"),
-                "{message}"
-            );
-            assert!(message.contains("3 entries in 5 samples"), "{message}");
-            assert!(message.contains("raw sum of squares"), "{message}");
+            let error = on_default_thread(|| contribution.delta.validate(&contribution.definition))
+                .unwrap_err();
+            let ObservableError::InconsistentMoments(mismatch) = &error else {
+                panic!("{error}");
+            };
+            assert_eq!(mismatch.histogram.as_deref(), Some("h"));
+            assert_eq!(mismatch.location, MomentLocation::Bin(1));
+            assert_eq!(mismatch.check, MomentCheck::Square);
+            assert_eq!((mismatch.entries, mismatch.samples), (Some(3), 5));
+            // Flushed while accumulating, rejected under the IEEE default environment.
+            assert!(mismatch.float_environment.has_gradual_underflow());
+            // The engine error keeps FeynKit's whole message.
+            let message = on_default_thread(|| contribution.validate())
+                .unwrap_err()
+                .to_string();
+            assert!(message.ends_with(&error.to_string()), "{message}");
         }
 
         #[test]

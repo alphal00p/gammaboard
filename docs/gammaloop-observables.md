@@ -1,6 +1,6 @@
 # GammaLoop metadata and FeynKit observables
 
-GammaBoard pins GammaLoop and FeynKit to `bedb753f596671ef2398985e8128b0eb2d0655f6`.
+GammaBoard pins GammaLoop and FeynKit to `323cf460c33a8e15bbb1e69fd3f3608477e43488`.
 FeynKit observables belong to the `symbolica` feature, also enabled by `gammaloop`.
 The base service and standalone management client remain independent of them.
 
