@@ -381,14 +381,10 @@ The public queue result accessor is a thin wrapper around the normal error-safe 
 
 ## 13. What the performance evidence establishes
 
-The [automatic-scheduling comparison](benchmarks/automatic-scheduling-20261205.md)
-is the latest fixed-work evaluation of the packet policy. It compares frozen main,
-preceding-performance and automatic-selector builds using summed-function-map NLO
-replays, gg → HHH, Symbolica and synthetic controls. Inference and declared training
-windows are measured separately. Fixed inputs isolate the protocol; they do not
-measure adaptive neural-model or Havana optimization quality.
+The fixed-work comparison behind `training_scheduling = "auto"` (5 December) is
+in git history up to `b7d368c5`. It compared frozen builds of that time, so its
+timing ratios do not describe the current build.
 
-Results include regressions, longer controls and variability on the shared host.
 A timing ratio from one study cannot be attributed entirely to scheduling or
 combined with another study's ratio: baselines, integrands and host costs differ.
 Process-evaluator transport and process-sampler training are also distinct paths.

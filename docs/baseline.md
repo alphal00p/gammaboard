@@ -207,7 +207,7 @@ Both payload kinds stay within 4% of native. The 512-sample values row is slower
 both paths alike, which points at host load rather than transport; a quiet machine is
 needed before these ratios are quoted more precisely.
 
-Not yet measured on this build: the image build (carried over below), the GL638
+Not yet measured on this build: the image build, the GL638
 hybrid link (needs a deployment of this release), protocol-5 observable payload sizes,
 and a 128-evaluator run on separate nodes.
 
@@ -221,13 +221,6 @@ re-investigating before it is cited as current.
 
 | Topic | Result | Source |
 | --- | --- | --- |
-| Image build | `slurm.py build gammaboard` with every cache empty, one UBELIX `epyc2` job with 32 CPUs and 128 GB (peak RSS 6.8 GiB): 48 min in total, of which `cargo build` 45 min. The image is 434 MiB; its smoke test generated and loaded a native GammaLoop state, ran FORM and took 32 samples through a sampler and an evaluator. | `461cc6a6` |
-| Automatic training scheduling (603 trials) | `auto` cut task time by 14.5% with one slow worker, 9.1% with 5k-window stragglers and 6.7% in the 19-worker straggler case versus `cf423e10`. Summed NLO with full observables and 1k windows: 231.1 s on `36bd97a9`, 64.0 s on `cf423e10`, 61.7 s with `auto`. | [Automatic scheduling](benchmarks/automatic-scheduling-20261205.md), `faf8dc73`; selector unchanged |
-| Campaign reduction cache | 1,000 children, 2 active: changed controller tick 3,962 → 176 ms, unchanged tick 4,329 → 116 ms, Diagnostics 201 → 26 ms; all 105 saved comparisons equal. | [Campaign resources](campaign-incremental-resources.md), `93e39751` |
-| Observable requests | Unchanged large-campaign Observables read 530 → 7.22 ms; a 64 × 1024-bin regular response 10.9 MB → 210 kB. | `e12e44ee` |
-| Observable transport, protocol 3 (centered moments kept in protocol 5) | Queue payload per batch: large sparse 309 → 1,193 kB, dense 68 → 125 kB versus protocol 1. Evaluate + reduce: large 27.9 → 81.5 ms, dense 177 → 960 ms. Cold 2-child campaign read 12.2 s (5.3 s after a change); unchanged reads return 347 B. | `07ee365c` (protocol-3 run) |
-| GammaLoop metadata-only loading | LO ~125 → 8 ms, gg→hhh 125 → 2.6 ms, NLO (GL02) 2.37 s → 9.3 ms per first lookup; 0.5–2 ms when repeated in one process. | `07ee365c` |
-| SummedFunctionMap evaluator | NLO task time 4.23× faster with vector-only output, 3.45× with full observables. | `9300922d` |
 | Generation size | 131,072 or 262,144 samples per generation instead of 2,097,152: +11.5% / +10.4% throughput with feedback, +5.1% / +6.0% without (16 cores, ~5 µs/sample). Basis of the 262,144 default. | `a2fe46a` |
 | Hybrid scale | 128 UBELIX evaluators + 6 local samplers: 7,342 samples/s, 90.5% evaluator compute wall time. | `8d53b8dc`, model 8 |
 

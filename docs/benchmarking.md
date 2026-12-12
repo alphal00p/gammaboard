@@ -63,9 +63,9 @@ shorthand for `python3 -m benchmarks`.
 
 | Question | Entry point | Recorded comparison |
 | --- | --- | --- |
-| Training barriers, uniform/guided scheduling and transport costs | [Consolidated synthetic/physics suite](../benchmarks/synthetic/README.md#consolidated-fixed-work-comparison) | [Automatic scheduling](benchmarks/automatic-scheduling-20261205.md) |
+| Training barriers, uniform/guided scheduling and transport costs | [Consolidated synthetic/physics suite](../benchmarks/synthetic/README.md#consolidated-fixed-work-comparison) | None kept; the 5 December study is in git history up to `b7d368c5` |
 | Native/process evaluator correctness without a database | [Synthetic evaluator kit](../benchmarks/synthetic/README.md#check-without-a-database) | Tests run in CI |
-| GammaLoop metadata, FeynKit observables and result pipelines, two builds side by side | [Paired GammaLoop pipeline suite](../benchmarks/hepkit/README.md) | [Baseline](baseline.md) (protocol-3 figures, carried over) |
+| GammaLoop metadata, FeynKit observables and result pipelines, two builds side by side | [Paired GammaLoop pipeline suite](../benchmarks/hepkit/README.md) | None kept; the protocol-3 figures are in git history up to `b7d368c5` |
 
 [The baseline](baseline.md) separates numbers measured on the current build from
 ones carried over from earlier commits. Recorded numbers are tied to their

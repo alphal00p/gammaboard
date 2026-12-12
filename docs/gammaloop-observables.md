@@ -67,10 +67,8 @@ does not work, because the revision would not match.
 
 When FeynKit rejects moments, its `InconsistentMoments` error names the histogram
 entry, the failed check and its numbers, and whether the validating thread had
-gradual underflow. GammaBoard reports that message unchanged. The
-[proposals for FeynKit and Symbolica](upstream/feynkit-symbolica-fp-environment.md)
-record what upstream implemented and what it declined; Symbolica does not restore
-MXCSR, so the guard above stays.
+gradual underflow. GammaBoard reports that message unchanged. Symbolica does not
+restore MXCSR after loading a library, so the guard above stays.
 
 The metadata schema is 5. Observable definitions, samples, deltas
 and statistics checkpoints carry FeynKit protocol 5; independently normalized
