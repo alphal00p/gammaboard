@@ -95,7 +95,10 @@
   format 5. Earlier observable snapshots, accumulators, checkpoints, campaign baselines and
   result bundles are not read. Recreate databases and runs from their cards. The schema
   is one baseline migration; the result type, plot-history revision and shared-plot
-  columns are part of their tables.
+  columns are part of their tables. The queue changes of this release (reclaim counts,
+  ledger views, result waiters, the single-statement submit, index and autovacuum
+  settings) are folded into it, so a database created by an earlier build of model 22
+  fails the migration checksum and must be recreated too.
 - **Removed spellings** (no aliases remain):
   - `gb run resume` → `gb run start`; `gb worker launch-request` → `gb worker requests`;
     `gb run results --output` → `gb run export --kind results --output`;

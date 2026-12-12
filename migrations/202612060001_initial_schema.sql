@@ -233,14 +233,20 @@ BEGIN
     RETURN NEW;
 END $$;
 
+-- Every NOTIFY takes the database-wide notify commit lock and, in PostgreSQL
+-- 16/17, signals every listening backend. Results are announced only while the
+-- run's sampler is registered in run_result_waiters, or always for a run that
+-- never registered.
 CREATE FUNCTION public.notify_completed_batches() RETURNS trigger
     LANGUAGE plpgsql
     AS $$
-DECLARE run_id INTEGER;
 BEGIN
-    FOR run_id IN SELECT DISTINCT b.run_id FROM inserted_results r JOIN batches b ON b.id=r.batch_id LOOP
-        PERFORM pg_notify('gammaboard_results_' || run_id, '');
-    END LOOP;
+    PERFORM pg_notify('gammaboard_results_' || r.run_id, '')
+    FROM (
+        SELECT DISTINCT b.run_id FROM inserted_results i JOIN batches b ON b.id = i.batch_id
+    ) r
+    LEFT JOIN run_result_waiters w ON w.run_id = r.run_id
+    WHERE w.waiting_until IS NULL OR w.waiting_until > clock_timestamp();
     RETURN NULL;
 END;
 $$;
@@ -332,7 +338,13 @@ CREATE TABLE public.batches (
     completed_at timestamp with time zone,
     created_at timestamp with time zone DEFAULT now(),
     retry_count integer DEFAULT 0,
-    last_error text
+    last_error text,
+    -- Lost claims (an evaluator's lease lapsed), counted apart from failed
+    -- evaluations (retry_count); the batch fails at max_batch_reclaims.
+    reclaim_count integer DEFAULT 0 NOT NULL,
+    -- Ledger view: the one live evaluator a pending batch is assigned to, or
+    -- NULL for the shared section. A claim clears it.
+    view_node_uuid text
 );
 
 CREATE SEQUENCE public.batches_id_seq
@@ -959,25 +971,22 @@ CREATE INDEX task_performance_workers_campaign ON public.task_performance_worker
 
 CREATE UNIQUE INDEX gammaboard_pending_export_path ON public.gammaboard_run_exports USING btree (path) WHERE (NOT completed);
 
-CREATE INDEX idx_batch_results_completed_at ON public.batch_results USING btree (completed_at);
-
 CREATE UNIQUE INDEX idx_batches_claim_token ON public.batches USING btree (claim_token) WHERE (claim_token IS NOT NULL);
 
 CREATE INDEX idx_batches_claimed ON public.batches USING btree (claimed_at) WHERE (status = 'claimed'::text);
 
-CREATE INDEX idx_batches_completed ON public.batches USING btree (run_id, completed_at) WHERE (status = 'completed'::text);
-
 CREATE INDEX idx_batches_completed_run_id ON public.batches USING btree (run_id, id) WHERE (status = 'completed'::text);
 
-CREATE INDEX idx_batches_pending_run_created ON public.batches USING btree (run_id, created_at, id) WHERE (status = 'pending'::text);
+-- Claim order within the shared section and within each ledger view. An
+-- evaluator claims the older of the heads of its own view and of the shared
+-- section, so idle evaluators do not race for the head of one queue.
+CREATE INDEX idx_batches_pending_shared ON public.batches USING btree (run_id, created_at, id) WHERE ((status = 'pending'::text) AND (view_node_uuid IS NULL));
+
+CREATE INDEX idx_batches_pending_view ON public.batches USING btree (run_id, view_node_uuid, created_at, id) WHERE ((status = 'pending'::text) AND (view_node_uuid IS NOT NULL));
 
 CREATE INDEX idx_batches_queue_read ON public.batches USING btree (run_id, task_id, status, id) INCLUDE (batch_size);
 
-CREATE INDEX idx_batches_run_id_id ON public.batches USING btree (run_id, id);
-
 CREATE INDEX idx_batches_status_runid ON public.batches USING btree (run_id, status) WHERE (status = ANY (ARRAY['pending'::text, 'claimed'::text]));
-
-CREATE INDEX idx_batches_task_created ON public.batches USING btree (task_id, created_at);
 
 CREATE INDEX idx_batches_task_id_id ON public.batches USING btree (task_id, id);
 
@@ -993,9 +1002,11 @@ CREATE UNIQUE INDEX idx_nodes_current_sampler_run ON public.nodes USING btree (a
 
 CREATE INDEX idx_nodes_desired_sampler_run ON public.nodes USING btree (desired_run_id) WHERE (desired_role = 'sampler_aggregator'::text);
 
-CREATE INDEX idx_nodes_last_seen ON public.nodes USING btree (last_seen DESC);
-
 CREATE INDEX idx_nodes_pool_run ON public.nodes USING btree (pool_run_id);
+
+-- Claims, shutdown polls and activity writes find a node by uuid. uuid is empty
+-- before registration, so the index is not unique.
+CREATE INDEX idx_nodes_uuid ON public.nodes USING btree (uuid);
 
 CREATE INDEX idx_persisted_observable_snapshots_created ON public.persisted_observable_snapshots USING btree (created_at);
 
@@ -1051,7 +1062,9 @@ CREATE TRIGGER campaign_resource_task_insert AFTER INSERT OR DELETE ON public.ru
 
 CREATE TRIGGER campaign_resource_task_update AFTER UPDATE OF task, state, measurement_output, nr_completed_samples, cpu_seconds, performance_generation ON public.run_tasks FOR EACH ROW EXECUTE FUNCTION public.campaign_resource_task_change();
 
-CREATE TRIGGER nodes_account_cpu_time BEFORE UPDATE OF lease_expires_at, active_run_id, active_role, capabilities, cpu_time_accounted_at ON public.nodes FOR EACH ROW EXECUTE FUNCTION public.account_node_cpu_time();
+-- Lease renewal does not fire CPU accounting, so it never waits for a lock on
+-- the active run_tasks row; workers account separately.
+CREATE TRIGGER nodes_account_cpu_time BEFORE UPDATE OF active_run_id, active_role, capabilities, cpu_time_accounted_at ON public.nodes FOR EACH ROW EXECUTE FUNCTION public.account_node_cpu_time();
 
 CREATE TRIGGER nodes_build_guard BEFORE INSERT OR UPDATE OF uuid, lease_expires_at ON public.nodes FOR EACH ROW EXECUTE FUNCTION public.enforce_worker_build();
 
@@ -1192,9 +1205,6 @@ ALTER TABLE ONLY public.task_performance_workers
 
 ALTER TABLE ONLY public.task_performance_workers
     ADD CONSTRAINT task_performance_workers_task_id_fkey FOREIGN KEY (task_id) REFERENCES public.run_tasks(id) ON DELETE CASCADE;
-
-ALTER TABLE ONLY public.task_worker_cpu_time
-    ADD CONSTRAINT task_worker_cpu_time_task_id_fkey FOREIGN KEY (task_id) REFERENCES public.run_tasks(id) ON DELETE CASCADE;
 
 INSERT INTO public.gammaboard_compatibility(singleton, model_version) VALUES (true, 22);
 INSERT INTO public.gammaboard_instance_control(singleton) VALUES (true);
@@ -1510,17 +1520,26 @@ CREATE TABLE campaign_performance_recent (LIKE task_performance_bins INCLUDING A
 -- `traffic` {from, v} (a null `from` means the previous report's time) and
 -- `point` (whole-report observations). A publisher whose previous report is
 -- not the stored one receives it (`stale`) and recomputes.
+--
+-- Publishers of a task share its advisory lock and only add to its rows. The
+-- rows every publisher of the task touches (the current bins and the series)
+-- come last, so each is held only until an asynchronous commit. Changing the
+-- series' structure needs the lock exclusively: the publisher is answered
+-- `relevel`, calls relevel_task_performance and sends the same report again.
 CREATE FUNCTION record_task_performance(p_run integer, p_role text, p_worker text, p jsonb, p_at timestamptz)
 RETURNS jsonb LANGUAGE plpgsql AS $$
 DECLARE
     _task bigint := (p->>'task')::bigint;
     _m jsonb := p->'metrics';
     _now timestamptz; _now_ms bigint; _last_ms bigint;
-    _s record; _w record;
+    _s task_performance_series; _w record;
     _a bigint; _ta bigint; _seconds double precision;
     _iv double precision[]; _tv double precision[]; _pv double precision[]; _total double precision[];
-    _first bigint; _level integer; _width bigint; _report jsonb; _c campaign_performance_series;
+    _first bigint; _width bigint; _report jsonb; _c campaign_performance_series;
 BEGIN
+    -- Telemetry describes the run and is not replayed. Waiting for the WAL
+    -- flush here would only extend how long the shared rows stay locked.
+    PERFORM set_config('synchronous_commit','off',true);
     PERFORM pg_advisory_xact_lock_shared(_task # x'4742504500000000'::bigint);
     IF NOT EXISTS(SELECT 1 FROM run_tasks WHERE id=_task AND run_id=p_run AND performance_generation=(_m->>'task_generation')::bigint) THEN
         RETURN '{"status":"generation"}';
@@ -1537,9 +1556,13 @@ BEGIN
     END IF;
     _last_ms := floor(extract(epoch FROM _w.last_at)*1000)::bigint;
     IF _last_ms>=_now_ms THEN RETURN '{"status":"rejected"}'; END IF;
-    -- Serialises this task's publications for the few statements below.
-    INSERT INTO task_performance_series AS s0 (task_id,run_id,first_ms,last_ms) VALUES(_task,p_run,_now_ms,_now_ms)
-        ON CONFLICT(task_id) DO UPDATE SET revision=s0.revision+1 RETURNING * INTO _s;
+    -- Level, fold state and ownership only change under the exclusive lock.
+    SELECT * INTO _s FROM task_performance_series WHERE task_id=_task;
+    IF NOT FOUND THEN
+        INSERT INTO task_performance_series (task_id,run_id,first_ms,last_ms) VALUES(_task,p_run,_now_ms,_now_ms)
+            ON CONFLICT(task_id) DO NOTHING;
+        SELECT * INTO _s FROM task_performance_series WHERE task_id=_task;
+    END IF;
     IF jsonb_typeof(p->'interval')='object' THEN
         _a := COALESCE((p#>>'{interval,from}')::bigint,_last_ms);
         IF _a<_now_ms THEN
@@ -1564,59 +1587,14 @@ BEGIN
     END IF;
     _total := COALESCE(perf_add(perf_add(_iv,_tv),_pv),'{}');
     _first := LEAST(_s.first_ms,_a,_ta,_now_ms);
-    _level := GREATEST(_s.level,perf_level(_first,_now_ms));
-    IF _level>_s.level THEN
-        _width := 2000::bigint<<_level;
-        INSERT INTO task_performance_bins(task_id,role,start_ms,from_ms,to_ms,v)
-            SELECT b.task_id,b.role,b.start_ms-b.start_ms%_width,min(b.from_ms),max(b.to_ms),perf_sum(b.v ORDER BY b.start_ms)
-            FROM task_performance_bins b WHERE b.task_id=_task GROUP BY 1,2,3
-            ON CONFLICT(task_id,role,start_ms) DO UPDATE SET from_ms=excluded.from_ms,to_ms=excluded.to_ms,v=excluded.v;
-        DELETE FROM task_performance_bins WHERE task_id=_task AND start_ms%_width<>0;
-    END IF;
-    _width := 2000::bigint<<_level;
-    UPDATE task_performance_series SET first_ms=_first,last_ms=GREATEST(last_ms,_now_ms),level=_level WHERE task_id=_task;
-    -- Bins in key order, so concurrent publishers of one task never deadlock.
-    INSERT INTO task_performance_recent AS b0 (task_id,role,start_ms,from_ms,to_ms,v)
-        SELECT _task,p_role,x.start_ms,min(x.from_ms),max(x.to_ms),perf_sum(x.v) FROM (
-            SELECT * FROM perf_split(_a,_now_ms,_iv,2000,_now_ms-300000)
-            UNION ALL SELECT * FROM perf_split(_ta,_now_ms,_tv,2000,_now_ms-300000)
-            UNION ALL SELECT (_now_ms-1)-(_now_ms-1)%2000,_now_ms-1,_now_ms,_pv WHERE _pv IS NOT NULL
-        ) x GROUP BY x.start_ms ORDER BY x.start_ms
-        ON CONFLICT(task_id,role,start_ms) DO UPDATE SET from_ms=LEAST(b0.from_ms,excluded.from_ms),to_ms=GREATEST(b0.to_ms,excluded.to_ms),v=perf_add(b0.v,excluded.v);
-    DELETE FROM task_performance_recent WHERE task_id=_task AND start_ms<_now_ms-302000;
-    INSERT INTO task_performance_bins AS b0 (task_id,role,start_ms,from_ms,to_ms,v)
-        SELECT _task,p_role,x.start_ms,min(x.from_ms),max(x.to_ms),perf_sum(x.v) FROM (
-            SELECT * FROM perf_split(_a,_now_ms,_iv,_width,NULL)
-            UNION ALL SELECT * FROM perf_split(_ta,_now_ms,_tv,_width,NULL)
-            UNION ALL SELECT (_now_ms-1)-(_now_ms-1)%_width,_now_ms-1,_now_ms,_pv WHERE _pv IS NOT NULL
-        ) x GROUP BY x.start_ms ORDER BY x.start_ms
-        ON CONFLICT(task_id,role,start_ms) DO UPDATE SET from_ms=LEAST(b0.from_ms,excluded.from_ms),to_ms=GREATEST(b0.to_ms,excluded.to_ms),v=perf_add(b0.v,excluded.v);
-    IF _s.folded THEN
-        -- A late report of a folded child (a final flush after completion)
-        -- adds the same parts to the frozen campaign series.
-        _c := campaign_performance_extend(_s.campaign_task_id,_level,_first,_now_ms);
-        _width := 2000::bigint<<_c.level;
-        INSERT INTO campaign_performance_recent AS b0 (task_id,role,start_ms,from_ms,to_ms,v)
-            SELECT _c.task_id,p_role,x.start_ms,min(x.from_ms),max(x.to_ms),perf_sum(x.v) FROM (
-                SELECT * FROM perf_split(_a,_now_ms,_iv,2000,_c.last_ms-300000)
-                UNION ALL SELECT * FROM perf_split(_ta,_now_ms,_tv,2000,_c.last_ms-300000)
-                UNION ALL SELECT (_now_ms-1)-(_now_ms-1)%2000,_now_ms-1,_now_ms,_pv WHERE _pv IS NOT NULL AND _now_ms>_c.last_ms-300000
-            ) x GROUP BY x.start_ms ORDER BY x.start_ms
-            ON CONFLICT(task_id,role,start_ms) DO UPDATE SET from_ms=LEAST(b0.from_ms,excluded.from_ms),to_ms=GREATEST(b0.to_ms,excluded.to_ms),v=perf_add(b0.v,excluded.v);
-        DELETE FROM campaign_performance_recent WHERE task_id=_c.task_id AND start_ms<_c.last_ms-302000;
-        INSERT INTO campaign_performance_bins AS b0 (task_id,role,start_ms,from_ms,to_ms,v)
-            SELECT _c.task_id,p_role,x.start_ms,min(x.from_ms),max(x.to_ms),perf_sum(x.v) FROM (
-                SELECT * FROM perf_split(_a,_now_ms,_iv,_width,NULL)
-                UNION ALL SELECT * FROM perf_split(_ta,_now_ms,_tv,_width,NULL)
-                UNION ALL SELECT (_now_ms-1)-(_now_ms-1)%_width,_now_ms-1,_now_ms,_pv WHERE _pv IS NOT NULL
-            ) x GROUP BY x.start_ms ORDER BY x.start_ms
-            ON CONFLICT(task_id,role,start_ms) DO UPDATE SET from_ms=LEAST(b0.from_ms,excluded.from_ms),to_ms=GREATEST(b0.to_ms,excluded.to_ms),v=perf_add(b0.v,excluded.v);
-    ELSIF _s.campaign_task_id IS NOT NULL AND EXISTS(SELECT 1 FROM run_tasks WHERE id=_task AND state IN ('completed','failed')) THEN
-        -- The first report of a child that already finished.
-        PERFORM campaign_performance_fold(_task,_s.campaign_task_id,_level,_first,GREATEST(_s.last_ms,_now_ms),1);
-        UPDATE task_performance_series SET folded=true WHERE task_id=_task;
+    IF perf_level(_first,GREATEST(_s.last_ms,_now_ms))>_s.level
+        -- A child that finished before its first report joins its campaign.
+        OR (_s.campaign_task_id IS NOT NULL AND NOT _s.folded
+            AND EXISTS(SELECT 1 FROM run_tasks WHERE id=_task AND state IN ('completed','failed'))) THEN
+        RETURN jsonb_build_object('status','relevel','first',_first,'last',GREATEST(_s.last_ms,_now_ms));
     END IF;
     _report := jsonb_build_object('run_id',p_run,'worker_id',p_worker,'created_at',_now,'metrics',_m,'rss_bytes',p->'rss');
+    -- This worker's own rows first; its whole report goes to `total` unsplit.
     INSERT INTO task_performance_workers AS w0 (task_id,run_id,role,worker_id,first_at,last_at,epoch,generation,sequence,previous,total,recent)
         VALUES(_task,p_run,p_role,p_worker,to_timestamp(LEAST(_a,_ta,_now_ms)/1000.0),_now,_m->>'epoch',(_m->>'task_generation')::bigint,
             (_m->>'report_sequence')::bigint,_report,_total,_total)
@@ -1635,7 +1613,77 @@ BEGIN
             VALUES(p_run,p_worker,(_m->>'report_sequence')::bigint,_m,(p->>'rss')::bigint,_now)
             ON CONFLICT(run_id,worker_id) DO UPDATE SET id=excluded.id,metrics=excluded.metrics,rss_bytes=excluded.rss_bytes,created_at=excluded.created_at;
     END IF;
+    -- Shared rows: bins in key order, then the series, so concurrent
+    -- publishers of one task never deadlock.
+    _width := 2000::bigint<<_s.level;
+    INSERT INTO task_performance_recent AS b0 (task_id,role,start_ms,from_ms,to_ms,v)
+        SELECT _task,p_role,x.start_ms,min(x.from_ms),max(x.to_ms),perf_sum(x.v) FROM (
+            SELECT * FROM perf_split(_a,_now_ms,_iv,2000,_now_ms-300000)
+            UNION ALL SELECT * FROM perf_split(_ta,_now_ms,_tv,2000,_now_ms-300000)
+            UNION ALL SELECT (_now_ms-1)-(_now_ms-1)%2000,_now_ms-1,_now_ms,_pv WHERE _pv IS NOT NULL
+        ) x GROUP BY x.start_ms ORDER BY x.start_ms
+        ON CONFLICT(task_id,role,start_ms) DO UPDATE SET from_ms=LEAST(b0.from_ms,excluded.from_ms),to_ms=GREATEST(b0.to_ms,excluded.to_ms),v=perf_add(b0.v,excluded.v);
+    DELETE FROM task_performance_recent WHERE task_id=_task AND start_ms<_now_ms-302000;
+    INSERT INTO task_performance_bins AS b0 (task_id,role,start_ms,from_ms,to_ms,v)
+        SELECT _task,p_role,x.start_ms,min(x.from_ms),max(x.to_ms),perf_sum(x.v) FROM (
+            SELECT * FROM perf_split(_a,_now_ms,_iv,_width,NULL)
+            UNION ALL SELECT * FROM perf_split(_ta,_now_ms,_tv,_width,NULL)
+            UNION ALL SELECT (_now_ms-1)-(_now_ms-1)%_width,_now_ms-1,_now_ms,_pv WHERE _pv IS NOT NULL
+        ) x GROUP BY x.start_ms ORDER BY x.start_ms
+        ON CONFLICT(task_id,role,start_ms) DO UPDATE SET from_ms=LEAST(b0.from_ms,excluded.from_ms),to_ms=GREATEST(b0.to_ms,excluded.to_ms),v=perf_add(b0.v,excluded.v);
+    IF _s.folded THEN
+        -- A late report of a folded child (a final flush after completion)
+        -- adds the same parts to the frozen campaign series.
+        _c := campaign_performance_extend(_s.campaign_task_id,_s.level,_first,_now_ms);
+        _width := 2000::bigint<<_c.level;
+        INSERT INTO campaign_performance_recent AS b0 (task_id,role,start_ms,from_ms,to_ms,v)
+            SELECT _c.task_id,p_role,x.start_ms,min(x.from_ms),max(x.to_ms),perf_sum(x.v) FROM (
+                SELECT * FROM perf_split(_a,_now_ms,_iv,2000,_c.last_ms-300000)
+                UNION ALL SELECT * FROM perf_split(_ta,_now_ms,_tv,2000,_c.last_ms-300000)
+                UNION ALL SELECT (_now_ms-1)-(_now_ms-1)%2000,_now_ms-1,_now_ms,_pv WHERE _pv IS NOT NULL AND _now_ms>_c.last_ms-300000
+            ) x GROUP BY x.start_ms ORDER BY x.start_ms
+            ON CONFLICT(task_id,role,start_ms) DO UPDATE SET from_ms=LEAST(b0.from_ms,excluded.from_ms),to_ms=GREATEST(b0.to_ms,excluded.to_ms),v=perf_add(b0.v,excluded.v);
+        DELETE FROM campaign_performance_recent WHERE task_id=_c.task_id AND start_ms<_c.last_ms-302000;
+        INSERT INTO campaign_performance_bins AS b0 (task_id,role,start_ms,from_ms,to_ms,v)
+            SELECT _c.task_id,p_role,x.start_ms,min(x.from_ms),max(x.to_ms),perf_sum(x.v) FROM (
+                SELECT * FROM perf_split(_a,_now_ms,_iv,_width,NULL)
+                UNION ALL SELECT * FROM perf_split(_ta,_now_ms,_tv,_width,NULL)
+                UNION ALL SELECT (_now_ms-1)-(_now_ms-1)%_width,_now_ms-1,_now_ms,_pv WHERE _pv IS NOT NULL
+            ) x GROUP BY x.start_ms ORDER BY x.start_ms
+            ON CONFLICT(task_id,role,start_ms) DO UPDATE SET from_ms=LEAST(b0.from_ms,excluded.from_ms),to_ms=GREATEST(b0.to_ms,excluded.to_ms),v=perf_add(b0.v,excluded.v);
+    END IF;
+    UPDATE task_performance_series SET first_ms=LEAST(first_ms,_first),last_ms=GREATEST(last_ms,_now_ms),revision=revision+1
+        WHERE task_id=_task;
     RETURN jsonb_build_object('status','ok','created_at',_now);
+END $$;
+
+-- Structural changes of a task's series, exclusively: wait for in-flight
+-- publishers, coarsen its bins to cover [p_first, p_last], and fold a child
+-- that finished before its first report into its campaign.
+CREATE FUNCTION relevel_task_performance(p_task bigint, p_first bigint, p_last bigint)
+RETURNS void LANGUAGE plpgsql AS $$
+DECLARE _s task_performance_series; _level integer; _width bigint; _first bigint; _last bigint;
+BEGIN
+    PERFORM pg_advisory_xact_lock(p_task # x'4742504500000000'::bigint);
+    SELECT * INTO _s FROM task_performance_series WHERE task_id=p_task FOR NO KEY UPDATE;
+    IF NOT FOUND THEN RETURN; END IF;
+    _first := LEAST(_s.first_ms,p_first);
+    _last := GREATEST(_s.last_ms,p_last);
+    _level := GREATEST(_s.level,perf_level(_first,_last));
+    IF _level>_s.level THEN
+        _width := 2000::bigint<<_level;
+        INSERT INTO task_performance_bins(task_id,role,start_ms,from_ms,to_ms,v)
+            SELECT b.task_id,b.role,b.start_ms-b.start_ms%_width,min(b.from_ms),max(b.to_ms),perf_sum(b.v ORDER BY b.start_ms)
+            FROM task_performance_bins b WHERE b.task_id=p_task GROUP BY 1,2,3
+            ON CONFLICT(task_id,role,start_ms) DO UPDATE SET from_ms=excluded.from_ms,to_ms=excluded.to_ms,v=excluded.v;
+        DELETE FROM task_performance_bins WHERE task_id=p_task AND start_ms%_width<>0;
+    END IF;
+    UPDATE task_performance_series SET level=_level,first_ms=_first,last_ms=_last,revision=revision+1 WHERE task_id=p_task;
+    IF _s.campaign_task_id IS NOT NULL AND NOT _s.folded
+        AND EXISTS(SELECT 1 FROM run_tasks WHERE id=p_task AND state IN ('completed','failed')) THEN
+        PERFORM campaign_performance_fold(p_task,_s.campaign_task_id,_level,_first,_last,1);
+        UPDATE task_performance_series SET folded=true WHERE task_id=p_task;
+    END IF;
 END $$;
 
 -- Cover [_first,_last] in a campaign's frozen series at `_level` or coarser
@@ -1662,6 +1710,7 @@ END $$;
 -- Add (+1) or remove (-1) one child task's series in its campaign's frozen
 -- series. Removal only updates existing campaign bins: it can run while a
 -- cascade is deleting the campaign itself.
+-- Matching campaign rows are locked without blocking foreign-key checks.
 CREATE FUNCTION campaign_performance_fold(_task bigint, _campaign bigint, _level integer, _first bigint, _last bigint, _sign double precision)
 RETURNS void LANGUAGE plpgsql AS $$
 DECLARE _c campaign_performance_series; _width bigint;
@@ -1680,7 +1729,7 @@ BEGIN
             ON CONFLICT(task_id,role,start_ms) DO UPDATE SET from_ms=LEAST(b0.from_ms,excluded.from_ms),to_ms=GREATEST(b0.to_ms,excluded.to_ms),v=perf_add(b0.v,excluded.v);
         DELETE FROM campaign_performance_recent WHERE task_id=_campaign AND start_ms<_c.last_ms-302000;
     ELSE
-        SELECT * INTO _c FROM campaign_performance_series WHERE task_id=_campaign FOR UPDATE;
+        SELECT * INTO _c FROM campaign_performance_series WHERE task_id=_campaign FOR NO KEY UPDATE;
         IF NOT FOUND THEN RETURN; END IF;
         UPDATE campaign_performance_series SET revision=revision+1 WHERE task_id=_campaign;
         _width := 2000::bigint<<_c.level;
@@ -1693,11 +1742,18 @@ BEGIN
     END IF;
 END $$;
 -- Finished children are folded once; a reopened child is removed again.
+-- Publishers no longer lock the series row, so the fold waits for them on the
+-- task's advisory lock and sees every report committed before it.
 CREATE FUNCTION campaign_performance_state() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE _s record; _done boolean := NEW.state IN ('completed','failed');
 BEGIN
     IF (OLD.state IN ('completed','failed'))=_done THEN RETURN NULL; END IF;
-    SELECT * INTO _s FROM task_performance_series WHERE task_id=NEW.id FOR UPDATE;
+    IF NOT EXISTS(SELECT 1 FROM runs WHERE id=NEW.run_id AND spawn_kind='integration_campaign')
+        AND NOT EXISTS(SELECT 1 FROM task_performance_series WHERE task_id=NEW.id AND campaign_task_id IS NOT NULL) THEN
+        RETURN NULL;
+    END IF;
+    PERFORM pg_advisory_xact_lock(NEW.id # x'4742504500000000'::bigint);
+    SELECT * INTO _s FROM task_performance_series WHERE task_id=NEW.id FOR NO KEY UPDATE;
     IF NOT FOUND OR _s.campaign_task_id IS NULL OR _s.folded=_done THEN RETURN NULL; END IF;
     PERFORM campaign_performance_fold(_s.task_id,_s.campaign_task_id,_s.level,_s.first_ms,_s.last_ms,CASE WHEN _done THEN 1 ELSE -1 END);
     UPDATE task_performance_series SET folded=_done WHERE task_id=NEW.id;
@@ -1726,3 +1782,118 @@ BEGIN
     UPDATE task_performance_series s SET folded=true FROM run_tasks t
         WHERE t.id=s.task_id AND s.run_id=child AND s.campaign_task_id IS NOT NULL AND t.state IN ('completed','failed');
 END $$;
+
+-- CPU accounting rows have no foreign key (see nodes_account_cpu_time) and
+-- leave with their task.
+CREATE FUNCTION forget_task_cpu_time() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    DELETE FROM task_worker_cpu_time WHERE task_id=OLD.id;
+    RETURN NULL;
+END $$;
+CREATE TRIGGER run_tasks_forget_cpu_time AFTER DELETE ON run_tasks
+    FOR EACH ROW EXECUTE FUNCTION forget_task_cpu_time();
+
+-- One round trip per result instead of four (BEGIN, lock, write, COMMIT),
+-- answered with `ok`, `lost` (no longer this claim), `missing` (completed
+-- without a result) or `schema` (send the accumulator schema's payload).
+CREATE FUNCTION submit_batch_result(p_batch bigint, p_node text, p_token text, p_values bytea,
+    p_payload bytea, p_schema text, p_schema_payload bytea, p_eval_ms double precision)
+RETURNS TABLE(outcome text, task bigint) LANGUAGE plpgsql AS $$
+DECLARE _status text; _task bigint;
+BEGIN
+    -- Results are reproducible, and sampler state derived from one commits
+    -- later, synchronously, which flushes this commit's WAL with it. A lost
+    -- commit leaves the claim behind, which is reclaimed and re-evaluated.
+    -- Waiting for the flush would hold the commit lock that NOTIFY takes for
+    -- every submitter in turn.
+    PERFORM set_config('synchronous_commit','off',true);
+    SELECT b.status,b.task_id INTO _status,_task FROM batches b
+        WHERE b.id=p_batch AND b.claimed_by_node_uuid=p_node AND b.claim_token=p_token FOR NO KEY UPDATE;
+    IF NOT FOUND THEN
+        RETURN QUERY SELECT 'lost'::text,NULL::bigint; RETURN;
+    END IF;
+    IF _status='completed' THEN
+        -- The commit may have succeeded with its acknowledgement lost. Never
+        -- replace an accepted result or count a completion twice.
+        RETURN QUERY SELECT CASE WHEN EXISTS(SELECT 1 FROM batch_results r WHERE r.batch_id=p_batch)
+            THEN 'ok' ELSE 'missing' END,_task;
+        RETURN;
+    END IF;
+    IF _status<>'claimed' THEN
+        RETURN QUERY SELECT 'lost'::text,_task; RETURN;
+    END IF;
+    IF p_schema IS NOT NULL AND NOT EXISTS(SELECT 1 FROM batch_accumulator_schemas s WHERE s.task_id=_task AND s.schema_id=p_schema) THEN
+        IF p_schema_payload IS NULL THEN
+            RETURN QUERY SELECT 'schema'::text,_task; RETURN;
+        END IF;
+        INSERT INTO batch_accumulator_schemas(task_id,schema_id,payload) VALUES(_task,p_schema,p_schema_payload) ON CONFLICT DO NOTHING;
+    END IF;
+    WITH completed AS (
+        UPDATE batches SET status='completed',completed_at=now() WHERE id=p_batch RETURNING id,completed_at
+    )
+    INSERT INTO batch_results(batch_id,"values",accumulator_payload,accumulator_schema_id,total_eval_time_ms,completed_at)
+        SELECT id,p_values,p_payload,p_schema,p_eval_ms,completed_at FROM completed;
+    RETURN QUERY SELECT 'ok'::text,_task;
+END $$;
+
+-- A sampler fetches results every 50 ms anyway. While it waits for outstanding
+-- results it registers here for about 250 ms at a time, and results are
+-- announced only within that window. Unlogged: crash recovery empties it, and
+-- a run without a row is notified on every result.
+CREATE UNLOGGED TABLE run_result_waiters (
+    run_id integer PRIMARY KEY REFERENCES runs (id) ON DELETE CASCADE,
+    waiting_until timestamptz NOT NULL
+);
+
+-- Lease renewal rewrites last_seen every 2 s on every node; nodes has no index
+-- on it, so renewals can be heap-only updates.
+-- Leave room on each page so renewals stay HOT.
+ALTER TABLE nodes SET (fillfactor = 50);
+
+-- Queue rows go pending -> claimed -> completed -> deleted within seconds, each
+-- step a non-HOT update. Vacuum by dead-row count, not table fraction: the
+-- tables stay small while their dead versions pile up.
+--
+-- Every packet's payload lands in the TOAST tables of batch_inputs and
+-- batch_results: 3.2 GB of input chunks in two minutes of a 128-evaluator
+-- benchmark, with inserts queued on the relation-extension lock. Space freed at
+-- the end of a file is needed again within seconds, and truncating it takes an
+-- exclusive lock that stalls every insert and submit, so vacuum keeps it.
+-- A TOAST table with options of its own no longer uses its parent's autovacuum
+-- settings, so they are repeated for it.
+ALTER TABLE batches SET (
+    autovacuum_vacuum_scale_factor = 0,
+    autovacuum_vacuum_threshold = 5000,
+    autovacuum_analyze_scale_factor = 0,
+    autovacuum_analyze_threshold = 5000,
+    autovacuum_vacuum_cost_delay = 0,
+    vacuum_truncate = false
+);
+ALTER TABLE batch_results SET (
+    autovacuum_vacuum_scale_factor = 0,
+    autovacuum_vacuum_threshold = 2000,
+    autovacuum_vacuum_insert_scale_factor = 0,
+    autovacuum_vacuum_insert_threshold = 2000,
+    autovacuum_vacuum_cost_delay = 0,
+    vacuum_truncate = false,
+    toast.autovacuum_vacuum_scale_factor = 0,
+    toast.autovacuum_vacuum_threshold = 2000,
+    toast.autovacuum_vacuum_insert_scale_factor = 0,
+    toast.autovacuum_vacuum_insert_threshold = 2000,
+    toast.autovacuum_vacuum_cost_delay = 0,
+    toast.vacuum_truncate = false
+);
+ALTER TABLE batch_inputs SET (
+    autovacuum_vacuum_scale_factor = 0,
+    autovacuum_vacuum_threshold = 2000,
+    autovacuum_vacuum_insert_scale_factor = 0,
+    autovacuum_vacuum_insert_threshold = 2000,
+    autovacuum_vacuum_cost_delay = 0,
+    vacuum_truncate = false,
+    toast.autovacuum_vacuum_scale_factor = 0,
+    toast.autovacuum_vacuum_threshold = 2000,
+    toast.autovacuum_vacuum_insert_scale_factor = 0,
+    toast.autovacuum_vacuum_insert_threshold = 2000,
+    toast.autovacuum_vacuum_cost_delay = 0,
+    toast.vacuum_truncate = false
+);

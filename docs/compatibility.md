@@ -31,24 +31,6 @@ specific to that upgrade; it does not prohibit database migrations for subsequen
 changes. Generate GammaLoop states (format 27, metadata schema 5) with the pinned
 helper; see [state preparation and observable contracts](gammaloop-observables.md).
 
-Migrations `202612110001` to `202612110004` are additive within model 22 and
-apply to an existing model-22 database in place. Upgrade the service and every
-worker together; mixed revisions are not supported.
-
-- `202612110001_queue_liveness` adds a per-batch reclaim count, drops unused
-  queue indexes, and changes the performance and result-submit functions.
-- `202612110002_queue_throughput` indexes `nodes.uuid`, drops the unused
-  `last_seen` index (lease renewals become heap-only updates), lowers the `nodes`
-  fillfactor and sets per-table autovacuum thresholds for `batches`,
-  `batch_inputs` and `batch_results` and their TOAST tables, which vacuum no
-  longer truncates.
-- `202612110003_queue_views` adds `batches.view_node_uuid` for ledger views and
-  replaces the all-pending claim index with one for the shared section and one
-  for views.
-- `202612110004_result_waiters` adds the unlogged `run_result_waiters` table.
-  The result trigger announces results only while the run's sampler has asked
-  for them, and on every result for a run without a request.
-
 GammaLoop state provenance is an optional file written by the pinned preparation
 helper and bound to the state's metadata revision. If it is absent, has another
 schema or belongs to another revision, the provenance counts as unknown: states
