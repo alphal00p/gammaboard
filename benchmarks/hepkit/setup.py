@@ -63,14 +63,13 @@ def setup(out):
         (arm / "bin").mkdir(parents=True)
         for exe in ["gammaboard", "gb"]:
             shutil.copy2(source / exe, arm / "bin" / exe)
-        for exe in ["gammaloop_process", "synthetic_evaluator"]:
-            # The GammaLoop worker is its own crate's binary; older trees built it as an example.
-            src = source / exe if name == "main" else next(
-                (p for p in (ROOT / "target/release" / exe, ROOT / "target/release/examples" / exe) if p.exists()),
-                ROOT / "target/release/examples" / exe,
-            )
-            if exe=='synthetic_evaluator' and not src.exists():continue
-            shutil.copy2(src, arm / "bin" / exe)
+        # The GammaLoop worker is its own crate's binary; older trees built it as an example.
+        worker = "gammaloop_process"
+        src = source / worker if name == "main" else next(
+            (p for p in (ROOT / "target/release" / worker, ROOT / "target/release/examples" / worker) if p.exists()),
+            ROOT / "target/release/examples" / worker,
+        )
+        shutil.copy2(src, arm / "bin" / worker)
         shutil.copytree(repo / "migrations", arm / "migrations")
         revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
         info=json.loads(subprocess.check_output([str(arm/'bin/gammaboard'),'--json','build-info']))

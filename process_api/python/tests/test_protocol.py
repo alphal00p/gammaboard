@@ -454,10 +454,10 @@ def test_materializer_and_transform_share_batch_type(monkeypatch):
 
 
 def test_invalid_evaluator_component_rejects_the_whole_response():
-    from gammaboard_process.runners import _normalize_evaluator_values
+    from gammaboard_process.evaluation import normalize_values
 
     with pytest.raises(ValueError, match="sample 1, component 'imag'.*non-finite"):
-        _normalize_evaluator_values([[1.0, 2.0], [3.0, float("nan")]], 2, ["real", "imag"])
+        normalize_values([[1.0, 2.0], [3.0, float("nan")]], 2, ["real", "imag"])
 
 
 def test_sampler_stage_handoff_is_distinct_from_exact_recovery(monkeypatch):

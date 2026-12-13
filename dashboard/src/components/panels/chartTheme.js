@@ -49,6 +49,5 @@ export function withChartTheme(option, palette, navigation = null) {
       dataBackground: { lineStyle: { color: text }, areaStyle: { color: border } },
       selectedDataBackground: { lineStyle: { color: palette.primary.main }, areaStyle: { color: palette.primary.main } },
     })),
-    toolbox: map(option.toolbox, (value) => ({ ...value, iconStyle: { ...value.iconStyle, borderColor: text } })),
   };
 }

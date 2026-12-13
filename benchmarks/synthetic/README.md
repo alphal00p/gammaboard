@@ -34,7 +34,7 @@ million bins. Configured size means a histogram layout and occupancy, **not an
 exact number of compressed bytes**. Values vary with compression and batch size.
 `vary_weights` changes the split only when more than one bin is filled.
 
-Observable accumulation currently requires the `gammaloop` build feature, but
+Observable accumulation requires the default `symbolica` build feature; it
 does not load GammaLoop or require a generated state. Values-only builds work
 without that feature and reject histogram configurations explicitly. Selecting
 a scalar/vector accumulator on a histogram-capable evaluator skips histogram

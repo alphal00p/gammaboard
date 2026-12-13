@@ -160,7 +160,7 @@ class Materializer(ABC):
 
     Inheritance is not required. ``run_materializer`` accepts any class with a
     compatible ``materialize_batch`` method. Fresh workers construct
-    materializers as ``ClassName(domain=..., **args)``; domain is None during discovery.
+    materializers as ``ClassName(domain=..., **args)``.
     """
 
     @abstractmethod
@@ -173,7 +173,7 @@ class BatchTransform(ABC):
 
     Inheritance is not required. ``run_batch_transform`` accepts any class with
     a compatible ``transform_batch`` method. Fresh workers construct transforms
-    as ``ClassName(domain=..., **args)``; domain is None during discovery.
+    as ``ClassName(domain=..., **args)``.
     """
 
     @abstractmethod

@@ -97,7 +97,7 @@ then alternates native/process order. Every trial uses a fresh managed PostgreSQ
 instance, API service, one pinned sampler and one pinned evaluator. The external
 GammaLoop child shares its evaluator's core. Both stages use GammaLoop
 observables; inference restores the grid produced by Havana training. This
-comparison requires the host's `gammaloop` feature until observables are decoupled.
+comparison requires the host's `gammaloop` feature for its native arm.
 
 `--seconds` targets each stage, so a training-plus-inference trial is about twice
 that duration, plus instance setup/teardown. Task timestamps measure the whole
@@ -110,8 +110,8 @@ To compare a new implementation against saved measurements, pass both
 calibration.
 
 The [GammaLoop transport diagnostic](../benchmarks/gammaloop_transport/README.md)
-isolates the production adapters and measures JSON conversion/copying costs,
-payload sizes, and a typed-JSON alternative using the saved A/B inputs.
+isolates the production adapters: warmed native and process calls for values and
+observables, without a database.
 
 | Command | What it measures |
 | --- | --- |

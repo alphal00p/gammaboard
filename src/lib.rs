@@ -90,7 +90,6 @@ pub use stores::{
 pub use stores::{get_pg_pool, init_pg_store};
 #[cfg(feature = "symbolica")]
 pub use symbolica_license::activate_symbolica_oem_license;
-pub type BinResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 #[cfg(test)]
 pub(crate) mod test_support;

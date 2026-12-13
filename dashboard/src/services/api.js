@@ -263,11 +263,13 @@ export const fetchTemplateList = async (kind, signal) => {
 export const fetchTemplateFile = async (kind, name, signal) =>
   apiGet(`/templates/${kind}/${name.split("/").map(encodeURIComponent).join("/")}`, `Failed to fetch template ${name}`, signal);
 
+const templateKind = (kind) => ({ runs: "run", tasks: "task", nodes: "worker" })[kind] || kind;
+
 export const saveTemplateFile = async (kind, { name, toml }, signal) =>
-  manage({ operation: "template", kind: ({ runs: "run", tasks: "task", nodes: "worker" })[kind] || kind, action: { action: "save", name, toml, overwrite: true } }, `Failed to save template ${name}`, signal);
+  manage({ operation: "template", kind: templateKind(kind), action: { action: "save", name, toml, overwrite: true } }, `Failed to save template ${name}`, signal);
 
 export const deleteTemplateFile = async (kind, name, signal) =>
-  manage({ operation: "template", kind: ({ runs: "run", tasks: "task", nodes: "worker" })[kind] || kind, action: { action: "remove", name } }, `Failed to delete template ${name}`, signal);
+  manage({ operation: "template", kind: templateKind(kind), action: { action: "remove", name } }, `Failed to delete template ${name}`, signal);
 
 export const fetchRuntimeLogPage = async (
   {

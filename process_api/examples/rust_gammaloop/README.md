@@ -68,7 +68,7 @@ Edit `run.toml` to set the absolute executable and state paths. It returns
 
 An already running instance and available workers are required. The service and
 worker hosts use the default build, or even `--no-default-features` for this
-values-only card; only the worker contains GammaLoop. The wrapper and host use the evaluator v3 contract; sampler JSON-RPC stays v10. The host applies sampling weights,
+values-only card; only the worker contains GammaLoop. The wrapper and host use the evaluator v4 contract; sampler JSON-RPC stays v10. The host applies sampling weights,
 stratification and statistical reduction. The wrapper returns numerical integrands including their parameterization
 Jacobian but excluding outer weights. Observable requests additionally provide
 outer weights for fully weighted FeynKit sparse contributions.

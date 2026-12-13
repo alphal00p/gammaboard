@@ -89,7 +89,7 @@ is an ordered list of points. Index `i` identifies the same logical sample throu
 materialization, transforms, evaluation, and feedback. Implementations must preserve
 the sample count and order; filtering or reordering requires a different contract.
 
-A [`Domain`](../src/utils/domain.rs) describes coordinate structure and axis roles,
+A [`Domain`](../process_api/rust/src/domain.rs) describes coordinate structure and axis roles,
 not a proposal distribution, statistical independence, or integration bounds.
 
 ```json
@@ -236,8 +236,7 @@ of emitted sample outputs.
 
 `Feedback` contains `unmasked_values` and optional `strata`. The latter stores a
 canonical table of complete prefix tuples and one requested/actual table index per
-sample. Rust `requested_prefixes()` / `actual_prefixes()` and Python `.requested` /
-`.actual` expose those tuples. The compact indices avoid repeating variable-length
+sample. Python `.requested` / `.actual` expose those tuples. The compact indices avoid repeating variable-length
 prefixes for every sample. `Feedback.values()` in Rust / `.values` in Python is the
 GammaBoard-owned masked view: misses become zero. Generic samplers consume this
 view without understanding strata. Both views are **already weighted**,

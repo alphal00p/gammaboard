@@ -83,7 +83,7 @@ It starts fresh processes, evaluates points repeatedly and sends deliberate inva
 requests. Use disposable writable outputs in initialization arguments.
 
 Checks cover individual versus batched calls (including empty batches), component
-selection/reordering, JSON versus binary where both are advertised, invalid-request
+selection/reordering, invalid-request
 rejection and recovery, and fresh-process replay. Counters/layouts must match exactly;
 floating results use `abs(a-b) <= max(atol, rtol*max(abs(a),abs(b)))`. Diagnostic timings
 must be finite and nonnegative but need not match. Unavailable channels are explicitly

@@ -8,7 +8,7 @@ process protocol and SDK as real integrations.
 | --- | --- | --- |
 | [Python evaluator](python_evaluator/README.md) | Unweighted values, logging and discrete projections | Python + SDK |
 | [Python sampler](python_sampler/README.md) | Generation, feedback, recovery, PDF and exact discrete masses | Python + SDK |
-| [Python observables](python_observables/README.md) | Per-sample histogram bundles from a synthetic polynomial | Python + SDK; GammaBoard's `gammaloop` feature |
+| [Python observables](python_observables/README.md) | Per-sample histogram bundles from a synthetic polynomial | Python + SDK; a default (`symbolica`) GammaBoard build |
 | [Rust evaluator](rust_evaluator/README.md) | The Rust SDK on a nested, ragged domain | Rust; optionally Apptainer |
 | [Rust sampler](../rust/examples/uniform_sampler.rs) | The Rust SDK sampler trait with exact snapshot recovery | Rust |
 | [Rust GammaLoop wrapper](rust_gammaloop/README.md) | Native/process comparison, complex values and observable bundles | GammaLoop-enabled wrapper; values-only host needs no GammaLoop |

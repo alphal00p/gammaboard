@@ -11,7 +11,7 @@
   the GammaLoop worker's `--observable-format`, the synthetic wrapper's `--format`,
   the A/B benchmark's `--observable-format` and the checker's JSON/binary comparison.
   Rebuild workers with the SDK; a `v3` worker is refused at start-up. The hepkit
-  cancellation audit inspected JSON contributions and is skipped for such workers.
+  cancellation audit, which inspected JSON contributions, is removed.
 - GammaLoop is no longer compiled into the default build. The default features are
   now `symbolica` (FeynKit observables included); a default service runs GammaLoop
   through the [process worker](process_api/examples/rust_gammaloop/README.md). That

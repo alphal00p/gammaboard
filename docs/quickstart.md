@@ -12,9 +12,9 @@ Run commands from the repository root on Linux with system dependencies installe
   build dependencies.
 - Node.js ([version](../dashboard/.nvmrc)) and npm only when building dashboard assets.
 
-Nix is optional: `nix develop` provides the full development environment, including
-FORM for GammaLoop state generation. `nix develop .#base` omits FORM and selects a
-minimal service build for the checkout launchers; see [build features](deployment.md#build-features).
+Nix is optional: `nix develop` provides the default development environment;
+`nix develop .#gammaloop` adds GammaLoop and FORM for state generation, and
+`nix develop .#base` selects a minimal service build for the checkout launchers; see [build features](deployment.md#build-features).
 Normal commands use installed tools on `PATH`. Current database migrations are
 embedded; `sqlx-cli` is not required for instance management. External workers also
 need their own evaluator/sampler dependencies.

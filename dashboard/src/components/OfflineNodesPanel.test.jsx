@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { beforeEach, expect, test, vi } from "vitest";
 import OfflineNodesPanel from "./OfflineNodesPanel";
 import { fetchOfflineNodes, updateOfflineNode } from "../services/api";
-vi.mock("../auth/AuthProvider", () => ({ useAuth: () => ({authenticated:true,allowLocalNodeSpawn:false}) }));
+vi.mock("../auth/AuthProvider", () => ({ useAuth: () => ({authenticated:true}) }));
 vi.mock("../services/api", () => ({ fetchOfflineNodes:vi.fn(),updateOfflineNode:vi.fn() }));
 const node = {node_name:"old",node_uuid:"identity",status:"offline",restore_requested:true,pool_run_id:3,pool_run_name:"Example",pool_role:"sampler_aggregator",can_start:true,backend:"local"};
 beforeEach(()=>{vi.resetAllMocks();fetchOfflineNodes.mockResolvedValue([node,{node_name:"manual",node_uuid:"manual",status:"offline",can_start:false,restore_requested:false}]);});

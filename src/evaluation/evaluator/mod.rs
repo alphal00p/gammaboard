@@ -3,7 +3,6 @@ pub(crate) mod gammaloop;
 #[cfg(not(feature = "gammaloop"))]
 #[path = "gammaloop_disabled.rs"]
 pub(crate) mod gammaloop;
-pub(crate) use gammaboard_gammaloop::config as gammaloop_config;
 #[cfg(feature = "gammaloop")]
 mod gammaloop_metadata;
 pub(crate) mod process;

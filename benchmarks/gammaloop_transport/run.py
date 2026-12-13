@@ -37,7 +37,6 @@ def summarize(profile):
                 item[f"process_{payload}"]["median_call_seconds"]
                 / item[f"native_{payload}"]["median_call_seconds"]
             )
-        item["legacy_json_payload_bytes"] = row["frame"]["payload_bytes"]
         rows.append(item)
     return rows
 

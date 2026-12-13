@@ -29,8 +29,6 @@ struct Initialize {
     protocol: String,
     role: String,
     domain: Option<Domain>,
-    #[serde(rename = "output")]
-    _output: Option<Value>,
     args: UnitEvaluatorParams,
 }
 
@@ -90,7 +88,6 @@ fn serve() -> Result<()> {
     let mut output = std::io::BufWriter::new(std::io::stdout().lock());
     let mut worker: Option<Worker> = None;
     while let Some(request) = wire::read_request(&mut input)? {
-        let stop = request.method == "shutdown";
         let result = (|| -> Result<(Value, Vec<u8>)> {
             match request.method.as_str() {
                 "initialize" => {
@@ -115,7 +112,6 @@ fn serve() -> Result<()> {
                     json!({"diagnostics":worker.as_mut().context("worker not initialized")?.evaluator.diagnostics()}),
                     vec![],
                 )),
-                "shutdown" => Ok((json!({"ok":true}), vec![])),
                 _ => anyhow::bail!("unsupported method {}", request.method),
             }
         })();
@@ -123,9 +119,6 @@ fn serve() -> Result<()> {
             Ok((result, bytes)) => wire::send_result(&mut output, &request.id, result, &bytes),
             Err(error) => wire::send_error(&mut output, &request.id, &format!("{error:#}")),
         }?;
-        if stop {
-            break;
-        }
     }
     Ok(())
 }

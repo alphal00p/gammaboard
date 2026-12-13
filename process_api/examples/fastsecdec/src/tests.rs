@@ -184,7 +184,7 @@ fn defaults_zero_rows_and_mode_validation() {
         let (mut params, bytes) = request(&worker, &[], 0.0);
         assert_eq!(
             worker.evaluate(&params, &bytes).unwrap(),
-            (json!({"samples": []}), vec![])
+            (json!({}), vec![])
         );
         params
             .as_object_mut()

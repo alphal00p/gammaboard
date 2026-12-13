@@ -162,8 +162,8 @@ Var(I_b) = sum_k sum_{i in k}(Z_ikb - mean_kb)^2 / (n_k (n_k - 1))
 Merge raw bundles from batches/workers within each stratum before combining these
 independent estimates. Never pool raw moments across strata to estimate I_b.
 GammaBoard's [reducer](../src/evaluation/reduction.rs) applies the mask and weights;
-its [result projection](../src/services/results.rs) calls GammaLoop's
-`sum_independent_estimates` helper to sum the stratum means and error variances.
+its [result projection](../src/services/results.rs) uses
+`combine_independent_observables` to sum the stratum means and error variances.
 The checkpoint retains each stratum's raw bundle and the masked full-weight pooled
 reference; all histogram sample counts must match their respective attempted counts.
 Training uses only the pooled estimator and resets for frozen inference.

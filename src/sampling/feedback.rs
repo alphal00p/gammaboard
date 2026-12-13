@@ -103,11 +103,4 @@ impl Feedback {
     }
 }
 
-impl StratumAssignments {
-    pub fn requested_prefixes(&self) -> impl Iterator<Item = &[i64]> {
-        self.requested.iter().map(|&i| self.prefixes[i].as_slice())
-    }
-    pub fn actual_prefixes(&self) -> impl Iterator<Item = &[i64]> {
-        self.actual.iter().map(|&i| self.prefixes[i].as_slice())
-    }
-}
+impl StratumAssignments {}

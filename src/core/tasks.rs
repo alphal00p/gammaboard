@@ -1416,13 +1416,6 @@ impl RunTaskSpec {
         }
     }
 
-    pub fn sample_measurement(&self) -> Option<&TaskMeasurementSpec> {
-        match self {
-            Self::Sample { measurement, .. } => measurement.as_ref(),
-            _ => None,
-        }
-    }
-
     pub fn effective_sample_measurement(&self) -> Option<TaskMeasurementSpec> {
         match self {
             Self::Sample { measurement, .. } => Some(measurement.clone().unwrap_or_default()),

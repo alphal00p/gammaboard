@@ -1,8 +1,8 @@
 //! Small validation metadata, shared across requests; evaluator instances are never cached.
-use super::gammaloop_config::GammaLoopParams;
 #[cfg(feature = "gammaloop")]
 use crate::Domain;
 use crate::{EngineError, EvaluatorConfig};
+use gammaboard_gammaloop::config::GammaLoopParams;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,

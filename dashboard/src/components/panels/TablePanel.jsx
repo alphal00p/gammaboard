@@ -190,7 +190,7 @@ const TablePanel = ({
   const optionKey = JSON.stringify(Object.entries(isHistogramBundle ? payload.histogram_catalog ?? payload.histograms : {}).map(([name,h]) => [name,h.title || name]));
   const observableOptions = useMemo(() => JSON.parse(optionKey).map(([name,title]) => ({ name,title,label:observableLabel(name,title) })),[optionKey]);
   const actions = payload?.actions && typeof payload.actions === "object" ? payload.actions : {};
-  const supportsBundleExport = actions.export === true || actions.export_json === true;
+  const supportsBundleExport = actions.export === true;
   const supportsBundleUpload = actions.upload_bundle === true;
   const omittedHistogramCount = asArray(payload?.omitted_incompatible_histograms).length;
   const rowAction = payload?.row_action && typeof payload.row_action === "object" ? payload.row_action : null;
@@ -421,7 +421,7 @@ const TablePanel = ({
 
   const bundleExports = supportsBundleExport && hasRows ? (
     <ExportMenu title="Export observables" defaultFormat="pdf"
-      formats={[...(actions.export_json !== false ? ["json"] : []), ...(actions.export_hwu !== false ? ["hwu"] : []), "pdf"]}
+      formats={["json", "hwu", "pdf"]}
       progress={pdfProgress} onCancel={exporting === "pdf" ? () => pdfRequest.current?.abort() : undefined}
       onExport={(format) => format === "pdf" ? handleDownloadPdf() : handleDownload(format)}>
       {(format, busy) => <>

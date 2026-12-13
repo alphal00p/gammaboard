@@ -2,20 +2,14 @@
 //! the worker crate; this resolves resource paths and activates Symbolica first.
 pub(super) use gammaboard_gammaloop::metadata::*;
 
-use super::gammaloop_config::GammaLoopParams;
 use crate::{EngineError, EvaluatorDescriptor};
+use gammaboard_gammaloop::config::GammaLoopParams;
 use std::sync::Arc;
 // The tests below reach these through `use super::*`.
 #[cfg(test)]
-#[allow(unused_imports)]
 use {
-    crate::{Domain, DomainBranch},
-    gammaloop_api::state::ProcessRef,
-    gammaloop_api::state_metadata::{
-        CoordinateSpace, DescribeRequest, IntegrandDescription, StateMetadataReader,
-    },
-    serde_json::{Value, json},
-    std::{collections::BTreeMap, path::PathBuf},
+    gammaloop_api::state::ProcessRef, gammaloop_api::state_metadata::StateMetadataReader,
+    serde_json::json, std::collections::BTreeMap,
 };
 
 pub(super) fn inspect(params: &GammaLoopParams) -> Result<Arc<Description>, EngineError> {

@@ -54,10 +54,6 @@ impl GammaLoopAccumulatorState {
             .unwrap_or_default()
     }
 
-    pub fn abs_mean(&self) -> f64 {
-        self.estimate.projection().state.mean()
-    }
-
     pub fn real_stderr(&self) -> Option<f64> {
         self.estimate
             .component("real")
@@ -68,10 +64,6 @@ impl GammaLoopAccumulatorState {
         self.estimate
             .component("imag")
             .and_then(|component| component.state.stderr())
-    }
-
-    pub fn abs_stderr(&self) -> Option<f64> {
-        self.estimate.projection().state.stderr()
     }
 
     pub fn signal_to_noise(&self) -> f64 {

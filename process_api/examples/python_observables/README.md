@@ -5,8 +5,8 @@ This is a protocol tutorial, **not a GammaLoop amplitude**. It evaluates
 GammaLoop-format histogram bundle per input point.
 
 The Python worker needs NumPy and the SDK; see [shared setup](../README.md).
-GammaBoard currently needs its `gammaloop` build feature to reduce and display
-these bundles, even though no generated physics state is needed.
+GammaBoard reduces and displays these bundles in its default build (the `symbolica`
+feature); no GammaLoop and no generated physics state is needed.
 
 - [Ordinary run](run.toml): uniform sampling and an x histogram.
 - [Stratified run](run-stratified.toml): Havana training, frozen inference, and

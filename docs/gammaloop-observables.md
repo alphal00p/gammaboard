@@ -102,7 +102,7 @@ component](config.md).
 - Checkpoints reuse shared definitions and retain complete recorded moments. Retry IDs and
   ordered, exactly-once merging remain GammaBoard's responsibility.
 
-The process evaluator contract and selected-output encoding are v3. Requests for
+The process evaluator contract is `gammaboard-evaluation-v4`. Requests for
 observables append one finite outer weight per draw to the coordinate binary block.
 Python callbacks receive these in `request.weights`; numerical outputs remain
 unweighted. FeynKit contributions already include the weights. The per-draw
@@ -122,7 +122,7 @@ uncorrelated-bin approximation. Comparison-only and combined independent-estimat
 views preserve available within-histogram covariance but cannot infer missing moments. Rebinning
 changes display data, never recovery statistics.
 
-The current database model is 21 and the saved-state envelope is 10. Each observable
+The current database model is 22 and the saved-state envelope is 10. Each observable
 crate transition so far used a fresh schema and omitted conversion from the preceding
 observable formats; this is not a general restriction on future migrations.
 Install matching service, workers, dashboard and evaluator SDK. Sampler JSON-RPC

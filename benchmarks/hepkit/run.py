@@ -244,13 +244,9 @@ def task(root, cpus, arm, case, repeat, phase, port_offset=None):
     cpus=pair_cpus(root,f'{phase}-{repeat}-{case.key}',max(11,case.workers+3))
     args = SimpleNamespace(output=output, binary=root / arm / "bin/gammaboard", worker=root / arm / "bin/gammaloop_process",
                            port_offset=(117 if arm == "main" else 118) if port_offset is None else port_offset, max_connections=128,
-                           card_factory=lambda c, _: card(root, arm, c), scientific_check=check)
-    original = suite.WorkerObserver
-    suite.WorkerObserver = lambda session, directory: Observer(session,directory,checkpoint_events=bool(case.checkpoint))
-    try:
-        return suite.run_case(args, case, repeat, cpus)
-    finally:
-        suite.WorkerObserver = original
+                           card_factory=lambda c, _: card(root, arm, c), scientific_check=check,
+                           observer=lambda session, directory: Observer(session,directory,checkpoint_events=bool(case.checkpoint)))
+    return suite.run_case(args, case, repeat, cpus)
 
 
 def pipeline(root, cpus):

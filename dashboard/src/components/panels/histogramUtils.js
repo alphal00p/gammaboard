@@ -52,7 +52,7 @@ export const signedLog10 = (value) => {
 export const formatSignedLogAxisValue = (value) => {
   const numeric = Number(value);
   if (!Number.isFinite(numeric)) return "n/a";
-  return `10^${formatCompactNumber(numeric, 2)}`;
+  return `10^${formatCompactNumber(numeric)}`;
 };
 
 export const histogramSignColorFromRaw = (rawValue) => {

@@ -37,15 +37,22 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
-      - run: cargo check --locked --workspace
-      - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      # The gammaloop and minimal feature sets are linted in the rust-features job.
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Check that the default build and the client stay free of optional backends
+        run: |
+          # The default build has FeynKit observables but must not compile GammaLoop.
+          dependencies=$(cargo tree --locked --edges normal --prefix none)
+          grep -E '^feynkit-observables v' <<< "$dependencies"
+          if grep -E '^(gammalooprs|gammaloop-api) v' <<< "$dependencies"; then exit 1; fi
+          client_dependencies=$(cargo tree --locked -p gammaboard-client --edges normal --prefix none)
+          if grep -E '^(gammaboard v|sqlx|symbolica|gammaloop)' <<< "$client_dependencies"; then exit 1; fi
       # Integration tests invoke both the service and the separate gb client.
       - run: cargo build --locked --workspace --bins
       - name: Check synthetic evaluator parity across native and process paths
         run: |
           cargo build --locked --example synthetic_evaluator
           target/debug/examples/synthetic_evaluator --check benchmarks/synthetic/args.json --samples 16 --repetitions 1
-          target/debug/examples/synthetic_evaluator --check benchmarks/synthetic/args.json --format json --samples 16 --repetitions 1
       - run: cargo test --locked --workspace
       - name: Test the standalone Rust SDK worker example
         # A separate workspace, as an external worker project would be.
@@ -132,10 +139,6 @@ jobs:
         env:
           BUILD_FEATURES: ${{ matrix.features }}
         run: |
-          # The default build has FeynKit observables but must not compile GammaLoop.
-          dependencies=$(cargo tree --locked --edges normal --prefix none)
-          grep -E '^feynkit-observables v' <<< "$dependencies"
-          if grep -E '^(gammalooprs|gammaloop-api) v' <<< "$dependencies"; then exit 1; fi
           if [[ "$BUILD_FEATURES" == gammaloop ]]; then
             flags=(--locked --features gammaloop)
           else
@@ -143,10 +146,7 @@ jobs:
             dependencies=$(cargo tree "${flags[@]}" --prefix none)
             if grep -E '^(symbolica|feynkit-observables) v' <<< "$dependencies"; then exit 1; fi
           fi
-          cargo clippy "${flags[@]}" --all-targets -- -D warnings
-          client_dependencies=$(cargo tree -p gammaboard-client --edges normal --prefix none)
-          if grep -E '^(gammaboard v|sqlx|symbolica|gammaloop)' <<< "$client_dependencies"; then exit 1; fi
-          cargo clippy -p gammaboard-client --all-targets -- -D warnings
+          cargo clippy --workspace "${flags[@]}" --all-targets -- -D warnings
           cargo build --workspace "${flags[@]}" --bins
           cargo test --workspace "${flags[@]}"
           cargo build "${flags[@]}" --example synthetic_evaluator

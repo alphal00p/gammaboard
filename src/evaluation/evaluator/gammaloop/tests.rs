@@ -3,8 +3,8 @@ use crate::Domain;
 use crate::core::SamplingConfig;
 use crate::evaluation::EvaluatorBatch;
 use crate::evaluation::Materializer;
-use crate::evaluation::evaluator::gammaloop_config::GammaLoopPreprocessing;
 use crate::sampling::{IdentityMaterializer, NaiveMonteCarloSamplerParams};
+use gammaboard_gammaloop::config::GammaLoopPreprocessing;
 
 #[test]
 fn missing_metadata_is_rejected_without_modifying_the_state() {

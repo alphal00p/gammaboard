@@ -152,17 +152,6 @@ pub fn parse_task_queue_toml(raw: &str) -> Result<TaskQueueFile, ApiError> {
     toml_template::parse_templated_toml(raw, "run-task payload")
 }
 
-/// Loads and parses a task file from disk.
-pub fn load_task_queue_file(path: &Path) -> Result<TaskQueueFile, ApiError> {
-    let raw = fs::read_to_string(path).map_err(|err| {
-        ApiError::Internal(format!(
-            "failed reading run-task TOML {}: {err}",
-            path.display()
-        ))
-    })?;
-    parse_task_queue_toml(&raw)
-}
-
 #[derive(Debug, Serialize)]
 pub struct RunValidation {
     pub name: String,

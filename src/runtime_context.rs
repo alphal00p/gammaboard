@@ -68,9 +68,6 @@ impl RuntimeContext {
         self.allow_local_processes = allowed;
         self
     }
-    pub fn local_processes_allowed(&self) -> bool {
-        !self.runtime_config.externally_managed || self.allow_local_processes
-    }
     pub fn require_local_processes(&self, action: &str) -> anyhow::Result<()> {
         crate::local_control::require_local_processes(
             self.runtime_config.externally_managed,

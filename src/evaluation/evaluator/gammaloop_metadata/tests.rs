@@ -321,7 +321,7 @@ fn named_filter_and_saved_numeric_reference_resolve_before_local_group_selection
 
 #[test]
 fn observable_components_bind_against_the_saved_definition() {
-    use super::super::gammaloop_config::{
+    use gammaboard_gammaloop::config::{
         BinSelector, CombinationProjection, ObservableComponent, TrainingProjection,
     };
     // The two-bin CosTheta replacement for the removed `afb` quantity.

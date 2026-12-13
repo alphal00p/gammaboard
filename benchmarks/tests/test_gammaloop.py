@@ -90,7 +90,7 @@ class TransportSummaryTests(unittest.TestCase):
             return dict(initialization_seconds=0.5, seconds=seconds, reference={})
 
         profile = {"rows": [dict(
-            batch_size=128, calls=3, samples=384, frame=dict(payload_bytes=1000),
+            batch_size=128, calls=3, samples=384,
             production=dict(
                 native_observables=mode([0.010, 0.012, 0.050]), process_observables=mode([0.011, 0.013, 0.014]),
                 native_values=mode([0.008, 0.008, 0.008]), process_values=mode([0.004, 0.004, 0.004]),

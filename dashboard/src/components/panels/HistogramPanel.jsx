@@ -458,7 +458,6 @@ const HistogramPanel = ({
             name: overlayName,
             color: overlayColor,
             rebinError: mergedOverlay.error,
-            suppressErrorBars: overlay?.suppress_error_bars === true,
             valueStep: projected.valueStep,
             relativeStep: projected.relativeStep,
             absError: projected.absError,

@@ -1,4 +1,4 @@
-# Rust process evaluator with nested/ragged Breit-Wigner domains.
+# Rust process evaluator on a nested, ragged domain of linear and quadratic forms.
 # Requires: Apptainer and `just process-rust-evaluator-sif`.
 # Scale: a small protocol example; normally seconds after image construction.
 # Run: ./gb run create process_api/examples/rust_evaluator/run.toml

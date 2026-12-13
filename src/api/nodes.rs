@@ -92,12 +92,6 @@ impl From<&RegisteredNode> for RemainingNode {
 }
 
 #[derive(Debug, Clone)]
-pub struct AutoRunNodesPlan {
-    pub requested_count: usize,
-    pub node_names: Vec<String>,
-}
-
-#[derive(Debug, Clone)]
 pub struct CreatedNodeLaunchRequest {
     pub request: NodeLaunchRequest,
     pub should_resolve_locally: bool,
@@ -142,15 +136,6 @@ pub async fn mark_node_launch_request_starting(
     update_node_launch_request_state(store, id, "starting", started_count, result, None).await
 }
 
-pub async fn mark_node_launch_request_fulfilled(
-    store: &impl ControlPlaneStore,
-    id: i64,
-    started_count: usize,
-    result: &JsonValue,
-) -> Result<NodeLaunchRequest, ApiError> {
-    update_node_launch_request_state(store, id, "fulfilled", started_count, result, None).await
-}
-
 pub async fn mark_node_launch_request_failed(
     store: &impl ControlPlaneStore,
     id: i64,
@@ -159,15 +144,6 @@ pub async fn mark_node_launch_request_failed(
     error: &str,
 ) -> Result<NodeLaunchRequest, ApiError> {
     update_node_launch_request_state(store, id, "failed", started_count, result, Some(error)).await
-}
-
-pub async fn mark_node_launch_request_canceled(
-    store: &impl ControlPlaneStore,
-    id: i64,
-    started_count: usize,
-    result: &JsonValue,
-) -> Result<NodeLaunchRequest, ApiError> {
-    update_node_launch_request_state(store, id, "canceled", started_count, result, None).await
 }
 
 async fn update_node_launch_request_state(
@@ -581,40 +557,6 @@ fn take_best_nodes(
         selected.push(node);
     }
     selected
-}
-
-/// Plans `w-N` node names for launching local node processes, skipping existing names.
-pub async fn plan_auto_run_nodes(
-    store: &impl ControlPlaneStore,
-    requested_count: usize,
-) -> Result<AutoRunNodesPlan, ApiError> {
-    if requested_count == 0 {
-        return Err(ApiError::BadRequest(
-            "requested node count must be greater than zero".to_string(),
-        ));
-    }
-
-    let existing = store
-        .list_nodes(None)
-        .await?
-        .into_iter()
-        .map(|node| node.name)
-        .collect::<HashSet<_>>();
-
-    let mut planned = Vec::with_capacity(requested_count);
-    let mut index = 1usize;
-    while planned.len() < requested_count {
-        let candidate = format!("w-{index}");
-        if !existing.contains(&candidate) && !planned.iter().any(|name| name == &candidate) {
-            planned.push(candidate);
-        }
-        index = index.saturating_add(1);
-    }
-
-    Ok(AutoRunNodesPlan {
-        requested_count,
-        node_names: planned,
-    })
 }
 
 /// Builds CLI arguments for launching one node process.

@@ -1,5 +1,5 @@
 # Python process evaluator returning a GammaLoop-compatible observable bundle.
-# Requires Python with the SDK and the gammaloop build feature; no physics state.
+# Requires Python with the SDK and a default (symbolica) build; no physics state.
 # Synthetic polynomial f(x)=6*x*(1-x), not a physics amplitude.
 # Run: ./gb run create process_api/examples/python_observables/run.toml
 

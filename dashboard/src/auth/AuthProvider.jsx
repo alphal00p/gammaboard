@@ -6,7 +6,6 @@ const AuthContext = createContext(null);
 export const AuthProvider = ({ children }) => {
   const [authEnabled, setAuthEnabled] = useState(true);
   const [authenticated, setAuthenticated] = useState(false);
-  const [allowLocalNodeSpawn, setAllowLocalNodeSpawn] = useState(true);
   const [sessionError, setSessionError] = useState(null);
   const [ready, setReady] = useState(false);
   const [dialogOpen, setDialogOpen] = useState(false);
@@ -19,12 +18,10 @@ export const AuthProvider = ({ children }) => {
       const response = await fetchSession();
       setAuthEnabled(response?.auth_enabled !== false);
       setAuthenticated(response?.authenticated === true && (response?.auth_enabled !== false || sessionStorage.getItem("gammaboard.readOnly") !== "true"));
-      setAllowLocalNodeSpawn(response?.allow_local_node_spawn !== false);
       setSessionError(null);
       setError(null);
     } catch (err) {
       setAuthenticated(false);
-      setAllowLocalNodeSpawn(true);
       setSessionError(err?.message || "Failed to check browser access");
       setError(err?.status === 401 ? null : err?.message || "Failed to load auth session");
     } finally {
@@ -79,7 +76,6 @@ export const AuthProvider = ({ children }) => {
     () => ({
       authenticated,
       authEnabled,
-      allowLocalNodeSpawn,
       ready,
       sessionError,
       busy,
@@ -94,7 +90,6 @@ export const AuthProvider = ({ children }) => {
     [
       authenticated,
       authEnabled,
-      allowLocalNodeSpawn,
       ready,
       sessionError,
       busy,

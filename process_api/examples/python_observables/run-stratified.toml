@@ -1,5 +1,5 @@
 # Same polynomial/histogram producer, with a stratified integral and histogram bins.
-# Requires Python with the SDK and the gammaloop build feature; no physics state.
+# Requires Python with the SDK and a default (symbolica) build; no physics state.
 # The exact integral of 6*x*(1-x) over [0,1] is 1.
 replacements = { python = "python3" }
 name = "python-observables-stratified"

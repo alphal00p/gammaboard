@@ -72,7 +72,6 @@ struct Worker {
     q2: f64,
     dimension_fixture: bool,
     metadata: Value,
-    evaluated: usize,
 }
 
 impl Worker {
@@ -116,7 +115,6 @@ impl Worker {
             q2: 1.0,
             dimension_fixture: false,
             metadata,
-            evaluated: 0,
         };
         worker.set_coordinate_mode(CoordinateMode::default());
         Ok(worker)
@@ -269,7 +267,6 @@ impl Worker {
         if values.iter().flatten().any(|v| !v.is_finite()) {
             return Err("nonfinite result".into());
         }
-        self.evaluated += count;
         let data = values
             .iter()
             .flat_map(|row| columns.iter().flat_map(move |&c| row[c].to_le_bytes()))
@@ -282,14 +279,13 @@ fn serve(writer: &mut impl Write) -> Result<()> {
     let mut reader = std::io::stdin().lock();
     let mut worker: Option<Worker> = None;
     while let Some(request) = wire::read_request(&mut reader)? {
-        let shutdown = request.method == "shutdown";
         let result = (|| -> Result<(Value, Vec<u8>)> {
             match request.method.as_str() {
                 "initialize" => {
                     if worker.is_some() {
                         return Err("already initialized".into());
                     }
-                    if request.params["protocol"] != "gammaboard-jsonrpc-v10"
+                    if request.params["protocol"] != wire::PROTOCOL
                         || request.params["role"] != "evaluator"
                     {
                         return Err("unsupported protocol or role".into());
@@ -308,7 +304,7 @@ fn serve(writer: &mut impl Write) -> Result<()> {
                     loaded.set_scale(q2)?;
                     loaded.set_coordinate_mode(CoordinateMode::from_args(&request.params["args"])?);
                     let reply = json!({
-                        "ok": true, "evaluation_protocol": "gammaboard-evaluation-v4",
+                        "ok": true, "evaluation_protocol": gammaboard_process::evaluation::EVALUATION_PROTOCOL,
                         "descriptor": loaded.descriptor(),
                         "metadata": loaded.metadata
                     });
@@ -319,17 +315,9 @@ fn serve(writer: &mut impl Write) -> Result<()> {
                     .as_mut()
                     .ok_or("not initialized")?
                     .evaluate(&request.params, &request.binary),
-                "metadata" => Ok((
-                    worker.as_ref().ok_or("not initialized")?.metadata.clone(),
-                    Vec::new(),
-                )),
                 "diagnostics" => {
                     worker.as_ref().ok_or("not initialized")?;
                     Ok((json!({"diagnostics": {}}), Vec::new()))
-                }
-                "shutdown" => {
-                    worker.as_ref().ok_or("not initialized")?;
-                    Ok((json!({"ok": true}), Vec::new()))
                 }
                 other => Err(format!("unknown method: {other}").into()),
             }
@@ -337,9 +325,6 @@ fn serve(writer: &mut impl Write) -> Result<()> {
         match result {
             Ok((value, bytes)) => wire::send_result(writer, &request.id, value, &bytes)?,
             Err(error) => wire::send_error(writer, &request.id, &error.to_string())?,
-        }
-        if shutdown {
-            break;
         }
     }
     Ok(())

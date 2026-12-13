@@ -52,7 +52,7 @@ specifies the complete sampling/evaluation contract.
 ## Development
 
 Native backends are optional: see [build features](docs/deployment.md#build-features)
-for minimal, Symbolica-only and full builds. The default includes all backends.
+for minimal, default (Symbolica and observables) and GammaLoop builds.
 
 `cargo test` runs Rust unit tests; `scripts/test_e2e.sh core` runs backend workflows
 and seeded recovery checks. Set `GAMMABOARD_TEST_DATABASE_URL` to a disposable

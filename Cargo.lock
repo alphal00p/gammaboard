@@ -2009,7 +2009,6 @@ dependencies = [
  "blake3",
  "chrono",
  "clap",
- "clap_complete",
  "ctrlc",
  "egobox-ego",
  "feynkit-observables",

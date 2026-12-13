@@ -122,8 +122,6 @@ class Fixture:
 
     @classmethod
     def from_snapshot(cls, *, snapshot, domain, init_args, evaluator_metadata=None):
-        self.domain = domain
-        discrete_cardinalities, continuous_dims = domain.require_rectangular_shape()
         instance = cls(
             domain=domain, evaluator_metadata=evaluator_metadata, **init_args
         )

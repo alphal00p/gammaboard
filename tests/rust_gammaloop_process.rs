@@ -1,5 +1,5 @@
 //! Acceptance tests using a separately built wrapper and an explicit saved state.
-//! Also run values_roundtrip with --no-default-features to exercise a GammaLoop-free host.
+//! The first two ignored tests also run on the default, GammaLoop-free host.
 use gammaboard::{
     AccumulatorConfig, Batch, Domain, EvalBatchOptions, EvaluatorBatch, EvaluatorConfig, Point,
 };

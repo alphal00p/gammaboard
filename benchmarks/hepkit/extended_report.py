@@ -86,21 +86,6 @@ def sections(root):
             values=[r['seconds']*1000 for r in rows]
             boundaries=', '.join(f'{n:,}' for n in sorted({r['samples'] for r in rows}))
             lines.append(f'| {arm} / {trigger} | {len(rows)} | {boundaries} | {median(values):.2f} | {min(values):.2f}–{max(values):.2f} |')
-    audit = root / 'cancellation-audit/comparison.json'
-    if audit.exists():
-        compared = json.loads(audit.read_text())
-        observations = {arm: {r['index']: r for r in data['contributions']} for arm, data in compared.items()}
-        lines += ['', '## Small NLO-bin numerical audit', '',
-                  'An ordinary JSON evaluator request isolates the affected top_log_pt bin before host reduction. '
-                  'The original failed tolerance remains a failed check; the rows below distinguish per-point '
-                  'evaluation differences from transport or merge differences. The audit is diagnostic, not timed.', '',
-                  '| Input index | Real output main → migration | Conditional bin weight main → migration | Entries main → migration |',
-                  '|---|---:|---:|---:|']
-        for index in sorted(observations['main'].keys() | observations['candidate'].keys()):
-            a, b = observations['main'].get(index), observations['candidate'].get(index)
-            if a and b:
-                lines.append(f"| {index} | {a['values'][0]:.16e} → {b['values'][0]:.16e} | "
-                             f"{a['conditional_bin_weight']:.16e} → {b['conditional_bin_weight']:.16e} | {a['entries']} → {b['entries']} |")
     wire = {arm: {} for arm in ("main", "candidate")}
     for arm in wire:
         for path in (root / arm / "wire").glob("*.json"):

@@ -433,7 +433,6 @@ export const buildHistogramOption = ({
               },
             ];
             if (
-              overlay.suppressErrorBars !== true &&
               Array.isArray(overlay.discreteAbsError) &&
               overlay.discreteAbsError.length > 0
             ) {
@@ -469,7 +468,7 @@ export const buildHistogramOption = ({
                   z: 8,
                   tooltip: {
                     valueFormatter: (value) =>
-                      Number.isFinite(Number(value)) ? formatScientific(Number(value), 6) : "n/a",
+                      formatScientific(value, 6),
                   },
                 },
               ]
@@ -626,7 +625,7 @@ export const buildHistogramOption = ({
           : []),
         ...valueSeries,
         ...overlaySeries.flatMap((overlay) => [
-          ...(overlay.suppressErrorBars !== true && Array.isArray(overlay.absError) && overlay.absError.length > 0
+          ...(Array.isArray(overlay.absError) && overlay.absError.length > 0
             ? [buildErrorBarSeries({ name: `${overlay.name} error`, data: overlay.absError, color: overlay.color })]
             : []),
           {
@@ -688,7 +687,7 @@ export const buildRelativeHistogramOption = ({
         },
         tooltip: {
           trigger: "axis",
-          valueFormatter: (value) => (Number.isFinite(Number(value)) ? formatScientific(Number(value), 6) : "n/a"),
+          valueFormatter: (value) => formatScientific(value, 6),
         },
         dataZoom: buildDataZoom(zoomRange, true, true, yZoomRange, true),
         series: [
@@ -746,7 +745,7 @@ export const buildRelativeHistogramOption = ({
       },
       tooltip: {
         trigger: "axis",
-        valueFormatter: (value) => (Number.isFinite(Number(value)) ? formatScientific(Number(value), 6) : "n/a"),
+        valueFormatter: (value) => formatScientific(value, 6),
       },
       dataZoom: buildDataZoom(zoomRange, true, true, yZoomRange, true),
       series: [
@@ -845,7 +844,7 @@ export const buildRatioHistogramOption = ({
         },
         tooltip: {
           trigger: "axis",
-          valueFormatter: (value) => (Number.isFinite(Number(value)) ? formatScientific(Number(value), 6) : "n/a"),
+          valueFormatter: (value) => formatScientific(value, 6),
         },
         dataZoom: buildDataZoom(zoomRange, true, true, yZoomRange, true),
         series: ratioSeries.flatMap((overlay, index) => [
@@ -903,7 +902,7 @@ export const buildRatioHistogramOption = ({
       },
       tooltip: {
         trigger: "axis",
-        valueFormatter: (value) => (Number.isFinite(Number(value)) ? formatScientific(Number(value), 6) : "n/a"),
+        valueFormatter: (value) => formatScientific(value, 6),
       },
       dataZoom: buildDataZoom(zoomRange, true, true, yZoomRange, true),
       series: ratioSeries.flatMap((overlay) => [

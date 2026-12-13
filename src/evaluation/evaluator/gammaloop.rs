@@ -1,29 +1,24 @@
 //! The in-process GammaLoop backend: the worker crate's evaluator behind the
 //! host's evaluator trait.
-pub use super::gammaloop_config::{
-    BinSelector, CombinationProjection, GammaLoopParams, ObservableComponent, TrainingProjection,
-};
 use crate::core::EngineResultExt;
 #[cfg(test)]
 use crate::{AccumulatorConfig, AccumulatorState, BatchResult};
 use crate::{Batch, EngineError, evaluation::Evaluator};
+pub use gammaboard_gammaloop::config::{
+    BinSelector, CombinationProjection, GammaLoopParams, ObservableComponent, TrainingProjection,
+};
 use gammaboard_process::Row;
 // The tests below reach these through `use super::*`.
 use serde_json::Value as JsonValue;
 #[cfg(test)]
-#[allow(unused_imports)]
 use {
     crate::evaluation::{EvalBatchOptions, GammaLoopAccumulatorState},
     gammaboard_gammaloop::havana_sample,
     gammaloop_api::state::State,
     gammalooprs::initialisation::initialise,
     gammalooprs::integrands::evaluation::EvaluationResult,
-    gammalooprs::integrands::process::{
-        EvaluationTarget, GaussianReferenceFunction, MomentumSpaceEvaluationInput, ProcessIntegrand,
-    },
-    gammalooprs::model::Model,
+    gammalooprs::integrands::process::{EvaluationTarget, GaussianReferenceFunction},
     gammalooprs::settings::RuntimeSettings,
-    gammalooprs::settings::runtime::SamplingSettings,
     gammalooprs::utils::F,
     serde_json::json,
     symbolica::numerical_integration::Sample,

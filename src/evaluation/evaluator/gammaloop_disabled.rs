@@ -1,4 +1,4 @@
-pub use super::gammaloop_config::{
+pub use gammaboard_gammaloop::config::{
     BinSelector, CombinationProjection, GammaLoopParams, ObservableComponent, TrainingProjection,
 };
 

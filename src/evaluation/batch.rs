@@ -133,18 +133,6 @@ impl Point {
             .find(|factor| factor.label == label)
             .map(|factor| factor.value)
     }
-
-    pub fn factor_product_matching(&self, mut predicate: impl FnMut(&str) -> bool) -> Option<f64> {
-        let mut product = 1.0_f64;
-        let mut matched = false;
-        for factor in &self.weight_factors {
-            if predicate(factor.label.as_str()) {
-                product *= factor.value;
-                matched = true;
-            }
-        }
-        matched.then_some(product)
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

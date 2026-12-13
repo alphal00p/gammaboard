@@ -272,7 +272,7 @@ const WorkersWorkspace = ({ workers, runs, isConnected, error, isLoading = false
       </Paper>
 
       {nodeView === "live" && (selectedWorker ? (
-        <WorkerDetailsPanel worker={selectedWorker} runs={runs} isConnected={isConnected} />
+        <WorkerDetailsPanel worker={selectedWorker} runs={runs} />
       ) : (
         <Alert severity="info">Select a node to view assignment and heartbeat details.</Alert>
       ))}

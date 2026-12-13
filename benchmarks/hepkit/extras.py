@@ -64,8 +64,6 @@ pub(super) fn persistent(state: &AccumulatorState) -> anyhow::Result<serde_json:
 
 def synthetic(root, cpus):
     complete_headlines(root,cpus)
-    from benchmarks.hepkit.cancellation import run as audit
-    audit(root,cpus)
     refresh_helpers(root)
     from benchmarks.hepkit.wire import run as wire
     wire(root,cpus)

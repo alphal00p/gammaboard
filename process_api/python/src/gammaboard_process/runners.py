@@ -387,9 +387,6 @@ class _BatchTransformWorker:
         return self.codec.encode(batch, nr_samples)
 
 
-_normalize_evaluator_values = normalize_values
-
-
 def _call_optional(obj: Any, name: str, fallback: Any, *args: Any) -> Any:
     method = getattr(obj, name, None)
     if method is None:

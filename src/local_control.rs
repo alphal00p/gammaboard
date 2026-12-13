@@ -84,10 +84,6 @@ pub async fn status(store: &PgStore) -> Result<Value> {
     );
     Ok(Value::Object(value))
 }
-pub async fn mark_started(store: &PgStore, run: i32) -> Result<()> {
-    sqlx::query("INSERT INTO gammaboard_run_starts(run_id) VALUES($1) ON CONFLICT(run_id) DO UPDATE SET started_at=now()").bind(run).execute(store.pool()).await?;
-    Ok(())
-}
 
 pub async fn request_stop(
     store: &PgStore,

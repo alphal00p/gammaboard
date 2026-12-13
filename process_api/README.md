@@ -237,11 +237,11 @@ inconclusive required check, `130` interrupted.
   a polynomial and one GammaLoop-format histogram bundle per input draw. Its
   [stratified observable run card](examples/python_observables/run-stratified.toml)
   uses stratified statistics for the integral and histogram bins.
-- [Rust/Apptainer evaluator](examples/rust_evaluator/README.md): a direct
-  wire implementation, including ragged coordinate layouts.
+- [Rust/Apptainer evaluator](examples/rust_evaluator/README.md): the Rust SDK,
+  including ragged coordinate layouts.
 - [Rust GammaLoop wrapper](examples/rust_gammaloop/README.md): the native
   evaluator behind the process API, with matching native/process run cards and
-  a values-only mode usable by hosts built without GammaLoop.
+  a values-only mode usable by hosts built with `--no-default-features`.
 
 See the [tutorial index and shared setup](examples/README.md). These tutorials are
 separate from the default dashboard run catalog.

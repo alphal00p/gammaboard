@@ -97,10 +97,6 @@ impl Batch {
         &self.weights
     }
 
-    pub fn weights_mut(&mut self) -> &mut [f64] {
-        &mut self.weights
-    }
-
     pub fn discrete_offsets(&self) -> &[usize] {
         &self.discrete_offsets
     }

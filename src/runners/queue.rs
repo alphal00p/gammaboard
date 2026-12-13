@@ -948,11 +948,6 @@ where
         }
     }
 
-    /// Keep the public result accessor on the same error-safe handoff path as a tick.
-    pub async fn get_processed(&mut self) -> Result<Vec<PreparedBatch>, StoreError> {
-        Ok(self.tick().await?.completed)
-    }
-
     async fn prepare_processed(&mut self) -> Result<(), StoreError> {
         self.drain_finished_insert().await?;
         self.ensure_insert_pump();

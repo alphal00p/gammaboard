@@ -4,49 +4,10 @@ use anyhow::{Context, Result, anyhow, bail};
 use std::os::unix::fs::PermissionsExt;
 use std::{
     fs,
-    io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::{SystemTime, UNIX_EPOCH},
 };
 use url::Url;
-
-pub fn reset_db(local: &LocalPostgresConfig, assume_yes: bool, database_url: &str) -> Result<()> {
-    delete_db(local, assume_yes)?;
-    start_db(local, database_url)?;
-    Ok(())
-}
-
-pub fn status_db(local: &LocalPostgresConfig, database_url: &str) -> Result<()> {
-    let initialized = is_cluster_initialized(local);
-    let running = if initialized {
-        is_db_running(local)?
-    } else {
-        false
-    };
-    let db_exists = if running {
-        Some(database_exists(local, database_url)?)
-    } else {
-        None
-    };
-    let healthy = if running {
-        Some(database_connection_healthy(local, database_url)?)
-    } else {
-        None
-    };
-
-    println!("initialized: {}", yes_no(initialized));
-    println!("running: {}", yes_no(running));
-    match db_exists {
-        Some(value) => println!("database_exists: {}", yes_no(value)),
-        None => println!("database_exists: unknown (postgres not running)"),
-    }
-    match healthy {
-        Some(value) => println!("connection_healthy: {}", yes_no(value)),
-        None => println!("connection_healthy: unknown (postgres not running)"),
-    }
-    Ok(())
-}
 
 fn init_db(local: &LocalPostgresConfig, database_url: &str) -> Result<()> {
     let connection = LocalDbConnection::from_url(database_url)?;
@@ -106,83 +67,6 @@ fn start_postgres(local: &LocalPostgresConfig, database_url: &str) -> Result<()>
             .arg("start"),
         "pg_ctl start",
     )
-}
-
-fn ensure_database(local: &LocalPostgresConfig, database_url: &str) -> Result<()> {
-    let connection = LocalDbConnection::from_url(database_url)?;
-    if !database_exists(local, database_url)? {
-        let socket_dir = ensure_absolute_dir(&local.socket_dir)?;
-        eprintln!("creating database '{}'", connection.database);
-        run_command(
-            Command::new("createdb")
-                .arg("-h")
-                .arg(&socket_dir)
-                .arg("-p")
-                .arg(connection.port.to_string())
-                .arg("-U")
-                .arg(&connection.user)
-                .arg(&connection.database),
-            "createdb",
-        )?;
-    } else {
-        eprintln!("database '{}' already exists", connection.database);
-    }
-    Ok(())
-}
-
-fn ensure_database_and_migrations(local: &LocalPostgresConfig, database_url: &str) -> Result<()> {
-    ensure_database(local, database_url)?;
-    let connection = LocalDbConnection::from_url(database_url)?;
-    eprintln!("applying migrations");
-    let migrations_dir = resolve_migrations_dir();
-    run_command(
-        Command::new("sqlx")
-            .arg("migrate")
-            .arg("run")
-            .arg("--source")
-            .arg(&migrations_dir)
-            .arg("--database-url")
-            .arg(database_url),
-        "sqlx migrate run",
-    )?;
-
-    eprintln!("enabling pg_stat_statements extension");
-    let socket_dir = ensure_absolute_dir(&local.socket_dir)?;
-    run_command(
-        Command::new("psql")
-            .arg("-h")
-            .arg(&socket_dir)
-            .arg("-p")
-            .arg(connection.port.to_string())
-            .arg("-U")
-            .arg(&connection.user)
-            .arg("-d")
-            .arg(&connection.database)
-            .arg("-c")
-            .arg("CREATE EXTENSION IF NOT EXISTS pg_stat_statements;"),
-        "psql create extension pg_stat_statements",
-    )?;
-
-    Ok(())
-}
-
-pub fn resolve_migrations_dir() -> String {
-    if let Ok(path) = std::env::var("GAMMABOARD_MIGRATIONS_DIR")
-        && !path.trim().is_empty()
-    {
-        return path;
-    }
-    let embedded = "/usr/local/share/gammaboard/migrations";
-    if Path::new(embedded).exists() {
-        return embedded.to_string();
-    }
-    "migrations".to_string()
-}
-
-pub fn start_db(local: &LocalPostgresConfig, database_url: &str) -> Result<()> {
-    require_commands(&["initdb", "pg_ctl", "createdb", "psql", "sqlx"])?;
-    start_postgres_cluster(local, database_url)?;
-    ensure_database_and_migrations(local, database_url)
 }
 
 pub fn start_postgres_cluster(local: &LocalPostgresConfig, database_url: &str) -> Result<()> {
@@ -284,121 +168,6 @@ pub fn stop_db(local: &LocalPostgresConfig) -> Result<()> {
     }
 }
 
-pub fn delete_db(local: &LocalPostgresConfig, assume_yes: bool) -> Result<()> {
-    confirm(
-        assume_yes,
-        "db delete",
-        &format!(
-            "Delete local postgres state? This deletes '{}' and '{}'.",
-            local.data_dir, local.socket_dir
-        ),
-    )?;
-    stop_db(local)?;
-    let removed_data = remove_path_if_exists(&local.data_dir)?;
-    let removed_socket = remove_path_if_exists(&local.socket_dir)?;
-    if !removed_data && !removed_socket {
-        eprintln!("nothing to delete (no local postgres state found)");
-    } else {
-        if removed_data {
-            eprintln!("deleted {}", local.data_dir);
-        }
-        if removed_socket {
-            eprintln!("deleted {}", local.socket_dir);
-        }
-    }
-    Ok(())
-}
-
-fn confirm(assume_yes: bool, command: &str, prompt: &str) -> Result<()> {
-    if assume_yes {
-        return Ok(());
-    }
-    if !io::stdin().is_terminal() {
-        bail!("{command} requires --yes in non-interactive mode");
-    }
-
-    print!("{prompt} [y/N]: ");
-    io::stdout().flush().context("failed to flush stdout")?;
-    let mut line = String::new();
-    io::stdin()
-        .read_line(&mut line)
-        .context("failed reading confirmation response")?;
-    let answer = line.trim().to_ascii_lowercase();
-    if answer == "y" || answer == "yes" {
-        Ok(())
-    } else {
-        bail!("aborted {command}");
-    }
-}
-
-pub fn backup_db(database_url: &str, output: Option<PathBuf>) -> Result<()> {
-    require_commands(&["pg_dump"])?;
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .context("system clock moved backwards")?
-        .as_secs();
-    let output_path =
-        output.unwrap_or_else(|| PathBuf::from(format!("backups/gammaboard-{timestamp}.dump")));
-    if let Some(parent) = output_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create {}", parent.display()))?;
-    }
-    run_command(
-        Command::new("pg_dump")
-            .arg("--format=custom")
-            .arg("--file")
-            .arg(&output_path)
-            .arg(database_url),
-        "pg_dump",
-    )?;
-    println!("{}", output_path.display());
-    Ok(())
-}
-
-pub fn restore_db(
-    local: &LocalPostgresConfig,
-    database_url: &str,
-    backup: &Path,
-    assume_yes: bool,
-) -> Result<()> {
-    if !backup.is_file() {
-        bail!(
-            "backup does not exist or is not a file: {}",
-            backup.display()
-        );
-    }
-    confirm(
-        assume_yes,
-        "db restore",
-        "Replace the configured database with this backup? Current data will be overwritten.",
-    )?;
-    require_commands(&["initdb", "pg_ctl", "createdb", "psql", "sqlx", "pg_restore"])?;
-    start_postgres_cluster(local, database_url)?;
-    ensure_database(local, database_url)?;
-    run_command(
-        Command::new("psql")
-            .arg("--variable=ON_ERROR_STOP=1")
-            .arg(database_url)
-            .arg("--command")
-            .arg("DROP SCHEMA public CASCADE; CREATE SCHEMA public;"),
-        "psql reset public schema",
-    )?;
-    run_command(
-        Command::new("pg_restore")
-            .arg("--no-owner")
-            .arg("--exit-on-error")
-            .arg("--dbname")
-            .arg(database_url)
-            .arg(backup),
-        "pg_restore",
-    )?;
-    ensure_database_and_migrations(local, database_url)?;
-    println!("restored {}", backup.display());
-    Ok(())
-}
-
 fn is_cluster_initialized(local: &LocalPostgresConfig) -> bool {
     Path::new(&local.data_dir).join("PG_VERSION").is_file()
 }
@@ -414,63 +183,6 @@ pub fn is_db_running(local: &LocalPostgresConfig) -> Result<bool> {
         .status()
         .context("failed to spawn pg_ctl status")?;
     Ok(output.success())
-}
-
-fn database_exists(local: &LocalPostgresConfig, database_url: &str) -> Result<bool> {
-    let connection = LocalDbConnection::from_url(database_url)?;
-    let query = format!(
-        "SELECT EXISTS(SELECT 1 FROM pg_database WHERE datname = '{}');",
-        escape_sql_literal(&connection.database)
-    );
-    let output = run_psql_query(local, &connection, "template1", &query)?;
-    match output.trim() {
-        "t" => Ok(true),
-        "f" => Ok(false),
-        other => bail!("unexpected database_exists query output: {other}"),
-    }
-}
-
-fn database_connection_healthy(local: &LocalPostgresConfig, database_url: &str) -> Result<bool> {
-    let connection = LocalDbConnection::from_url(database_url)?;
-    let output = run_psql_query(local, &connection, &connection.database, "SELECT 1;")?;
-    Ok(output.trim() == "1")
-}
-
-fn run_psql_query(
-    local: &LocalPostgresConfig,
-    connection: &LocalDbConnection,
-    database: &str,
-    sql: &str,
-) -> Result<String> {
-    let socket_dir = ensure_absolute_dir(&local.socket_dir)?;
-    let output = Command::new("psql")
-        .arg("-h")
-        .arg(&socket_dir)
-        .arg("-p")
-        .arg(connection.port.to_string())
-        .arg("-U")
-        .arg(&connection.user)
-        .arg("-d")
-        .arg(database)
-        .arg("-t")
-        .arg("-A")
-        .arg("-c")
-        .arg(sql)
-        .output()
-        .context("failed to spawn psql")?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        bail!("psql query failed with status {}: {stderr}", output.status);
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
-}
-
-fn escape_sql_literal(value: &str) -> String {
-    value.replace('\'', "''")
-}
-
-fn yes_no(value: bool) -> &'static str {
-    if value { "yes" } else { "no" }
 }
 
 fn run_command(command: &mut Command, label: &str) -> Result<()> {
@@ -563,22 +275,8 @@ fn ensure_postgres_data_dir_permissions(local: &LocalPostgresConfig) -> Result<(
     Ok(())
 }
 
-fn remove_path_if_exists(path: &str) -> Result<bool> {
-    let path = Path::new(path);
-    if !path.exists() {
-        return Ok(false);
-    }
-    if path.is_dir() {
-        fs::remove_dir_all(path).with_context(|| format!("failed to remove {}", path.display()))?;
-    } else {
-        fs::remove_file(path).with_context(|| format!("failed to remove {}", path.display()))?;
-    }
-    Ok(true)
-}
-
 struct LocalDbConnection {
     user: String,
-    database: String,
     port: u16,
 }
 
@@ -591,21 +289,15 @@ impl LocalDbConnection {
         if user.is_empty() {
             return Err(anyhow!("database.url must include a username"));
         }
-        let database = url
-            .path_segments()
+        url.path_segments()
             .and_then(|mut segments| segments.next_back())
             .map(str::trim)
             .filter(|value| !value.is_empty())
-            .ok_or_else(|| anyhow!("database.url must include a database name path"))?
-            .to_string();
+            .ok_or_else(|| anyhow!("database.url must include a database name path"))?;
         let port = url.port().ok_or_else(|| {
             anyhow!("database.url must include an explicit port for local postgres commands")
         })?;
-        Ok(Self {
-            user,
-            database,
-            port,
-        })
+        Ok(Self { user, port })
     }
 }
 
