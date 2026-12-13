@@ -117,6 +117,8 @@
   generation on durable writes. Repeated run starts avoid locking the fleet.
 - Slurm shutdown can confirm an acknowledged stop after the last HTTP response
   is lost by checking the matching final receipt and owned jobs.
+- When a batch fails quickly, another active evaluator gets first chance at
+  the retry. This limits repeated failures on a single worker.
 - Performance telemetry is stored as additive series. Each report is one statement
   that adds the change since the worker's previous report to 2-second bins covering
   the task's last five minutes, to all-time bins (at most 600 per role, coarsened by

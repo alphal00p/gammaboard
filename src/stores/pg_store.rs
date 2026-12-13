@@ -1167,7 +1167,8 @@ impl WorkQueueStore for PgStore {
                 Option<chrono::DateTime<chrono::Utc>>,
             )> = sqlx::query_as(
                 "SELECT id, status,
-                    CASE WHEN status='claimed' THEN claimed_by_node_name END, claimed_at
+                    CASE WHEN status='claimed' THEN claimed_by_node_name END,
+                    CASE WHEN status='claimed' THEN claimed_at END
              FROM batches
              WHERE run_id=$1 AND task_id=$2 AND id>$3 AND status<>'completed'
              ORDER BY id LIMIT 1",

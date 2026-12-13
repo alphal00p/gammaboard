@@ -401,11 +401,17 @@ placement, waits without restoring or saving. Completed task/stage history is
 separate from the live accumulator. A new publishing stage cannot reuse a previous
 stage's live result as evidence that it has already sampled.
 
-Claims and submissions use ownership tokens. An expired/superseded worker cannot
-publish its late result as the current claim. Batch errors follow the queue retry
-policy (`max_batch_retries`); claims lost to an expired lease count separately
-(`max_batch_reclaims`). Persistent failures fail visibly. Callback errors
-and native panics become task/batch failures rather than accepted numerical data.
+Claims and submissions use ownership tokens. A worker with a revoked claim
+cannot publish a late result under a newer claim. Batch errors follow the
+queue retry policy (`max_batch_retries`); claims lost to an expired lease count
+separately (`max_batch_reclaims`). If an evaluator rejects a batch
+quickly and another evaluator is active on the run, that peer gets first
+chance at the retry. The original worker can process other batches and
+can reclaim the rejected batch two seconds after its previous claim began.
+A single evaluator can retry immediately. This preserves the original input,
+ordering of feedback and retry limit. Persistent failures still fail the task.
+Callback errors and native panics become task/batch failures rather than
+accepted numerical data.
 
 Recovery preserves accepted history, not exactly-once external side effects.
 Materialization, evaluation, and feedback after a checkpoint can be replayed.
