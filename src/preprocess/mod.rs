@@ -87,8 +87,9 @@ pub fn prepare_run(config: RunDefinition) -> Result<PreparedRun, EngineError> {
             )
         }
     };
-    if let Some(evaluator @ crate::EvaluatorConfig::ProcessEvaluator { .. }) =
-        &mut integration_params.evaluator
+    // Process evaluators, also as group_mean children, cache one discovery probe.
+    if let Some(evaluator) = &mut integration_params.evaluator
+        && evaluator.needs_discovery()
     {
         evaluator.discover()?;
     }
@@ -105,10 +106,8 @@ pub fn prepare_run(config: RunDefinition) -> Result<PreparedRun, EngineError> {
             | RunTaskSpec::PlotLine {
                 evaluator: Some(crate::core::EvaluatorSourceSpec::Config { config }),
                 ..
-            } => {
-                if matches!(config, crate::EvaluatorConfig::ProcessEvaluator { .. }) {
-                    config.discover()?;
-                }
+            } if config.needs_discovery() => {
+                config.discover()?;
             }
             _ => {}
         }

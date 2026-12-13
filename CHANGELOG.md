@@ -101,6 +101,22 @@
   [Slurm guide](ops/slurm/README.md#debian-13-trixie-image).
 - The unit evaluator gains `observables.weight_scale` and
   `emulate_fast_math_library` for reproducing subnormal-weight failures.
+- The [grouped evaluator](docs/group-mean.md) treats several correlated views as
+  one independent draw for feedback, estimates, bin moments, stops and retries.
+  A view that reports a numerical failure causes the batch to fail.
+- GammaLoop components can combine bins from several observables on the same
+  draw. A bin selector can name its observable explicitly. See the
+  [component examples](docs/config.md).
+- Process evaluators can request the total point weight on every call through
+  [`input_weights`](process_api/protocol.md). The GammaLoop wrapper requires a
+  host that supports this capability. Upgrade the host before using the new
+  wrapper. The Python and Rust SDKs opt in per evaluator.
+- Workers can recover their intended assignment across a short database
+  outage. A replacement, pause or unassignment during recovery takes effect
+  before work resumes. PostgreSQL checks sampler ownership and checkpoint
+  generation on durable writes. Repeated run starts avoid locking the fleet.
+- Slurm shutdown can confirm an acknowledged stop after the last HTTP response
+  is lost by checking the matching final receipt and owned jobs.
 - Performance telemetry is stored as additive series. Each report is one statement
   that adds the change since the worker's previous report to 2-second bins covering
   the task's last five minutes, to all-time bins (at most 600 per role, coarsened by

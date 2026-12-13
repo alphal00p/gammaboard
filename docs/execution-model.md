@@ -268,6 +268,14 @@ Invalid dimensions, non-finite values, or overflowing accumulator moments reject
 the whole result. They do not silently remove samples, substitute zero, publish
 partial accumulator updates, or feed the sampler an accepted partial result.
 
+### Multiple views of one sample
+
+The [`group_mean` evaluator](group-mean.md) accepts a packed point. It
+uses the child evaluator on each view and sends one result per point.
+The outer weight is shared equally across the child calls. Observable
+contributions are combined before forming moments. The sampler receives
+one feedback value per packed point, and retries repeat entire points.
+
 ### GammaLoop/observable output
 
 Evaluators emit one numerical result per draw, excluding the outer sampling

@@ -1,6 +1,12 @@
 import { expect, test } from "vitest";
 import { fieldHelp } from "./fieldHelp";
 
+test("training help covers grouped views and cross-observable components", () => {
+  const help = fieldHelp("training_projection");
+  expect(help).toContain("one or more observables");
+  expect(help).toContain("average of the views");
+});
+
 test("campaign pulls and coverage have their own scope", () => {
   expect(fieldHelp("", "real pull (σ)", "campaign_children")).toContain("child target");
   expect(fieldHelp("coverage", "Partial result", "campaign_combined_result")).toContain("not measured zeros");

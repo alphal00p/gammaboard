@@ -1,5 +1,8 @@
 use super::*;
-use feynkit_observables::ObservableBundleDefinition;
+use feynkit_observables::{
+    BinContribution, HistogramSample, HistogramStatisticsSnapshot, ObservableBundleDefinition,
+    ObservableSample,
+};
 use gammaloop_api::state_metadata::*;
 use gammalooprs::integrands::process::sampling::SamplingCatalogueInputs;
 use std::{fs, path::Path};
@@ -324,12 +327,15 @@ fn observable_components_bind_against_the_saved_definition() {
     use gammaboard_gammaloop::config::{
         BinSelector, CombinationProjection, ObservableComponent, TrainingProjection,
     };
-    // The two-bin CosTheta replacement for the removed `afb` quantity.
+    // The two-bin CosTheta replacement for the removed `afb` quantity, beside a
+    // one-bin total `b_all` that precedes it in the definition.
     let settings = json!({
         "quantities":{"b_cos":{"type":"particle","pdgs":[5],"computation":"scalar",
             "quantity":"CosTheta","beam_pdg":11}},
         "observables":{"b_hemispheres":{"quantity":"b_cos","phase":"real","x_min":-1.0,
-            "x_max":1.0,"n_bins":2,"include_upper_edge":true,"covariance":{"type":"full"}}}
+            "x_max":1.0,"n_bins":2,"include_upper_edge":true,"covariance":{"type":"full"}},
+            "b_all":{"quantity":"b_cos","phase":"real","x_min":-1.0,"x_max":1.0,"n_bins":1,
+            "include_upper_edge":true}}
     });
     let definition =
         ObservableBundleDefinition::new(&serde_json::from_value(settings.clone()).unwrap())
@@ -368,10 +374,14 @@ fn observable_components_bind_against_the_saved_definition() {
             }),
             ..Default::default()
         };
-        descriptor(&*inspect(&params)?, &params)
+        let description = inspect(&params)?;
+        Ok::<_, EngineError>((
+            descriptor(&description, &params)?,
+            description.observable_components(&params)?,
+        ))
     };
     let valid = component("b_hemispheres", 1.into());
-    let bound = descriptor(true, true, valid.clone(), false).unwrap();
+    let (bound, _) = descriptor(true, true, valid.clone(), false).unwrap();
     assert_eq!(bound.components, ["real", "imag", "afb"]);
     assert_eq!(
         bound.scalar_projection,
@@ -418,6 +428,67 @@ fn observable_components_bind_against_the_saved_definition() {
         (true, true, valid.clone(), true, "reference_gaussian"),
     ] {
         let error = descriptor(observables, accumulation, component, gaussian).unwrap_err();
+        assert!(error.to_string().contains(message), "{error}");
+    }
+    // F − B − ⅛·all with a qualified `b_all`, bound to the saved definition's
+    // positions, which prepared samples carry.
+    let ratio = ObservableComponent {
+        bins: vec![
+            (1.into(), 1.0),
+            (0.into(), -1.0),
+            (BinSelector::qualified("b_all", 0), -0.125),
+        ],
+        ..valid.clone()
+    };
+    let (bound, components) = descriptor(true, true, ratio.clone(), false).unwrap();
+    assert_eq!(bound.components, ["real", "imag", "afb"]);
+    let fill = |index, weight| BinContribution {
+        index,
+        weight,
+        entry_count: 1,
+        mitigated_fill_count: 0,
+    };
+    let in_range = |entries| HistogramStatisticsSnapshot {
+        in_range_entry_count: entries,
+        ..Default::default()
+    };
+    let sample = ObservableSample::new(
+        &definition,
+        vec![
+            HistogramSample {
+                observable_index: 0,
+                bins: vec![fill(0, 8.0)],
+                statistics: in_range(1),
+            },
+            HistogramSample {
+                observable_index: 1,
+                bins: vec![fill(0, 3.0), fill(1, 5.0)],
+                statistics: in_range(2),
+            },
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        components[0].1.value(&sample, 2.0).unwrap(),
+        (5.0 - 3.0 - 8.0 / 8.0) / 2.0
+    );
+    for (bin, message) in [
+        (
+            BinSelector::qualified("b_all", 3),
+            "selects bin 3 of 'b_all'",
+        ),
+        (
+            BinSelector::qualified("b_hemispheres", 1),
+            "selects canonical bin 1 of 'b_hemispheres' twice",
+        ),
+        (
+            BinSelector::qualified("b", 0),
+            "names 'b', which is not a configured observable",
+        ),
+    ] {
+        let mut component = ratio.clone();
+        component.bins.push((bin, 1.0));
+        let error = descriptor(true, true, component, false).unwrap_err();
         assert!(error.to_string().contains(message), "{error}");
     }
 }

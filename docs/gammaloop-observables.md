@@ -102,12 +102,19 @@ component](config.md).
 - Checkpoints reuse shared definitions and retain complete recorded moments. Retry IDs and
   ordered, exactly-once merging remain GammaBoard's responsibility.
 
-The process evaluator contract is `gammaboard-evaluation-v4`. Requests for
-observables append one finite outer weight per draw to the coordinate binary block.
-Python callbacks receive these in `request.weights`; numerical outputs remain
-unweighted. FeynKit contributions already include the weights. The per-draw
+The process evaluator contract is `gammaboard-evaluation-v4`. The GammaLoop
+process worker negotiates [input weights](../process_api/protocol.md#input-weights)
+on all evaluations, including scalar training. Other workers can opt in, or
+continue receiving weights only on observable requests. Each weight follows the
+coordinates in a single binary block. Python callbacks receive them in
+`request.weights`. Numerical outputs remain unweighted. FeynKit contributions
+already include the weights. The per-draw
 snapshot channel remains unweighted and is reduced by the host. Sampler JSON-RPC
 and feedback semantics remain v10.
+
+For [correlated views](group-mean.md), the child receives a share of the
+outer weight on each view. The group combines sparse fills before computing
+moments so each independent draw contributes once to each bin's uncertainty.
 
 ## Results and deployment
 

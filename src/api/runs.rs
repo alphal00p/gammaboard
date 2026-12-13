@@ -2092,6 +2092,36 @@ accumulator = { config = "scalar" }
     }
 
     #[test]
+    fn group_mean_run_samples_packed_views_and_rejects_discrete_children() {
+        let raw = r#"
+name = "group-mean"
+
+[evaluator]
+kind = "group_mean"
+views = 2
+child = { kind = "unit", continuous_dims = 2 }
+
+[[task_queue]]
+kind = "sample"
+stop_condition = { max_samples = 8 }
+accumulator = { config = "scalar" }
+sampler = { config = { kind = "naive_monte_carlo" } }
+"#;
+        let processed = prepare_run(parse_run_add_config_toml(raw).unwrap()).unwrap();
+        assert_eq!(processed.domain, Domain::continuous(4));
+        let validation = validate_run(parse_run_add_config_toml(raw).unwrap(), true).unwrap();
+        assert_eq!(validation.runtime_probes, 1);
+
+        let discrete = raw.replace(
+            "continuous_dims = 2",
+            "continuous_dims = 2, discrete_dims = 1",
+        );
+        let error = prepare_run(parse_run_add_config_toml(&discrete).unwrap())
+            .expect_err("discrete views must be rejected");
+        assert!(error.to_string().contains("purely continuous"), "{error}");
+    }
+
+    #[test]
     fn parse_run_add_allows_controller_only_run_without_root_evaluator() {
         let config = parse_run_add_config_toml(
             r#"

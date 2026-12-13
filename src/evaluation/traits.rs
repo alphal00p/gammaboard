@@ -3,6 +3,7 @@ use crate::Domain;
 use crate::core::{AccumulatorConfig, EngineError};
 use crate::sampling::LatentBatch;
 use serde_json::{Value as JsonValue, json};
+use std::num::NonZeroUsize;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct EvalBatchOptions<'a> {
@@ -119,6 +120,12 @@ pub trait Evaluator: Send {
     }
     fn diagnostics(&mut self) -> JsonValue {
         json!({})
+    }
+    /// Evaluations behind each emitted sample, which native diagnostics count in
+    /// `count_total`. Only requests with diagnostics query it; an evaluator that
+    /// averages correlated views reports every evaluated view.
+    fn evaluations_per_sample(&self) -> NonZeroUsize {
+        NonZeroUsize::MIN
     }
 
     /// The single implementation hook. Components are descriptor names; callers

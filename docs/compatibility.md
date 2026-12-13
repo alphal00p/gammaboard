@@ -3,6 +3,13 @@
 Install matching service, client, workers, dashboard, process SDK and deployment
 helper revisions. Package versions alone do not establish format compatibility.
 
+The optional [input weight negotiation](../process_api/protocol.md) keeps
+the existing v3 framing for evaluators that do not opt in. A current
+`gammaloop_process` worker requires a host that sends the negotiated
+weights even on values-only requests. Upgrade the host first. Deploy
+[grouped draws](group-mean.md) and cross-observable component selectors
+only on workers that understand the new run-card fields.
+
 ## Version matrix
 
 | Contract | Current version |

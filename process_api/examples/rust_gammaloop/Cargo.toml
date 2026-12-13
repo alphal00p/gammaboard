@@ -32,3 +32,7 @@ gammaloop_api = { git = "https://github.com/alphal00p/gammaloop", rev = "323cf46
 symbolica = { version = "3.0.1", optional = true, default-features = false, features = ["integer-gmp", "float-mpfr", "native_code_generation", "serde"] }
 clap = { version = "4.5", features = ["derive"], optional = true }
 libc = { version = "0.2", optional = true }
+
+[dev-dependencies]
+# Run cards are TOML; the settings tests parse them as written.
+toml = "1.1"

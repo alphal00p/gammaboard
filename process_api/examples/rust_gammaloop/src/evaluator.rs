@@ -427,13 +427,13 @@ impl GammaLoopEvaluator {
             let values = outputs
                 .iter()
                 .map(|output| match output {
-                    Output::Real => value.re,
-                    Output::Imag => value.im,
+                    Output::Real => Ok(value.re),
+                    Output::Imag => Ok(value.im),
                     Output::Observable(index) => self.observable_components[*index]
                         .1
                         .value(prepared.as_ref().expect("prepared above"), point.weight),
                 })
-                .collect();
+                .collect::<Result<Vec<_>, Error>>()?;
             emit(PointOutput {
                 values,
                 result: &result,

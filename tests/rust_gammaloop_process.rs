@@ -401,3 +401,579 @@ async fn native_and_process_publications_restore_the_same_observables() -> anyho
     }
     Ok(())
 }
+
+/// `group_mean` over native and process GammaLoop children, against the same views
+/// evaluated alone and averaged by hand.
+#[cfg(feature = "gammaloop")]
+mod group_mean {
+    use super::{batch, setup};
+    use anyhow::{Result, ensure};
+    use gammaboard::evaluation::GroupMeanParams;
+    use gammaboard::evaluation::observables::{BinContribution, HistogramStatisticsSnapshot};
+    use gammaboard::{
+        AccumulatorConfig, Batch, BatchResult, Domain, EvalBatchOptions, EvaluationRequest,
+        Evaluator, EvaluatorBatch, EvaluatorConfig, ObservableTrainingProjection, Point,
+        SampleOutput, evaluate_requested,
+    };
+    use serde_json::json;
+    use std::collections::BTreeMap;
+    use std::num::NonZeroUsize;
+
+    /// Views per packed draw.
+    const VIEWS: usize = 3;
+
+    /// Bound relative to the summed magnitudes. Plain and compensated sums, and the view
+    /// weights `W/n` and `W·(1/n)`, agree far more closely, while lost, repeated or
+    /// misassigned weights and views change results by O(1).
+    const TOLERANCE: f64 = 1e-12;
+
+    /// A mean of view terms and the mean of their magnitudes, which bounds its rounding.
+    #[derive(Clone, Copy, Default)]
+    struct Mean {
+        value: f64,
+        scale: f64,
+    }
+
+    impl Mean {
+        fn add(&mut self, term: f64) {
+            self.value += term;
+            self.scale += term.abs();
+        }
+    }
+
+    /// Sparse fills of one bin summed over views or draws; `scale` sums their magnitudes.
+    #[derive(Default)]
+    struct Fill {
+        weight: f64,
+        scale: f64,
+        entries: usize,
+        mitigated: usize,
+    }
+
+    impl Fill {
+        fn add(&mut self, other: &Self) {
+            self.weight += other.weight;
+            self.scale += other.scale;
+            self.entries += other.entries;
+            self.mitigated += other.mitigated;
+        }
+    }
+
+    impl From<&BinContribution> for Fill {
+        fn from(bin: &BinContribution) -> Self {
+            Self {
+                weight: bin.weight,
+                scale: bin.weight.abs(),
+                entries: bin.entry_count,
+                mitigated: bin.mitigated_fill_count,
+            }
+        }
+    }
+
+    /// The sample `group_mean` must emit for one draw, formed from its views evaluated
+    /// alone, each as a point carrying the weight share `W/n`.
+    #[derive(Default)]
+    struct ManualDraw {
+        /// Means of `[real, imag]` and of the Jacobian-weighted integrand details.
+        values: [Mean; 2],
+        details: [Mean; 2],
+        counters: [i64; 9],
+        /// Fills coalesced by observable and bin index; flow bins follow the bins.
+        fills: BTreeMap<(usize, usize), Fill>,
+        statistics: BTreeMap<usize, HistogramStatisticsSnapshot>,
+    }
+
+    impl ManualDraw {
+        fn new(views: &[SampleOutput; VIEWS]) -> Self {
+            let mut draw = Self::default();
+            for view in views {
+                for (mean, &term) in draw.values.iter_mut().zip(&view.values) {
+                    mean.add(term);
+                }
+                let details = view.evaluation.expect("requested details");
+                let jacobian = details.parameterization_jacobian.unwrap_or(1.0);
+                let terms = [details.integrand_value_re, details.integrand_value_im];
+                for (mean, term) in draw.details.iter_mut().zip(terms) {
+                    mean.add(term * jacobian);
+                }
+                let diagnostics = view.diagnostics.as_ref().expect("requested diagnostics");
+                add_counters(&mut draw.counters, counters(diagnostics));
+                let contribution = view
+                    .observable_sample
+                    .as_ref()
+                    .expect("requested observables");
+                for histogram in contribution.sample.histograms() {
+                    let index = histogram.observable_index;
+                    add_statistics(
+                        draw.statistics.entry(index).or_default(),
+                        &histogram.statistics,
+                    );
+                    for bin in &histogram.bins {
+                        draw.fills
+                            .entry((index, bin.index))
+                            .or_default()
+                            .add(&Fill::from(bin));
+                    }
+                }
+            }
+            for mean in draw.values.iter_mut().chain(&mut draw.details) {
+                mean.value /= VIEWS as f64;
+                mean.scale /= VIEWS as f64;
+            }
+            draw
+        }
+    }
+
+    /// Integer diagnostics, which add up over views and draws; timings are measured.
+    fn counters(diagnostics: &gammaboard_process::SampleDiagnostics) -> [i64; 9] {
+        [
+            diagnostics.count_total,
+            diagnostics.count_double_precision,
+            diagnostics.count_quad_precision,
+            diagnostics.count_arb_precision,
+            diagnostics.count_nan,
+            diagnostics.count_nan_or_unstable,
+            diagnostics.count_loop_momenta_escalated,
+            diagnostics.total_generated_events,
+            diagnostics.total_accepted_events,
+        ]
+    }
+
+    fn add_counters(total: &mut [i64; 9], counts: [i64; 9]) {
+        for (sum, count) in total.iter_mut().zip(counts) {
+            *sum += count;
+        }
+    }
+
+    fn add_statistics(
+        total: &mut HistogramStatisticsSnapshot,
+        other: &HistogramStatisticsSnapshot,
+    ) {
+        total.in_range_entry_count += other.in_range_entry_count;
+        total.nan_value_count += other.nan_value_count;
+        total.mitigated_cluster_count += other.mitigated_cluster_count;
+    }
+
+    fn assert_close(actual: f64, expected: f64, scale: f64, what: &str) {
+        assert!(
+            (actual - expected).abs() <= TOLERANCE * scale,
+            "{what}: {actual:e} differs from {expected:e} at scale {scale:e}"
+        );
+    }
+
+    /// The training projection of a draw's mean, with a bound on its magnitude.
+    fn project(projection: &ObservableTrainingProjection, [re, im]: [Mean; 2]) -> (f64, f64) {
+        match projection {
+            ObservableTrainingProjection::Real => (re.value, re.scale),
+            ObservableTrainingProjection::Imag => (im.value, im.scale),
+            ObservableTrainingProjection::Abs => (re.value.hypot(im.value), re.scale + im.scale),
+            ObservableTrainingProjection::AbsSq => (
+                re.value * re.value + im.value * im.value,
+                (re.scale + im.scale).powi(2),
+            ),
+            ObservableTrainingProjection::Component(name) => {
+                panic!("this check projects complex means, not the component {name}")
+            }
+        }
+    }
+
+    /// One emitted draw against the same draw formed by hand.
+    fn assert_draw(group: &str, index: usize, expected: &ManualDraw, actual: &SampleOutput) {
+        let what = |quantity: &str| format!("{group} group, draw {index}: {quantity}");
+        for (&value, mean) in actual.values.iter().zip(&expected.values) {
+            assert_close(value, mean.value, mean.scale, &what("mean value"));
+        }
+        let details = actual.evaluation.expect("requested details");
+        // The views' Jacobians are already applied; the packed draw has none of its own.
+        assert_eq!(
+            details.parameterization_jacobian,
+            None,
+            "{}",
+            what("Jacobian")
+        );
+        let terms = [details.integrand_value_re, details.integrand_value_im];
+        for (value, mean) in terms.into_iter().zip(&expected.details) {
+            assert_close(value, mean.value, mean.scale, &what("mean detail"));
+        }
+        let diagnostics = actual.diagnostics.as_ref().expect("requested diagnostics");
+        assert_eq!(
+            counters(diagnostics),
+            expected.counters,
+            "{}",
+            what("diagnostics")
+        );
+        let sample = &actual
+            .observable_sample
+            .as_ref()
+            .expect("requested observables")
+            .sample;
+        let statistics: Vec<_> = sample
+            .histograms()
+            .iter()
+            .map(|histogram| (histogram.observable_index, &histogram.statistics))
+            .collect();
+        let expected_statistics: Vec<_> = expected
+            .statistics
+            .iter()
+            .map(|(&index, statistics)| (index, statistics))
+            .collect();
+        assert_eq!(
+            statistics,
+            expected_statistics,
+            "{}",
+            what("histogram statistics")
+        );
+        // Every bin appears once, in order, with the summed fills of all views.
+        let bins: Vec<_> = sample
+            .histograms()
+            .iter()
+            .flat_map(|histogram| {
+                let index = histogram.observable_index;
+                histogram
+                    .bins
+                    .iter()
+                    .map(move |bin| ((index, bin.index), bin))
+            })
+            .collect();
+        let keys: Vec<_> = bins.iter().map(|&(key, _)| key).collect();
+        let expected_keys: Vec<_> = expected.fills.keys().copied().collect();
+        assert_eq!(keys, expected_keys, "{}", what("coalesced bins"));
+        for ((_, bin), fill) in bins.iter().zip(expected.fills.values()) {
+            assert_close(bin.weight, fill.weight, fill.scale, &what("bin weight"));
+            assert_eq!(
+                (bin.entry_count, bin.mitigated_fill_count),
+                (fill.entries, fill.mitigated),
+                "{}",
+                what("bin counts")
+            );
+        }
+    }
+
+    /// The host's reduction of the draws: feedback `W·projection(mean)`, one sample and
+    /// whole-draw moments per draw, and the diagnostics of every evaluated view.
+    fn assert_batch(
+        group: &str,
+        draws: &[ManualDraw],
+        packed: &Batch,
+        projection: &ObservableTrainingProjection,
+        names: &[&str],
+        result: &BatchResult,
+    ) -> Result<()> {
+        let weights = packed.weights();
+        let feedback = result.feedback.as_ref().expect("requested training values");
+        assert_eq!(
+            feedback.unmasked_values.len(),
+            draws.len(),
+            "{group} group: feedback"
+        );
+        for ((&value, draw), weight) in feedback.unmasked_values.iter().zip(draws).zip(&weights) {
+            let (projected, scale) = project(projection, draw.values);
+            let what = format!("{group} group: feedback");
+            assert_close(value, weight * projected, weight.abs() * scale, &what);
+        }
+        assert_eq!(result.accumulator.sample_count(), draws.len() as i64);
+        let state = result
+            .accumulator
+            .gammaloop()
+            .expect("observable accumulator");
+        for (component, name) in ["real", "imag"].into_iter().enumerate() {
+            let what = |quantity: &str| format!("{group} group, {name} estimate: {quantity}");
+            let stream = &state
+                .estimate
+                .component(name)
+                .expect("complex estimate")
+                .state;
+            let (mut sum, mut sum_sq, mut scale) = (0.0, 0.0, 0.0);
+            for (draw, weight) in draws.iter().zip(&weights) {
+                let mean = draw.values[component];
+                let weighted = weight.abs() * mean.value;
+                sum += weighted;
+                sum_sq += weighted * weighted;
+                scale += weight.abs() * mean.scale;
+            }
+            assert_eq!(stream.count, draws.len() as i64, "{}", what("draw count"));
+            assert_close(stream.sum_weighted_value, sum, scale, &what("sum"));
+            // Moments square whole draws, never single views.
+            assert_close(
+                stream.sum_sq,
+                sum_sq,
+                scale * scale,
+                &what("sum of squares"),
+            );
+        }
+        let mut total = [0; 9];
+        for draw in draws {
+            add_counters(&mut total, draw.counters);
+        }
+        assert_eq!(
+            counters(&state.diagnostics.clone().into()),
+            total,
+            "{group} group: diagnostics"
+        );
+        let evaluations = (VIEWS * draws.len()) as i64;
+        assert_eq!(state.diagnostics.count_total, evaluations);
+        let snapshot = state.snapshot_bundle()?;
+        let histograms: Vec<_> = snapshot.histograms.keys().map(String::as_str).collect();
+        assert_eq!(histograms, names, "{group} group: histograms");
+        for (index, name) in names.iter().enumerate() {
+            let what = |quantity: &str| format!("{group} group, histogram {name}: {quantity}");
+            let histogram = &snapshot.histograms[*name];
+            assert_eq!(
+                histogram.sample_count,
+                draws.len(),
+                "{}",
+                what("draw count")
+            );
+            let mut statistics = HistogramStatisticsSnapshot::default();
+            for draw in draws {
+                if let Some(other) = draw.statistics.get(&index) {
+                    add_statistics(&mut statistics, other);
+                }
+            }
+            assert_eq!(histogram.statistics, statistics, "{}", what("statistics"));
+            // Sparse indices B and B + 1 are the underflow and overflow bins.
+            let bins = histogram
+                .bins
+                .iter()
+                .chain([&histogram.underflow_bin, &histogram.overflow_bin]);
+            for (bin_index, bin) in bins.enumerate() {
+                let mut fills = Fill::default();
+                let (mut sum_sq, mut scale_sq) = (0.0, 0.0);
+                for fill in draws
+                    .iter()
+                    .filter_map(|draw| draw.fills.get(&(index, bin_index)))
+                {
+                    fills.add(fill);
+                    sum_sq += fill.weight * fill.weight;
+                    scale_sq += fill.scale * fill.scale;
+                }
+                assert_close(bin.sum_weights, fills.weight, fills.scale, &what("bin sum"));
+                // Second moments square whole draws, never single views.
+                assert_close(
+                    bin.sum_weights_squared,
+                    sum_sq,
+                    scale_sq,
+                    &what("bin squares"),
+                );
+                assert_eq!(
+                    (bin.entry_count, bin.mitigated_fill_count),
+                    (fills.entries, fills.mitigated),
+                    "{}",
+                    what("bin counts")
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Packs the varying-weight points as views into draws of nonuniform outer weight
+    /// `W` and compares both groups with the views evaluated alone at weight `W/n`.
+    #[test]
+    #[ignore = "requires GAMMABOARD_TEST_GAMMALOOP_PROCESS and GAMMABOARD_TEST_GAMMALOOP_ARGS"]
+    fn children_match_manually_averaged_views() -> Result<()> {
+        let (process, args, domain) = setup()?;
+        let singles = batch(&domain).into_points();
+        let dims = singles[0].continuous.len();
+        ensure!(
+            domain == Domain::continuous(dims),
+            "group_mean views need a purely continuous fixture, got {domain:?}"
+        );
+        // Distinct views, views reused at other positions and weights, and identical
+        // copies. One outer weight has two factors, as after a batch transform.
+        let layout: [([usize; VIEWS], f64, f64); 4] = [
+            ([0, 1, 2], 2.5, 1.0),
+            ([3, 4, 5], 0.1 + 0.2, 1.0),
+            ([6, 0, 3], 1.75, 4.0),
+            ([2, 2, 2], 1.0e-3, 1.0),
+        ];
+        let packed: Batch = layout
+            .into_iter()
+            .map(|(views, sampler_weight, jacobian)| {
+                let coordinates = views
+                    .iter()
+                    .flat_map(|&view| singles[view].continuous.iter().copied())
+                    .collect();
+                let mut point = Point::new(coordinates, vec![], sampler_weight);
+                point.add_weight_factor("transform_jacobian", jacobian);
+                point
+            })
+            .collect();
+        // Each view alone is an ordinary point carrying the share W/n of its draw's weight.
+        let views: Batch = packed
+            .points()
+            .iter()
+            .flat_map(|draw| {
+                let weight = draw.total_weight() / VIEWS as f64;
+                draw.continuous
+                    .chunks_exact(dims)
+                    .map(move |view| Point::new(view.to_vec(), vec![], weight))
+            })
+            .collect();
+        let request = EvaluationRequest {
+            components: vec!["real".into(), "imag".into()],
+            observables: true,
+            details: true,
+            diagnostics: true,
+        };
+        let evaluate =
+            |evaluator: &mut dyn Evaluator, points: &Batch| -> Result<Vec<SampleOutput>> {
+                let mut samples = Vec::with_capacity(points.len());
+                evaluate_requested(evaluator, points, &request, &mut |sample| {
+                    samples.push(sample);
+                    Ok(())
+                })?;
+                Ok(samples)
+            };
+        let native_config = EvaluatorConfig::Gammaloop {
+            params: serde_json::from_value(args)?,
+        };
+        let mut native = native_config.build()?;
+        let reference = evaluate(native.as_mut(), &views)?;
+        let (groups, remainder) = reference.as_chunks::<VIEWS>();
+        assert!(remainder.is_empty());
+        let expected: Vec<_> = groups.iter().map(ManualDraw::new).collect();
+        for draw in &expected {
+            // Otherwise dropped weights or repeated divisions could go unnoticed.
+            ensure!(
+                draw.values.iter().any(|mean| mean.value != 0.0)
+                    && draw.fills.values().any(|fill| fill.weight != 0.0),
+                "the fixture must give every draw nonzero values and observable fills"
+            );
+        }
+        let contribution = reference[0]
+            .observable_sample
+            .as_ref()
+            .expect("requested observables");
+        let names: Vec<&str> = contribution
+            .definition
+            .histograms()
+            .map(|(name, _)| name)
+            .collect();
+        let projection = native.training_projection();
+        let metadata = json!({"kind": "group_mean", "views": VIEWS, "child": native.metadata()});
+        drop(native);
+        let mut native_samples: Option<Vec<SampleOutput>> = None;
+        let view_count = NonZeroUsize::new(VIEWS).expect("a positive view count");
+        for (label, child) in [("native", native_config), ("process", process)] {
+            let mut group = EvaluatorConfig::GroupMean {
+                params: GroupMeanParams::new(view_count, child)?,
+            }
+            .build()?;
+            assert_eq!(group.domain(), Domain::continuous(VIEWS * dims));
+            assert_eq!(group.evaluations_per_sample(), view_count);
+            assert_eq!(group.metadata(), metadata);
+            let samples = evaluate(group.as_mut(), &packed)?;
+            for (index, (draw, sample)) in expected.iter().zip(&samples).enumerate() {
+                assert_draw(label, index, draw, sample);
+            }
+            let options = EvalBatchOptions {
+                require_training_values: true,
+                stratification: None,
+            };
+            let result = group.eval_batch(&packed, &AccumulatorConfig::Gammaloop, options)?;
+            assert_batch(label, &expected, &packed, &projection, &names, &result)?;
+            if let Some(native_samples) = &native_samples {
+                // Both children see identical view points, so the process wrapper
+                // reproduces the native group bit for bit.
+                for (native, process) in native_samples.iter().zip(&samples) {
+                    assert_eq!(native.values, process.values);
+                    assert_eq!(native.evaluation, process.evaluation);
+                    assert_eq!(
+                        native.diagnostics.as_ref().map(counters),
+                        process.diagnostics.as_ref().map(counters)
+                    );
+                    assert_eq!(
+                        native.observable_sample.as_ref().map(|c| &c.sample),
+                        process.observable_sample.as_ref().map(|c| &c.sample)
+                    );
+                }
+            } else {
+                native_samples = Some(samples);
+            }
+        }
+        Ok(())
+    }
+
+    /// A linear combination of two different native histograms must give the
+    /// same grouped feedback in scalar training and full observable inference.
+    #[test]
+    #[ignore = "requires the prepared gg_hhh GammaLoop process fixture"]
+    fn grouped_contrast_matches_the_two_native_histograms() -> Result<()> {
+        let (process, mut args, domain) = setup()?;
+        let plain = EvaluatorConfig::Gammaloop {
+            params: serde_json::from_value(args.clone())?,
+        };
+        let samples = batch(&domain).into_points();
+        let mut reference = plain.build()?;
+        let mut packed = Vec::new();
+        let mut expected = Vec::new();
+        let coefficient = -0.375;
+        for (j, w) in [0.1 + 0.2, 2.5, 1.0e-3].into_iter().enumerate() {
+            let coordinates = &samples[j..j + VIEWS];
+            let views: Batch = coordinates
+                .iter()
+                .map(|p| Point::new(p.continuous.clone(), vec![], w * (1.0 / VIEWS as f64)))
+                .collect();
+            let result = reference.eval_batch(
+                &views,
+                &AccumulatorConfig::Gammaloop,
+                EvalBatchOptions::default(),
+            )?;
+            let stats = result
+                .accumulator
+                .gammaloop()
+                .expect("native histograms")
+                .snapshot_bundle()?;
+            let a = stats.histograms["graph_re"].bins[0].sum_weights;
+            let b = stats.histograms["integral_re"].bins[0].sum_weights;
+            ensure!(
+                a != 0.0 && b != 0.0,
+                "nonzero fills are needed in both histograms"
+            );
+            expected.push((a + coefficient * b, a.abs() + (coefficient * b).abs()));
+            let xs = coordinates
+                .iter()
+                .flat_map(|p| p.continuous.iter().copied())
+                .collect();
+            packed.push(Point::new(xs, vec![], w));
+        }
+        drop(reference);
+        let packed = Batch::new(packed);
+        args["observable_components"] = json!({
+            "contrast": {
+                "observable": "graph_re",
+                "bins": [[0, 1.0], [{"observable":"integral_re", "bin":0},coefficient]]
+            }
+        });
+        args["training_projection"] = json!({"component":"contrast"});
+        let native = EvaluatorConfig::Gammaloop {
+            params: serde_json::from_value(args.clone())?,
+        };
+        let mut external = serde_json::to_value(process)?;
+        external["args"] = args;
+        let process: EvaluatorConfig = serde_json::from_value(external)?;
+        for child in [native, process] {
+            let mut evaluator = EvaluatorConfig::GroupMean {
+                params: GroupMeanParams::new(NonZeroUsize::new(VIEWS).unwrap(), child)?,
+            }
+            .build()?;
+            for mode in [AccumulatorConfig::scalar(), AccumulatorConfig::Gammaloop] {
+                let result = evaluator.eval_batch(
+                    &packed,
+                    &mode,
+                    EvalBatchOptions {
+                        require_training_values: true,
+                        stratification: None,
+                    },
+                )?;
+                assert_eq!(result.accumulator.sample_count(), expected.len() as i64);
+                let feedback = result.feedback.as_ref().expect("requested feedback");
+                assert_eq!(feedback.unmasked_values.len(), expected.len());
+                for (&actual, &(value, scale)) in feedback.unmasked_values.iter().zip(&expected) {
+                    assert_close(actual, value, scale, "cross-histogram group feedback");
+                }
+            }
+        }
+        Ok(())
+    }
+}

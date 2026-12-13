@@ -1,6 +1,6 @@
 use crate::Domain;
 use crate::evaluation::{
-    GammaLoopParams, ProcessEvaluatorParams, SymbolicaParams, UnitEvaluatorParams,
+    GammaLoopParams, GroupMeanParams, ProcessEvaluatorParams, SymbolicaParams, UnitEvaluatorParams,
 };
 
 use crate::core::tasks::DiscreteProjectionConfig;
@@ -388,6 +388,11 @@ pub enum EvaluatorConfig {
         #[serde(flatten)]
         params: ProcessEvaluatorParams,
     },
+    /// The mean of a child evaluator over contiguous, correlated views of each draw.
+    GroupMean {
+        #[serde(flatten)]
+        params: GroupMeanParams,
+    },
 }
 
 /// Complete sampling pipeline. Algorithm state belongs to the sampler; the
@@ -627,12 +632,14 @@ impl<'de> Deserialize<'de> for EvaluatorConfig {
             Unit(UnitEvaluatorParams),
             Symbolica(SymbolicaParams),
             ProcessEvaluator(ProcessEvaluatorParams),
+            GroupMean(GroupMeanParams),
         }
         Ok(match Input::deserialize(deserializer)? {
             Input::Gammaloop(params) => Self::Gammaloop { params },
             Input::Unit(params) => Self::Unit { params },
             Input::Symbolica(params) => Self::Symbolica { params },
             Input::ProcessEvaluator(params) => Self::ProcessEvaluator { params },
+            Input::GroupMean(params) => Self::GroupMean { params },
         })
     }
 }

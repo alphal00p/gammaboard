@@ -29,8 +29,8 @@ pub use batch::{
 pub use evaluator::gammaloop::TrainingProjection as ObservableTrainingProjection;
 pub use evaluator::gammaloop::{BinSelector, CombinationProjection, ObservableComponent};
 pub use evaluator::{
-    BuildReport, GammaLoopParams, ProcessEvaluatorParams, SymbolicaParams, UnitEvaluatorParams,
-    UnitObservablesParams,
+    BuildReport, GammaLoopParams, GroupMeanParams, ProcessEvaluatorParams, SymbolicaParams,
+    UnitEvaluatorParams, UnitObservablesParams,
 };
 mod reduction;
 pub use reduction::SampleOutput;

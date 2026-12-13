@@ -53,6 +53,7 @@ and target bands in the dashboard.
 | `symbolica` evaluator | `args`, tagged `source` with expression/constants or compiled-library settings |
 | `gammaloop` evaluator | `state_folder`, integrand selection; dimensions inferred from state |
 | `process_evaluator` | `command`, `args`, optional `cwd`/`descriptor`; [process guide](../process_api/README.md) |
+| `group_mean` evaluator | `views`, `child`. Pack correlated views of a draw into one point. [Layout, weights and examples](group-mean.md) |
 | `naive_monte_carlo` sampler | Optional `seed` |
 | `havana_training` sampler | `seed`, `bins`, `samples_for_update`, `initial_training_rate`, `final_training_rate` |
 | `havana_inference` sampler | Trained source and optional `seed` |
@@ -75,8 +76,8 @@ integrand, or `{ component = "<name>" }` to train on one of the evaluator's obse
 components. `vector` tasks ignore it and set their own; see
 [`gammaloop` and `vector` tasks](#gammaloop-and-vector-tasks).
 
-Observable components are extra real outputs beside `real` and `imag`, each a weighted
-combination of one configured observable's bins:
+An observable component is an additional real output beside `real` and
+`imag`. It combines weighted bins from one or more observables in a single draw.
 
 ```toml
 [evaluator]
@@ -94,28 +95,43 @@ channel_asymmetry = { observable = "channel", bins = [["forward", 1.0], ["backwa
 afb_sq = { observable = "b_hemispheres", bins = [[0, -1.0], [1, 1.0]], projection = "abs_sq" }
 # One bin as the training target (by label or index), e.g. `training_projection = { component = "signed" }`.
 signed = { observable = "afb_electron", bins = [["signed", 1.0]] }
+# This component subtracts 0.37 times bin 0 of denominator from the accepted bin.
+residual = { observable = "numerator", bins = [["accepted", 1.0], [{ observable = "denominator", bin = 0 }, -0.37]] }
 ```
 
-Per draw, a component is `c = Σ λᵢ hᵢ / w`, where `hᵢ` is the draw's weighted contribution
-to bin `i` and `w` its sampler weight, so `c` is unweighted like `real` and `imag` and every
-accumulator applies `w` once. The optional `projection` (`real` by default, `abs`, `abs_sq`)
-gives `c`, `|c|` or `c²`: the mean of `afb` estimates F − B, of an `abs` component `∫|c|`,
-and of an `abs_sq` component `∫c²`, a training target rather than an observable. Each
-histogram is phase-projected by its definition, so `imag` is rejected; configure a
-real/imaginary observable pair with identical binning to combine complex values. A draw
-without the histogram contributes zero. Component names must differ from `real`, `imag`
-and `value`.
+For sampler weight `w` and weighted bin contributions `hᵢ`, the component
+returns `c = Σ λᵢ hᵢ / w`. The accumulator applies `w` once. Combinations
+across observables use a compensated dot product to reduce roundoff in
+cancellations. Single-observable combinations retain their original summation
+order and arithmetic. An empty bin contributes zero. A reported invalid fill
+in any selected histogram fails the evaluation.
 
-`bins` holds `[bin, weight]` pairs with finite weights, each bin selected once. A bin is a
-canonical index or a label. Continuous bins use their order; for `B` bins, `B` is
-underflow and `B + 1` overflow. A discrete bin's index is `bin_id − min_bin_id`, not its
-display position. A label is the one a discrete bin carries in the definition, whether
-configured (`custom`) or inferred (for example `graph_name` or `bin_id`'s `#3`), and must
-name exactly one bin; flows have no label. Observables, labels and indices are checked
-against the state's observables when the run is configured. Tasks keep the components as
-written, so the dashboard shows the labels; evaluator workers bind them to canonical indices
-when they load the state. `reference_gaussian` forbids native observables and so cannot
-use them.
+The optional `projection` acts on the complete combination. The default
+`real` returns `c`, `abs` returns `|c|`, and `abs_sq` returns `c²`.
+For example, the mean of `afb` estimates F − B, while `afb_sq` trains
+on its squared contribution. Each histogram already selects a phase,
+so a component cannot use `imag`. With [`group_mean`](group-mean.md),
+all components must use `real` so the views average linearly.
+Component names must differ from `real`, `imag` and `value`.
+
+Each `[bin, weight]` pair needs a finite weight. A bin label or canonical
+index selects a bin from the component's default `observable`. To select
+another histogram, use `{ observable = "<other>", bin = … }` with exactly
+those fields and a label or index for `bin`. Qualified selectors cannot nest.
+
+* Continuous bins follow their numeric order. For `B` bins, index `B`
+  selects underflow and `B + 1` selects overflow.
+* A discrete bin's canonical index is `bin_id − min_bin_id`. Display order
+  has no effect. Configured or inferred labels such as graph names must
+  identify exactly one bin. Flow bins have no labels.
+* Select each bin at most once per component, including aliases. GammaBoard
+  checks the configuration against the saved definition, retains the labels
+  in the task and binds them to canonical indices at worker startup.
+  `reference_gaussian` cannot use native observables.
+
+Check the event selection, normalization and phase of the contributing
+histograms. For N − aD, the selections must be compatible and `a` must
+convert D to the units of N.
 
 #### `gammaloop` and `vector` tasks
 

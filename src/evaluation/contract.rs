@@ -1,6 +1,7 @@
 //! Transport-independent evaluator capabilities and per-call requirements.
 use super::{Batch, Evaluator, ObservableTrainingProjection, SampleOutput};
 use crate::{AccumulatorConfig, EngineError};
+use std::num::NonZeroUsize;
 
 pub use gammaboard_process::evaluation::EVALUATION_PROTOCOL;
 
@@ -34,10 +35,21 @@ pub fn plan(
     Ok(request)
 }
 
-/// Check one sample against what `request` asked for.
+/// Check one sample of a single evaluation against what `request` asked for, as
+/// every process transport emits.
 pub fn validate_sample(
     request: &EvaluationRequest,
     sample: &SampleOutput,
+) -> Result<(), EngineError> {
+    validate_sample_evaluations(request, sample, NonZeroUsize::MIN)
+}
+
+/// [`validate_sample`] for one sample formed from `evaluations` evaluations, which
+/// its diagnostics must count exactly; see [`Evaluator::evaluations_per_sample`].
+pub fn validate_sample_evaluations(
+    request: &EvaluationRequest,
+    sample: &SampleOutput,
+    evaluations: NonZeroUsize,
 ) -> Result<(), EngineError> {
     if sample.values.len() != request.components.len()
         || sample.values.iter().any(|v| !v.is_finite())
@@ -76,7 +88,7 @@ pub fn validate_sample(
     }
     if let Some(diagnostics) = &sample.diagnostics {
         diagnostics
-            .validate()
+            .validate_evaluations(evaluations.get())
             .map_err(|e| EngineError::eval(e.to_string()))?;
     }
     Ok(())
@@ -121,13 +133,19 @@ pub fn evaluate_requested<T: Evaluator + ?Sized>(
     let canonical = canonical_request(&descriptor, request)?;
     let projection = descriptor.scalar_projection;
     let remap = canonical.components != request.components;
+    // Only diagnostics count the evaluations behind a sample.
+    let evaluations = if canonical.diagnostics {
+        evaluator.evaluations_per_sample()
+    } else {
+        NonZeroUsize::MIN
+    };
     let mut count = 0;
     evaluator.evaluate(batch, &canonical, &mut |mut sample| {
         count += 1;
         if count > batch.len() {
             return Err(EngineError::eval("too many evaluation outputs"));
         }
-        validate_sample(&canonical, &sample)?;
+        validate_sample_evaluations(&canonical, &sample, evaluations)?;
         if remap {
             let at = |name: &str| canonical.components.iter().position(|c| c == name);
             sample.values = request
@@ -152,7 +170,7 @@ pub fn evaluate_requested<T: Evaluator + ?Sized>(
                 })
                 .collect();
         }
-        validate_sample(request, &sample)?;
+        validate_sample_evaluations(request, &sample, evaluations)?;
         emit(sample)
     })?;
     if count != batch.len() {

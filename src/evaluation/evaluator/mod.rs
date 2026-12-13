@@ -5,6 +5,7 @@ pub(crate) mod gammaloop;
 pub(crate) mod gammaloop;
 #[cfg(feature = "gammaloop")]
 mod gammaloop_metadata;
+mod group_mean;
 pub(crate) mod process;
 #[cfg(feature = "symbolica")]
 mod symbolica;
@@ -17,11 +18,13 @@ use crate::core::{AccumulatorConfig, EngineError, EvaluatorConfig};
 use crate::evaluation::Evaluator;
 
 use self::gammaloop::GammaLoopEvaluator;
+use self::group_mean::GroupMeanEvaluator;
 use self::process::ProcessEvaluator;
 #[cfg(feature = "symbolica")]
 use self::symbolica::SymbolicaEngine;
 use self::unit::UnitEvaluator;
 pub use gammaloop::GammaLoopParams;
+pub use group_mean::GroupMeanParams;
 pub use process::ProcessEvaluatorParams;
 pub use symbolica_config::SymbolicaParams;
 pub use unit::{UnitEvaluatorParams, UnitObservablesParams};
@@ -58,6 +61,16 @@ impl EvaluatorConfig {
             Self::Unit { .. } => "unit",
             Self::Symbolica { .. } => "symbolica",
             Self::ProcessEvaluator { .. } => "process_evaluator",
+            Self::GroupMean { .. } => "group_mean",
+        }
+    }
+
+    /// Whether [`Self::discover`] caches a process probe within this configuration.
+    pub fn needs_discovery(&self) -> bool {
+        match self {
+            Self::ProcessEvaluator { .. } => true,
+            Self::GroupMean { params } => params.child().needs_discovery(),
+            Self::Gammaloop { .. } | Self::Unit { .. } | Self::Symbolica { .. } => false,
         }
     }
 
@@ -138,6 +151,7 @@ impl EvaluatorConfig {
             Self::ProcessEvaluator { params } => {
                 Ok(Box::new(ProcessEvaluator::from_params(params.clone())?))
             }
+            Self::GroupMean { params } => Ok(Box::new(GroupMeanEvaluator::new(params)?)),
         }
     }
 
@@ -163,6 +177,7 @@ impl EvaluatorConfig {
                 .clone()
                 .map(Ok)
                 .unwrap_or_else(|| params.resolve_descriptor().map(|d| d.domain)),
+            Self::GroupMean { params } => params.domain(&params.child().resolve_domain()?),
         }
     }
 
@@ -182,6 +197,10 @@ impl EvaluatorConfig {
         if let Self::Gammaloop { params } = self {
             return Ok(gammaloop_metadata::inspect(params)?.metadata(params));
         }
+        // A GammaLoop child is inspected, not loaded and warmed up.
+        if let Self::GroupMean { params } = self {
+            return Ok(params.metadata(params.child().resolve_metadata()?));
+        }
         Ok(self.build()?.metadata())
     }
 
@@ -190,10 +209,11 @@ impl EvaluatorConfig {
         if let Self::Gammaloop { params } = self {
             return gammaloop_metadata::descriptor(&*gammaloop_metadata::inspect(params)?, params);
         }
-        if let Self::ProcessEvaluator { params } = self {
-            return params.resolve_descriptor();
+        match self {
+            Self::ProcessEvaluator { params } => params.resolve_descriptor(),
+            Self::GroupMean { params } => params.descriptor(params.child().resolve_descriptor()?),
+            _ => self.descriptor_for_domain(self.resolve_domain()?),
         }
-        self.descriptor_for_domain(self.resolve_domain()?)
     }
 
     /// The descriptor known without spawning a process: GammaLoop reads its
@@ -247,11 +267,20 @@ impl EvaluatorConfig {
                 },
             ),
             Self::ProcessEvaluator { params } => return params.resolve_descriptor(),
+            Self::GroupMean { params } => {
+                let child = params
+                    .child()
+                    .descriptor_for_domain(params.view_domain(&domain)?)?;
+                return params.descriptor(child);
+            }
         };
         d.validate().map_err(EngineError::build)?;
         Ok(d)
     }
     pub fn discover(&mut self) -> Result<crate::EvaluatorDescriptor, EngineError> {
+        if let Self::GroupMean { params } = self {
+            return params.discover();
+        }
         let descriptor = self.resolve_descriptor()?;
         if let Self::ProcessEvaluator { params } = self {
             // Cache discovery so tasks do not spawn repeated metadata probes.
