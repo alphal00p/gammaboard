@@ -9,7 +9,8 @@ python -m pip install ./process_api/python
 ```
 
 The package compiles the Rust SDK's codecs, so this needs a Rust toolchain; see
-[backends](python/README.md#backends) for the pure-Python fallback and wheels.
+[the compiled module](python/README.md#the-compiled-module) for wheels and for
+working from this checkout.
 
 | Reference | Contents |
 | --- | --- |

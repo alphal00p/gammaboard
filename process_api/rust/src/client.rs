@@ -87,7 +87,7 @@ pub fn parse_reply(json: &[u8], expected_id: u64) -> Result<Reply<'_>> {
 }
 
 /// A JSON-RPC error object as one message, with the worker's traceback if any.
-pub fn error_message(error: &Value) -> String {
+fn error_message(error: &Value) -> String {
     let Some(message) = error.get("message").and_then(Value::as_str) else {
         return format!("process worker error: {error}");
     };
