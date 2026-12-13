@@ -2,9 +2,9 @@ pub use super::gammaloop_config::{
     BinSelector, CombinationProjection, GammaLoopParams, ObservableComponent, TrainingProjection,
 };
 
+use crate::Domain;
 use crate::core::EngineError;
 use crate::evaluation::{Batch, Evaluator};
-use crate::utils::domain::Domain;
 
 pub struct GammaLoopEvaluator;
 
@@ -34,6 +34,7 @@ impl Evaluator for GammaLoopEvaluator {
 
 fn gammaloop_disabled_error() -> EngineError {
     EngineError::invalid_input(
-        "evaluator.kind = \"gammaloop\" requires a gammaboard build with the default \"gammaloop\" feature enabled",
+        "evaluator.kind = \"gammaloop\" requires a gammaboard build with `--features gammaloop`; \
+         this build can run GammaLoop as a process evaluator instead (process_api/examples/rust_gammaloop)",
     )
 }

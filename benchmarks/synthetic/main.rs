@@ -1,13 +1,9 @@
 //! The native unit evaluator behind a process boundary, using production codecs.
-#[path = "../../process_api/examples/common/batch.rs"]
-mod batch;
-#[path = "../../process_api/examples/common/wire.rs"]
-mod wire;
-
 use anyhow::{Context, Result, ensure};
-use clap::{Parser, ValueEnum};
+use clap::Parser;
 use gammaboard::evaluation::{UnitEvaluatorParams, wire as evaluation_wire};
 use gammaboard::{Domain, Evaluator, EvaluatorConfig};
+use gammaboard_process::{BatchCodec, wire};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -21,18 +17,10 @@ struct Args {
     /// Compare native/process results and warmed callback+adapter time, without a database.
     #[arg(long)]
     check: Option<PathBuf>,
-    #[arg(long, value_enum, default_value = "binary")]
-    format: Format,
     #[arg(long, default_value = "16", value_parser = clap::value_parser!(u32).range(1..))]
     samples: u32,
     #[arg(long, default_value = "5", value_parser = clap::value_parser!(u32).range(1..))]
     repetitions: u32,
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-enum Format {
-    Binary,
-    Json,
 }
 
 #[derive(Deserialize)]
@@ -48,15 +36,13 @@ struct Initialize {
 
 struct Worker {
     evaluator: Box<dyn Evaluator>,
+    codec: BatchCodec,
     encoder: evaluation_wire::Encoder,
 }
 
 impl Worker {
     fn initialize(params: Initialize) -> Result<Self> {
-        ensure!(
-            params.protocol == "gammaboard-jsonrpc-v10",
-            "unsupported protocol"
-        );
+        ensure!(params.protocol == wire::PROTOCOL, "unsupported protocol");
         ensure!(params.role == "evaluator", "expected evaluator role");
         let evaluator = (EvaluatorConfig::Unit {
             params: params.args,
@@ -69,6 +55,7 @@ impl Worker {
             "domain mismatch"
         );
         Ok(Self {
+            codec: BatchCodec::new(evaluator.domain()).map_err(anyhow::Error::msg)?,
             evaluator,
             encoder: Default::default(),
         })
@@ -78,48 +65,31 @@ impl Worker {
         &mut self,
         mut params: Value,
         binary: &[u8],
-        format: Format,
     ) -> Result<(evaluation_wire::EvaluationResponse, Vec<u8>)> {
         let fields = params
             .as_object_mut()
             .context("expected evaluation parameters")?;
         let request: gammaboard::EvaluationRequest =
             serde_json::from_value(fields.remove("outputs").context("missing outputs")?)?;
-        let encoding = fields.remove("encoding").context("missing encoding")?;
-        let compact = encoding == evaluation_wire::ENCODING;
-        ensure!(
-            encoding == "json" || (compact && matches!(format, Format::Binary)),
-            "unsupported encoding"
+        let batch = gammaboard::Batch::from(
+            &self
+                .codec
+                .decode_evaluate(serde_json::from_value(params)?, binary)
+                .map_err(anyhow::Error::msg)?,
         );
-        let params = serde_json::from_value::<batch::EvalBatch>(params)?;
-        let batch = params.decode(binary, &self.evaluator.domain())?;
         let mut bytes = Vec::new();
-        let mut samples = Vec::new();
         gammaboard::evaluate_requested(self.evaluator.as_mut(), &batch, &request, &mut |sample| {
-            if compact {
-                self.encoder.append(&sample, &request, &mut bytes)
-            } else {
-                samples.push(sample);
-                Ok(())
-            }
+            self.encoder.append(&sample, &request, &mut bytes)
         })?;
-        let response = if compact {
-            self.encoder.response()?
-        } else {
-            evaluation_wire::EvaluationResponse {
-                samples: Some(samples),
-                ..Default::default()
-            }
-        };
-        Ok((response, bytes))
+        Ok((self.encoder.response()?, bytes))
     }
 }
 
-fn serve(format: Format) -> Result<()> {
+fn serve() -> Result<()> {
     let mut input = std::io::stdin().lock();
     let mut output = std::io::BufWriter::new(std::io::stdout().lock());
     let mut worker: Option<Worker> = None;
-    while let Some(request) = wire::read_request(&mut input).map_err(anyhow::Error::msg)? {
+    while let Some(request) = wire::read_request(&mut input)? {
         let stop = request.method == "shutdown";
         let result = (|| -> Result<(Value, Vec<u8>)> {
             match request.method.as_str() {
@@ -130,7 +100,6 @@ fn serve(format: Format) -> Result<()> {
                     );
                     let initialized = Worker::initialize(serde_json::from_value(request.params)?)?;
                     let result = json!({"ok":true, "evaluation_protocol":gammaboard::evaluation::contract::EVALUATION_PROTOCOL,
-                        "evaluation_encodings":if matches!(format,Format::Binary) { vec![evaluation_wire::ENCODING,"json"] } else { vec!["json"] },
                         "descriptor":initialized.evaluator.descriptor(), "metadata":initialized.evaluator.metadata()});
                     worker = Some(initialized);
                     Ok((result, vec![]))
@@ -139,7 +108,7 @@ fn serve(format: Format) -> Result<()> {
                     let (result, bytes) = worker
                         .as_mut()
                         .context("worker not initialized")?
-                        .evaluate(request.params, &request.binary, format)?;
+                        .evaluate(request.params, &request.binary)?;
                     Ok((serde_json::to_value(result)?, bytes))
                 }
                 "diagnostics" => Ok((
@@ -151,10 +120,9 @@ fn serve(format: Format) -> Result<()> {
             }
         })();
         match result {
-            Ok((result, bytes)) => wire::send_result(&mut output, request.id, result, &bytes),
-            Err(error) => wire::send_error(&mut output, request.id, &format!("{error:#}")),
-        }
-        .map_err(anyhow::Error::msg)?;
+            Ok((result, bytes)) => wire::send_result(&mut output, &request.id, result, &bytes),
+            Err(error) => wire::send_error(&mut output, &request.id, &format!("{error:#}")),
+        }?;
         if stop {
             break;
         }
@@ -169,7 +137,7 @@ fn check(params: UnitEvaluatorParams, args: &Args) -> Result<Value> {
         params: params.clone(),
     };
     let process: EvaluatorConfig = serde_json::from_value(json!({"kind":"process_evaluator",
-        "command":[std::env::current_exe()?,"--format", if matches!(args.format,Format::Binary) {"binary"} else {"json"}],
+        "command":[std::env::current_exe()?],
         "args":params}))?;
     let batch = Batch::from_iter((0..args.samples).map(|i| {
         Point::new(
@@ -232,6 +200,6 @@ fn main() -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&result)?);
         Ok(())
     } else {
-        serve(args.format)
+        serve()
     }
 }

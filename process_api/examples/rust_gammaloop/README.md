@@ -1,25 +1,32 @@
-# GammaLoop through the Rust process API
+# GammaLoop as a process worker
 
-This executable wraps GammaBoard's native GammaLoop evaluator with the existing
-stdio protocol. The native and external paths use the same pinned GammaLoop,
-state loading, preprocessing, parameterization, precision settings and numerical
-evaluation code. One initialized evaluator is retained for the process lifetime.
-There is no database or server inside the wrapper.
+GammaBoard's default build does not contain GammaLoop. This crate,
+`gammaboard-gammaloop`, is how it runs GammaLoop integrations: the
+`gammaloop_process` worker loads a saved GammaLoop state and serves it over the
+process protocol. It depends on GammaLoop and the [Rust SDK](../../rust/README.md),
+not on GammaBoard. One initialized evaluator is retained for the process lifetime.
 
-The example currently links the GammaBoard library to reuse that adapter. It is
-an explicit Cargo example, not a dependency of a GammaLoop-free host. Extracting
-the adapter into its own crate can happen alongside the future observable-model
-decoupling, without changing this wire interface.
+| Part | Contents |
+| --- | --- |
+| `src/config.rs` | The evaluator settings, as in run cards and worker `args` |
+| `src/metadata.rs` | Domain, outputs and metadata read from a saved state |
+| `src/evaluator.rs` | The loaded integrand, evaluated point by point |
+| `src/worker.rs`, `src/main.rs` | The SDK evaluator role and the executable |
+
+Without features the crate is only the settings, which GammaBoard always reads.
+GammaBoard's optional in-process backend (`--features gammaloop`) uses the same
+evaluator, so both paths share the pinned GammaLoop, state loading,
+preprocessing, parameterization, precision settings and evaluation code.
 
 ## Build and inspect
 
-From the repository root, in the same build environment as native GammaBoard:
+From the repository root:
 
 ```bash
-cargo build --release --locked --example gammaloop_process
+cargo build --release --locked -p gammaboard-gammaloop --features gammaloop
 ```
 
-The binary is `target/release/examples/gammaloop_process`. Copy it to an explicit
+The binary is `target/release/gammaloop_process`. Copy it to an explicit
 path accessible to every evaluation worker. It needs the same runtime libraries,
 Symbolica licensing setup and generated GammaLoop state as the native evaluator.
 This example uses Unix descriptor redirection: native stdout is sent to stderr,
@@ -28,7 +35,7 @@ leaving the protocol stream clean even during native compilation and warm-up.
 For the bundled gg → HHH run cards, generate a fresh state if necessary:
 
 ```bash
-cargo run --release --locked --example prepare_gammaloop -- /absolute/path/gg_hhh
+cargo run --release --locked --features gammaloop --example prepare_gammaloop -- /absolute/path/gg_hhh
 ```
 
 Copy `args.json` and set `state_folder` to that absolute path on the worker host.
@@ -40,8 +47,8 @@ All other fields follow the native GammaLoop evaluator parameters, including
 /absolute/path/gammaloop_process --describe /absolute/path/args.json
 ```
 
-This loads and warms the evaluator, then prints `domain`, `descriptor`, and
-`metadata`. The run card can omit `domain` and `output`: GammaBoard discovers the
+This reads the state's metadata without loading the integrand and prints `domain`,
+`descriptor` and `metadata`. The run card can omit `domain` and `output`: GammaBoard discovers the
 contract at validation and caches it. Explicit `domain`/`descriptor` assertions are
 also supported. An explicit descriptor is useful when the service host cannot run
 the worker executable; see [discovery deployment details](../../protocol.md#selected-output-evaluator-contract).
@@ -59,16 +66,9 @@ Edit `run.toml` to set the absolute executable and state paths. It returns
 ./gb run create process_api/examples/rust_gammaloop/run.toml --start
 ```
 
-An already running instance and available workers are required. This card works
-when both the service and worker host are built with `--no-default-features`:
-
-```bash
-cargo build --release --locked --no-default-features --bin gammaboard \
-  --target-dir target/minimal
-```
-
-Use `target/minimal/release/gammaboard` for that instance's service and worker
-processes; the separately built wrapper still contains GammaLoop. The wrapper and host use the evaluator v3 contract; sampler JSON-RPC stays v10. The host applies sampling weights,
+An already running instance and available workers are required. The service and
+worker hosts use the default build, or even `--no-default-features` for this
+values-only card; only the worker contains GammaLoop. The wrapper and host use the evaluator v3 contract; sampler JSON-RPC stays v10. The host applies sampling weights,
 stratification and statistical reduction. The wrapper returns numerical integrands including their parameterization
 Jacobian but excluding outer weights. Observable requests additionally provide
 outer weights for fully weighted FeynKit sparse contributions.
@@ -87,18 +87,14 @@ To collect histogram bundles as well as complex values, select the task accumula
 accumulator = { config = "gammaloop" }
 ```
 
-This mode still requires the host's `gammaloop` feature because the current
-observable model and accumulator use GammaLoop types. Decoupling those types is
-future work. Each response contains one unweighted snapshot per original sample,
-including empty fills; the host performs the reduction. Stability counters, timings
+The host needs its `symbolica` feature (in the default build) for the FeynKit
+observable model, not GammaLoop. Each response contains one sparse contribution per
+original sample, already weighted and including empty fills; the host performs the
+reduction. Stability counters, timings
 and extreme-point evaluation details are transported by the selected-output contract.
 
-The wrapper now advertises compact binary observable transport. Supporting
-hosts receive the schema once, followed by per-sample sparse numeric bin data.
-Hosts that do not advertise it receive JSON bundles instead. To force the
-JSON path (including for layouts that change during evaluation), append
-`--observable-format json` to the worker command. Both modes serialize typed
-responses directly; the host no longer clones intermediate JSON result trees.
+Observables travel as compact binary: the host receives the schema once, followed
+by per-sample sparse numeric bin data.
 See the [selected-output wire contract](../../protocol.md#selected-output-evaluator-contract).
 
 ## Compare the execution paths
@@ -139,9 +135,10 @@ Build the wrapper first, then point the tests at it and an explicit parameter fi
 ```bash
 export GAMMABOARD_TEST_GAMMALOOP_PROCESS=/absolute/path/gammaloop_process
 export GAMMABOARD_TEST_GAMMALOOP_ARGS=/absolute/path/args.json
-cargo test --locked --example gammaloop_process
+# Wrapper against the native evaluator:
+cargo test --locked --features gammaloop --test rust_gammaloop_process -- --ignored
+# Wrapper from a default, GammaLoop-free host:
 cargo test --locked --test rust_gammaloop_process -- --ignored
-cargo test --locked --no-default-features --test rust_gammaloop_process -- --ignored
 ```
 
 The full-featured checks compare native and process scalar/complex values and
@@ -156,13 +153,12 @@ and runs these checks.
 
 ## Unified requests and diagnostics
 
-The wrapper advertises `gammaboard-evaluation-v3` and accepts per-call component,
+The wrapper advertises `gammaboard-evaluation-v4` and accepts per-call component,
 observable, raw-evaluation-detail and diagnostic selections. One configuration can
 serve training, inference, images and lines. Values already include the mapping
 Jacobian; raw integrand/Jacobian details are informational. Process diagnostics now
-include the same counters and timings as native evaluation. JSON and the negotiated
-compact encoding carry the same data; `--observable-format json` forces JSON for
-comparison. Hosts must support the selected-output contract.
+include the same counters and timings as native evaluation. Hosts must support the
+selected-output contract.
 
 `evaluation::observables` re-exports the standalone FeynKit crate. The host needs
 the `symbolica` feature for observable reduction; only the native wrapper needs

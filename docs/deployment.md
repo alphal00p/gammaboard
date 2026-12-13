@@ -10,15 +10,19 @@ optional reproducible environment; startup does not require Nix.
 
 ## Build features
 
-The default build includes `gammaloop`, which enables `symbolica`. The `symbolica`
-feature also includes standalone FeynKit observables; observable process workers,
-accumulators and exports do not require native GammaLoop. The base build stays
-free of both Symbolica and GammaLoop.
+The default build includes `symbolica`, which also provides standalone FeynKit
+observables: observable process workers, accumulators and exports need nothing
+else. GammaLoop is not compiled into the default build. Run it as a
+[process evaluator](../process_api/examples/rust_gammaloop/README.md), or opt in to
+the in-process backend with `--features gammaloop`. The base build stays free of
+both Symbolica and GammaLoop.
 
 ```bash
 cargo build --release --workspace --bins
-# Service with Symbolica but without native GammaLoop:
-cargo build --release --no-default-features --features symbolica
+# Service with the in-process GammaLoop backend (`evaluator.kind = "gammaloop"`):
+cargo build --release --workspace --bins --features gammaloop
+# The GammaLoop process worker for a default service; it does not compile GammaBoard:
+cargo build --release -p gammaboard-gammaloop --features gammaloop
 # Install only the lightweight client:
 cargo install --path crates/gb
 ```
@@ -31,15 +35,16 @@ operations. These launchers default to `dev-optim`; set `GAMMABOARD_PROFILE=rele
 for release builds. Prepared binaries avoid build work at invocation time.
 
 `GAMMABOARD_BACKEND=base|symbolica|gammaloop` selects the service backend for
-the checkout launchers, independently of optimization. The default is `gammaloop`;
+the checkout launchers, independently of optimization. The default is `symbolica`;
 the client stays lightweight in every case.
 
 | Nix shell | Launcher backend | FORM |
 | --- | --- | --- |
-| `nix develop` or `nix develop .#gammaloop` | `gammaloop` | Version pinned to GammaLoop's development environment |
+| `nix develop` or `nix develop .#symbolica` | `symbolica` | Not included |
+| `nix develop .#gammaloop` | `gammaloop` | Version pinned to GammaLoop's development environment |
 | `nix develop .#base` | `base` | Not included |
 
-Both shells provide shared development tools and set `GAMMABOARD_BACKEND`.
+All shells provide shared development tools and set `GAMMABOARD_BACKEND`.
 Direct Cargo commands still require the feature flags above; changing Cargo flags
 does not change the shell's available tools. Outside Nix, install FORM separately
 when needed for GammaLoop state generation.

@@ -10,7 +10,6 @@ from gammaboard_process import (
     runners,
 )
 from gammaboard_process.evaluation import (
-    BINARY_ENCODING,
     DIAGNOSTIC_COUNTS,
     DIAGNOSTIC_TIMES,
 )
@@ -62,7 +61,7 @@ def test_discovery_selection_and_optional_channels(monkeypatch):
         "initialize", {"protocol": PROTOCOL, "role": "evaluator", "args": {}}
     )
     assert reply["descriptor"]["domain"] == RectangularDomain((), 1).to_dict()
-    assert reply["evaluation_protocol"] == "gammaboard-evaluation-v3"
+    assert reply["evaluation_protocol"] == "gammaboard-evaluation-v4"
     payload = np.asarray([6.0], dtype="<f8").tobytes()
     request = {
         "nr_samples": 1,
@@ -72,21 +71,16 @@ def test_discovery_selection_and_optional_channels(monkeypatch):
             "diagnostics": True,
         },
     }
-    rows = worker.handle("evaluate", request, payload)["samples"]
-    assert rows[0]["values"] == [-6.0, 6.0]
-    assert rows[0]["details"]["parameterization_jacobian"] == 3.0
-    assert rows[0]["diagnostics"]["count_total"] == 1
-    assert "total_canonical_sampling_preparation_time_ms" not in rows[0]["diagnostics"]
-    binary = worker.handle(
-        "evaluate", request | {"encoding": BINARY_ENCODING}, payload
-    )["__binary__"]
+    reply = worker.handle("evaluate", request, payload)
+    assert "encoding" not in reply and "samples" not in reply
+    binary = reply["__binary__"]
     assert struct.unpack_from("<4dBd", binary) == (-6.0, 6.0, 2.0, -2.0, 1, 3.0)
     assert struct.unpack_from("<q", binary, 41) == (1,)
     assert binary[-2:] == b"\0\0"  # unavailable optional timings, not known zero
     values = worker.handle(
         "evaluate", {"nr_samples": 1, "outputs": {"components": ["real"]}}, payload
     )
-    assert values == {"samples": [{"values": [6.0]}]}
+    assert values == {"__binary__": payload}
     with pytest.raises(ValueError, match="unsupported"):
         worker.handle(
             "evaluate",
@@ -117,7 +111,7 @@ def test_sparse_observable_requests_forward_outer_weights_once(monkeypatch):
     worker.handle("initialize", {"protocol": PROTOCOL, "role": "evaluator", "args": {}})
     payload = np.array([0.1, 0.2, 0.3, -2.0, 0.0, 3.0], dtype="<f8").tobytes()
     params = {"nr_samples": 3, "observable_weights": True,
-              "outputs": {"components": ["real", "imag"], "observables": True}, "encoding": BINARY_ENCODING}
+              "outputs": {"components": ["real", "imag"], "observables": True}}
     for _ in range(2):
         reply = worker.handle("evaluate", params, payload)
         assert struct.unpack_from("<ddBI", reply["__binary__"]) == (0.1, 0.0, 1, 7)

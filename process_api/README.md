@@ -14,6 +14,7 @@ python -m pip install ./process_api/python
 | [Execution model](../docs/execution-model.md) | Full sampler → materializer → transforms → evaluator → feedback contract, ownership, weights, budgets, and recovery |
 | [Wire protocol](protocol.md) | Current JSON-RPC framing, every role/method, binary arrays, and errors |
 | [Python interfaces](python/src/gammaboard_process/abc.py) | Typed callbacks and their defaults |
+| [Rust SDK](rust/README.md) | The `gammaboard-process` crate: role traits, runners and the transport |
 | [Batch types](python/src/gammaboard_process/batches.py) | `Batch`, `SampleBatch`, `WAITING`, and `FINISHED` |
 
 ## Configure a worker
@@ -46,6 +47,8 @@ if __name__ == "__main__":
 ```
 
 Use `run_sampler`, `run_materializer`, or `run_batch_transform` for the other roles.
+Rust workers implement a role trait from the [`gammaboard-process` crate](rust/README.md)
+and call the runner of the same name.
 The SDK owns framing and NumPy conversion; subclasses of the SDK base classes are
 optional. The callback contract is described below; the [execution model](../docs/execution-model.md)
 defines behavior shared with native implementations.
@@ -90,13 +93,13 @@ Observable output can use `observable_samples=[ObservableContribution(definition
 sample), ...]`, where `sample` is a FeynKit `ObservableSample` with `to_bytes()`
 (or those binary bytes). Include `request.weights[i]` when preparing each sample.
 The definition is sent once and upstream sample bytes pass through without a
-GammaLoop dependency in the SDK. JSON transport requires objects with `to_json()`.
+GammaLoop dependency in the SDK.
 Legacy `observables=[snapshot, ...]` stays unweighted and is sent losslessly as
-JSON within the binary envelope. The receiver validates and reduces both forms
+JSON within the binary row. The receiver validates and reduces both forms
 using FeynKit. The host needs the `symbolica` feature for observables.
 
-Selected-output evaluators use `gammaboard-evaluation-v3` and binary v3; update the
-SDK and worker together. Sampler JSON-RPC remains v10. Queue deltas use a separate
+Selected-output evaluators use `gammaboard-evaluation-v4`, which returns samples
+only as binary rows; update the SDK and worker together. Sampler JSON-RPC remains v10. Queue deltas use a separate
 versioned format; see [observable transport](../docs/gammaloop-observables.md).
 
 Evaluators implement `descriptor()` and one `evaluate(xs_discrete, xs_continuous,

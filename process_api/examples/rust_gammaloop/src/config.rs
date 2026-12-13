@@ -1,3 +1,4 @@
+//! GammaLoop evaluator settings, as written in run cards and worker arguments.
 #[cfg(feature = "gammaloop")]
 use gammaloop_api::state::ProcessRef;
 #[cfg(feature = "gammaloop")]
@@ -29,7 +30,7 @@ pub enum TrainingProjection {
 impl TrainingProjection {
     /// Projection of a complex integrand value; a named component is evaluated
     /// by the evaluator instead.
-    pub(crate) fn project_complex(&self, value: num::Complex<f64>) -> Option<f64> {
+    pub fn project_complex(&self, value: num::Complex<f64>) -> Option<f64> {
         match self {
             Self::Real => Some(value.re),
             Self::Imag => Some(value.im),
@@ -40,7 +41,7 @@ impl TrainingProjection {
     }
 
     /// The output component carrying the training value, beyond `real` and `imag`.
-    pub(crate) fn component(&self) -> Option<&str> {
+    pub fn component(&self) -> Option<&str> {
         match self {
             Self::Component(name) => Some(name),
             _ => None,
@@ -48,17 +49,42 @@ impl TrainingProjection {
     }
 
     /// Projections whose moments are not components of the complex estimate.
-    pub(crate) fn uses_auxiliary_statistics(&self) -> bool {
+    pub fn uses_auxiliary_statistics(&self) -> bool {
         matches!(self, Self::AbsSq | Self::Component(_))
     }
 
-    pub(crate) fn label(&self) -> &str {
+    pub fn label(&self) -> &str {
         match self {
             Self::Real => "real",
             Self::Imag => "imag",
             Self::Abs => "abs",
             Self::AbsSq => "abs_sq",
             Self::Component(name) => name,
+        }
+    }
+}
+
+impl From<&TrainingProjection> for gammaboard_process::ScalarProjection {
+    fn from(projection: &TrainingProjection) -> Self {
+        match projection {
+            TrainingProjection::Real => Self::Real,
+            TrainingProjection::Imag => Self::Imag,
+            TrainingProjection::Abs => Self::Abs,
+            TrainingProjection::AbsSq => Self::AbsSq,
+            TrainingProjection::Component(name) => Self::Component(name.clone()),
+        }
+    }
+}
+
+impl From<gammaboard_process::ScalarProjection> for TrainingProjection {
+    fn from(projection: gammaboard_process::ScalarProjection) -> Self {
+        use gammaboard_process::ScalarProjection;
+        match projection {
+            ScalarProjection::Real => Self::Real,
+            ScalarProjection::Imag => Self::Imag,
+            ScalarProjection::Abs => Self::Abs,
+            ScalarProjection::AbsSq => Self::AbsSq,
+            ScalarProjection::Component(name) => Self::Component(name),
         }
     }
 }
@@ -192,7 +218,7 @@ impl TryFrom<CombinationProjectionName> for CombinationProjection {
     }
 }
 
-#[cfg(all(feature = "symbolica", any(feature = "gammaloop", test)))]
+#[cfg(feature = "observables")]
 impl CombinationProjection {
     fn apply(self, value: f64) -> f64 {
         match self {
@@ -205,7 +231,7 @@ impl CombinationProjection {
 
 impl ObservableComponent {
     /// Definition-independent checks; [`Self::bind`] adds the layout checks.
-    pub(crate) fn validate(&self, component: &str) -> Result<(), String> {
+    pub fn validate(&self, component: &str) -> Result<(), String> {
         if self.observable.trim().is_empty() {
             return Err(format!(
                 "observable component '{component}' needs an observable"
@@ -240,11 +266,11 @@ impl ObservableComponent {
     /// definition, which is the `observable_index` carried by prepared samples.
     /// Bins are sorted, so selecting the same bins by label or by index binds
     /// identically.
-    #[cfg(all(feature = "symbolica", any(feature = "gammaloop", test)))]
-    pub(crate) fn bind(
+    #[cfg(feature = "observables")]
+    pub fn bind(
         &self,
         component: &str,
-        definition: &crate::evaluation::observables::ObservableBundleDefinition,
+        definition: &feynkit_observables::ObservableBundleDefinition,
     ) -> Result<BoundObservableComponent, String> {
         self.validate(component)?;
         let observable = &self.observable;
@@ -315,25 +341,21 @@ impl ObservableComponent {
 }
 
 /// An observable component bound to one observable definition.
-#[cfg(all(feature = "symbolica", any(feature = "gammaloop", test)))]
+#[cfg(feature = "observables")]
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct BoundObservableComponent {
+pub struct BoundObservableComponent {
     observable_index: usize,
     bins: Vec<(usize, f64)>,
     projection: CombinationProjection,
 }
 
-#[cfg(all(feature = "symbolica", any(feature = "gammaloop", test)))]
+#[cfg(feature = "observables")]
 impl BoundObservableComponent {
     /// The component's value for one prepared draw. Sample weights already
     /// include `total_weight`, which is divided out before projecting so that
     /// accumulators apply the sampler weight exactly once (`w·c²` for `abs_sq`).
     /// An absent histogram is a counted draw with `c = 0`.
-    pub(crate) fn value(
-        &self,
-        sample: &crate::evaluation::observables::ObservableSample,
-        total_weight: f64,
-    ) -> f64 {
+    pub fn value(&self, sample: &feynkit_observables::ObservableSample, total_weight: f64) -> f64 {
         if total_weight == 0.0 {
             return 0.0;
         }
@@ -382,7 +404,7 @@ pub struct GammaLoopParams {
 impl GammaLoopParams {
     /// Definition-independent checks of the observable components and of the
     /// training projection that may name one; binding adds the layout checks.
-    pub(crate) fn validate_outputs(&self) -> Result<(), String> {
+    pub fn validate_outputs(&self) -> Result<(), String> {
         for (name, component) in &self.observable_components {
             if name.trim().is_empty() || matches!(name.as_str(), "real" | "imag" | "value") {
                 return Err(format!(
@@ -437,10 +459,10 @@ impl Default for GammaLoopParams {
     }
 }
 
-#[cfg(all(test, feature = "symbolica"))]
+#[cfg(all(test, feature = "observables"))]
 mod tests {
     use super::*;
-    use crate::evaluation::observables::ObservableBundleDefinition;
+    use feynkit_observables::ObservableBundleDefinition;
 
     /// A continuous two-bin `b` beside a labelled discrete `c`, whose canonical
     /// indices are `bin_id - 3`; `forward` labels two bins.

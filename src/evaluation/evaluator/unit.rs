@@ -1,8 +1,8 @@
 #[cfg(test)]
 use crate::AccumulatorState;
+use crate::Domain;
 use crate::core::EngineError;
 use crate::evaluation::{Batch, Evaluator};
-use crate::utils::domain::Domain;
 use crate::utils::synthetic_timing::{TimingModel, TimingStats};
 #[cfg(test)]
 use crate::{AccumulatorConfig, EvalBatchOptions};

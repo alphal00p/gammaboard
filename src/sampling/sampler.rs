@@ -1,5 +1,5 @@
+use crate::Domain;
 use crate::core::{EngineError, SamplingConfig};
-use crate::utils::domain::Domain;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as JsonValue, json};
 use std::collections::BTreeMap;

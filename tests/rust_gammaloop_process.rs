@@ -165,55 +165,48 @@ fn native_and_process_agree() -> anyhow::Result<()> {
     );
     drop(scalar);
 
-    for format in ["binary", "json"] {
-        let mut selected = config.clone();
-        selected["command"]
-            .as_array_mut()
-            .unwrap()
-            .extend([json!("--observable-format"), json!(format)]);
-        let mut process = serde_json::from_value::<EvaluatorConfig>(selected)?.build()?;
-        // Empty batches before and after schema discovery must be valid.
-        process.eval_samples(&Batch::new(vec![]), &components, &mut |_| {
-            panic!("empty batch emitted a sample")
-        })?;
-        let mut expected = Vec::new();
-        native.eval_samples(&batch, &components, &mut |sample| {
-            expected.push((
-                sample.values,
-                sample
-                    .observable_sample
-                    .map(|contribution| contribution.sample),
-            ));
-            Ok(())
-        })?;
-        let mut actual = Vec::new();
-        process.eval_samples(&batch, &components, &mut |sample| {
-            actual.push((
-                sample.values,
-                sample
-                    .observable_sample
-                    .map(|contribution| contribution.sample),
-            ));
-            Ok(())
-        })?;
-        assert_eq!(expected, actual);
+    let mut process = serde_json::from_value::<EvaluatorConfig>(config.clone())?.build()?;
+    // Empty batches before and after schema discovery must be valid.
+    process.eval_samples(&Batch::new(vec![]), &components, &mut |_| {
+        panic!("empty batch emitted a sample")
+    })?;
+    let mut expected = Vec::new();
+    native.eval_samples(&batch, &components, &mut |sample| {
+        expected.push((
+            sample.values,
+            sample
+                .observable_sample
+                .map(|contribution| contribution.sample),
+        ));
+        Ok(())
+    })?;
+    let mut actual = Vec::new();
+    process.eval_samples(&batch, &components, &mut |sample| {
+        actual.push((
+            sample.values,
+            sample
+                .observable_sample
+                .map(|contribution| contribution.sample),
+        ));
+        Ok(())
+    })?;
+    assert_eq!(expected, actual);
 
-        // Sparse contributions already include the outer weight; the host only reduces them.
-        let options = EvalBatchOptions::default();
-        let expected = native.eval_batch(&batch, &AccumulatorConfig::Gammaloop, options)?;
-        let actual = process.eval_batch(&batch, &AccumulatorConfig::Gammaloop, options)?;
-        let (
-            gammaboard::AccumulatorState::Gammaloop(expected),
-            gammaboard::AccumulatorState::Gammaloop(actual),
-        ) = (expected.accumulator, actual.accumulator)
-        else {
-            panic!("observable accumulators");
-        };
-        assert_eq!(
-            serde_json::to_value(expected.snapshot_bundle()?)?,
-            serde_json::to_value(actual.snapshot_bundle()?)?
-        );
-    }
+    // Sparse contributions already include the outer weight; the host only reduces them.
+    let options = EvalBatchOptions::default();
+    let expected = native.eval_batch(&batch, &AccumulatorConfig::Gammaloop, options)?;
+    let actual = process.eval_batch(&batch, &AccumulatorConfig::Gammaloop, options)?;
+    let (
+        gammaboard::AccumulatorState::Gammaloop(expected),
+        gammaboard::AccumulatorState::Gammaloop(actual),
+    ) = (expected.accumulator, actual.accumulator)
+    else {
+        panic!("observable accumulators");
+    };
+    assert_eq!(
+        serde_json::to_value(expected.snapshot_bundle()?)?,
+        serde_json::to_value(actual.snapshot_bundle()?)?
+    );
     Ok(())
 }
 
@@ -233,54 +226,45 @@ fn discovered_contract_supports_mixed_requests_and_full_details() -> anyhow::Res
     };
     let mut native = native_config.build()?;
     let batch = batch(&domain);
-    for format in ["binary", "json"] {
-        let mut selected = serde_json::to_value(&config)?;
-        selected["command"]
-            .as_array_mut()
-            .unwrap()
-            .extend([json!("--observable-format"), json!(format)]);
-        let mut process = serde_json::from_value::<EvaluatorConfig>(selected)?.build()?;
-        // Exercise changing order/subsets and returning to observables after a values-only call.
-        for (components, observables, details, diagnostics) in [
-            (vec!["imag", "real"], true, true, true),
-            (vec!["value"], false, false, false),
-            (vec!["imag"], false, true, true),
-            (vec!["real", "imag"], true, true, true),
-        ] {
-            let request = gammaboard::EvaluationRequest {
-                components: components.into_iter().map(str::to_owned).collect(),
-                observables,
-                details,
-                diagnostics,
-            };
-            let collect =
-                |evaluator: &mut dyn gammaboard::Evaluator| -> anyhow::Result<Vec<Value>> {
-                    let mut rows = Vec::new();
-                    gammaboard::evaluate_requested(evaluator, &batch, &request, &mut |sample| {
-                        let definition =
-                            sample.observable_sample.as_ref().map(|s| s.definition.id());
-                        let mut row = serde_json::to_value(sample).unwrap();
-                        if let Some(id) = definition {
-                            row["observable_sample"]["definition"] = json!(id);
+    let mut process = config.build()?;
+    // Exercise changing order/subsets and returning to observables after a values-only call.
+    for (components, observables, details, diagnostics) in [
+        (vec!["imag", "real"], true, true, true),
+        (vec!["value"], false, false, false),
+        (vec!["imag"], false, true, true),
+        (vec!["real", "imag"], true, true, true),
+    ] {
+        let request = gammaboard::EvaluationRequest {
+            components: components.into_iter().map(str::to_owned).collect(),
+            observables,
+            details,
+            diagnostics,
+        };
+        let collect = |evaluator: &mut dyn gammaboard::Evaluator| -> anyhow::Result<Vec<Value>> {
+            let mut rows = Vec::new();
+            gammaboard::evaluate_requested(evaluator, &batch, &request, &mut |sample| {
+                let definition = sample.observable_sample.as_ref().map(|s| s.definition.id());
+                let mut row = serde_json::to_value(sample).unwrap();
+                if let Some(id) = definition {
+                    row["observable_sample"]["definition"] = json!(id);
+                }
+                if diagnostics {
+                    let d = row["diagnostics"].as_object_mut().unwrap();
+                    assert_eq!(d["count_total"], 1);
+                    for (name, value) in d.iter() {
+                        if name.ends_with("_ms") && !value.is_null() {
+                            assert!(value.as_f64().unwrap() >= 0.);
                         }
-                        if diagnostics {
-                            let d = row["diagnostics"].as_object_mut().unwrap();
-                            assert_eq!(d["count_total"], 1);
-                            for (name, value) in d.iter() {
-                                if name.ends_with("_ms") && !value.is_null() {
-                                    assert!(value.as_f64().unwrap() >= 0.);
-                                }
-                            }
-                            // Wall-clock timings are measured separately, never numerically equal.
-                            d.retain(|name, _| !name.ends_with("_ms"));
-                        }
-                        rows.push(row);
-                        Ok(())
-                    })?;
-                    Ok(rows)
-                };
-            assert_eq!(collect(native.as_mut())?, collect(process.as_mut())?);
-        }
+                    }
+                    // Wall-clock timings are measured separately, never numerically equal.
+                    d.retain(|name, _| !name.ends_with("_ms"));
+                }
+                rows.push(row);
+                Ok(())
+            })?;
+            Ok(rows)
+        };
+        assert_eq!(collect(native.as_mut())?, collect(process.as_mut())?);
     }
     Ok(())
 }
@@ -292,49 +276,34 @@ fn standalone_observable_host_preserves_sparse_statistics() -> anyhow::Result<()
     // This also runs with only `symbolica`: the host must not need GammaLoop.
     let (config, _, domain) = setup()?;
     let batch = batch(&domain);
-    let mut reference = None;
-    for format in ["binary", "json"] {
-        let mut selected = serde_json::to_value(&config)?;
-        selected["command"]
-            .as_array_mut()
-            .unwrap()
-            .extend([json!("--observable-format"), json!(format)]);
-        let mut evaluator = serde_json::from_value::<EvaluatorConfig>(selected)?.build()?;
-        let result = evaluator.eval_batch(
-            &batch,
-            &AccumulatorConfig::Gammaloop,
-            EvalBatchOptions::default(),
-        )?;
-        let gammaboard::AccumulatorState::Gammaloop(state) = result.accumulator else {
-            panic!("observable accumulator")
-        };
-        assert!(
-            state.observable_batch.is_some(),
-            "workers return sparse deltas"
-        );
-        assert!(
-            state.bundle.histograms.is_empty(),
-            "workers do not materialize receivers"
-        );
-        let snapshot = state.snapshot_bundle()?;
-        assert!(
-            !snapshot.histograms.is_empty(),
-            "use a fixture with observables"
-        );
-        assert!(
-            snapshot
-                .histograms
-                .values()
-                .all(|histogram| histogram.sample_count == batch.len())
-        );
-        let mut payload = serde_json::to_value(&snapshot)?;
-        payload["definition"] = json!(snapshot.definition.as_ref().unwrap().id());
-        if let Some(reference) = &reference {
-            assert_eq!(&payload, reference);
-        } else {
-            reference = Some(payload);
-        }
-    }
+    let mut evaluator = config.build()?;
+    let result = evaluator.eval_batch(
+        &batch,
+        &AccumulatorConfig::Gammaloop,
+        EvalBatchOptions::default(),
+    )?;
+    let gammaboard::AccumulatorState::Gammaloop(state) = result.accumulator else {
+        panic!("observable accumulator")
+    };
+    assert!(
+        state.observable_batch.is_some(),
+        "workers return sparse deltas"
+    );
+    assert!(
+        state.bundle.histograms.is_empty(),
+        "workers do not materialize receivers"
+    );
+    let snapshot = state.snapshot_bundle()?;
+    assert!(
+        !snapshot.histograms.is_empty(),
+        "use a fixture with observables"
+    );
+    assert!(
+        snapshot
+            .histograms
+            .values()
+            .all(|histogram| histogram.sample_count == batch.len())
+    );
     Ok(())
 }
 

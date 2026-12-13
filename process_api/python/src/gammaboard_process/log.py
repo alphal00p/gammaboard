@@ -13,7 +13,7 @@ import os
 import sys
 import threading
 
-# Must match SENTINEL in src/process_worker.rs.
+# Must match LOG_SENTINEL in process_api/rust/src/wire.rs.
 _SENTINEL = "@gblog"
 _LEVELS = ("trace", "debug", "info", "warn", "error")
 _ALIASES = {"warning": "warn", "err": "error"}

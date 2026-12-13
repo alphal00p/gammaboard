@@ -17,8 +17,8 @@ Both need Linux, the PostgreSQL server tools (`initdb`, `pg_ctl`, `psql`),
 owns its private database; no dashboard or running deployment is needed.
 
 ```bash
-cargo build --release --locked --workspace --bins --example campaign_fixture \
-  --example campaign_tick --example campaign_publish --example gammaloop_process \
+cargo build --release --locked --workspace --bins --features gammaloop \
+  --example campaign_fixture --example campaign_tick --example campaign_publish \
   --example gammaloop_transport --example prepare_gammaloop --example synthetic_evaluator
 target/release/examples/prepare_gammaloop "$PWD/results/gg_hhh"
 python3 -m venv .venv
@@ -83,10 +83,10 @@ For a real-instance A/B measurement with observable accumulation in **both**
 training and inference:
 
 ```bash
-cargo build --release --locked --workspace --bins --example gammaloop_process
+cargo build --release --locked --workspace --bins --features gammaloop
 python -m benchmarks.gammaloop_ab \
   --binary target/release/gammaboard \
-  --worker target/release/examples/gammaloop_process \
+  --worker target/release/gammaloop_process \
   --args /absolute/path/gammaloop-args.json \
   --seconds 30 --repetitions 3 --output /absolute/path/fresh-ab-results
 ```
@@ -107,8 +107,7 @@ checksums, cleanup receipts, CSV measurements and an HTML report are retained.
 Explicit `--cpus INFRA1,INFRA2,SAMPLER,EVALUATOR` and `--port-offset` are optional.
 To compare a new implementation against saved measurements, pass both
 `--train-samples N --inference-samples N` to reuse fixed budgets and skip
-calibration. `--observable-format json` forces the Rust wrapper's JSON fallback;
-`--observable-format binary` advertises compact transport (also the new default).
+calibration.
 
 The [GammaLoop transport diagnostic](../benchmarks/gammaloop_transport/README.md)
 isolates the production adapters and measures JSON conversion/copying costs,

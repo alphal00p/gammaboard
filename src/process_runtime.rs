@@ -3,10 +3,10 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::Domain;
 use crate::core::EngineError;
 use crate::evaluation::{Batch, Point};
 use crate::resources::primary_resource_root;
-use crate::utils::domain::Domain;
 use serde_json::Value;
 
 /// Shared launch configuration for all process-backed roles.

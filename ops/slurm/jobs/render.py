@@ -65,7 +65,7 @@ values.update({
     "CPUS": str(int(cpus)),
     "FAMILY": family,
     "CACHE_KEY": cache_key,
-    "CARGO_BUILD": "cargo build --release --locked --workspace --bins --example prepare_gammaloop"
+    "CARGO_BUILD": "cargo build --release --locked --workspace --bins --features gammaloop --example prepare_gammaloop"
     if family == "gammaboard"
     else "cargo build --release --locked -p gammaloop-api --bin gammaloop --features ufo-import",
 })

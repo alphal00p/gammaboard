@@ -1,9 +1,9 @@
+use crate::Domain;
 use crate::core::EngineError;
 use crate::core::EngineResultExt;
 use crate::core::{LineRasterGeometry, PlaneRasterGeometry};
 use crate::evaluation::{Batch, Point};
 use crate::sampling::{DiscreteSubspace, Generation, LatentBatch, PdfPoint, Sampler, SavedSampler};
-use crate::utils::domain::Domain;
 use num::Integer;
 use serde::{Deserialize, Serialize};
 
@@ -760,7 +760,7 @@ mod tests {
     };
     use crate::core::{LineRasterGeometry, Linspace, PlaneRasterGeometry, SamplingConfig};
     use crate::sampling::Sampler;
-    use crate::utils::domain::{Domain, DomainBranch};
+    use crate::{Domain, DomainBranch};
     use num::Integer;
 
     #[test]

@@ -1,5 +1,6 @@
 use serde_json::Value;
 
+use crate::Domain;
 use crate::core::EngineError;
 use crate::evaluation::{Batch, Materializer};
 use crate::process_runtime::{
@@ -7,7 +8,6 @@ use crate::process_runtime::{
 };
 use crate::process_worker::{PROCESS_PROTOCOL, ProcessWorker};
 use crate::sampling::LatentBatch;
-use crate::utils::domain::Domain;
 
 use crate::ProcessConfig;
 
@@ -104,9 +104,9 @@ impl ProcessMaterializerWorker {
 #[cfg(test)]
 mod tests {
     use super::{ProcessConfig, ProcessMaterializer};
+    use crate::Domain;
     use crate::evaluation::{Batch, Materializer, Point};
     use crate::sampling::LatentBatch;
-    use crate::utils::domain::Domain;
     use serde_json::json;
 
     #[test]

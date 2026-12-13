@@ -1,4 +1,3 @@
-pub mod domain;
 pub mod float_env;
 pub mod rng;
 pub mod serde_bigint;

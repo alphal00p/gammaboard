@@ -368,7 +368,7 @@ fn observable_components_bind_against_the_saved_definition() {
             }),
             ..Default::default()
         };
-        inspect(&params)?.descriptor(&params)
+        descriptor(&*inspect(&params)?, &params)
     };
     let valid = component("b_hemispheres", 1.into());
     let bound = descriptor(true, true, valid.clone(), false).unwrap();

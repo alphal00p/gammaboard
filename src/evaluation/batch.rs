@@ -180,8 +180,18 @@ pub struct Batch {
     points: Vec<Point>,
 }
 
+/// A batch decoded from the process wire, as owned host points.
+impl From<&gammaboard_process::Batch> for Batch {
+    fn from(batch: &gammaboard_process::Batch) -> Self {
+        batch
+            .rows()
+            .map(|row| Point::new(row.continuous.to_vec(), row.discrete.to_vec(), row.weight))
+            .collect()
+    }
+}
+
 impl Batch {
-    /// Own materialized points. Validate their layout with `Domain::validate_batch`
+    /// Own materialized points. Validate their layout with `validate_domain`
     /// at the evaluator boundary; construction itself cannot fail.
     pub fn new(points: Vec<Point>) -> Self {
         Self { points }
@@ -201,6 +211,16 @@ impl Batch {
 
     pub fn into_points(self) -> Vec<Point> {
         self.points
+    }
+
+    /// Check every point's discrete path and continuous width against `domain`.
+    pub fn validate_domain(&self, domain: &crate::Domain) -> Result<(), String> {
+        for (sample_idx, point) in self.points.iter().enumerate() {
+            domain
+                .validate_point_parts(&point.discrete, &point.continuous)
+                .map_err(|err| format!("sample {sample_idx}: {err}"))?;
+        }
+        Ok(())
     }
 
     pub fn weights(&self) -> Vec<f64> {

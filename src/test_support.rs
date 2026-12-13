@@ -1,4 +1,5 @@
 //! Recording store shared by runtime and measurement tests. Unsupported calls fail loudly.
+use crate::Domain;
 use crate::core::{
     AggregationStore, AssignmentTarget, BatchClaim, BatchQueueCounts, CompletedBatch,
     ControlPlaneStore, EvaluatorPerformanceSnapshot, InsertBatchesMetrics, InsertBatchesOutcome,
@@ -10,7 +11,6 @@ use crate::stores::{
     EvaluatorPerformanceHistoryEntry, RegisteredWorkerEntry, RunProgress, RuntimeLogPage,
     SamplerPerformanceHistoryEntry, TaskOutputSnapshot, TaskStageSnapshot,
 };
-use crate::utils::domain::Domain;
 use async_trait::async_trait;
 use serde_json::Value as JsonValue;
 use std::sync::{Arc, Mutex};

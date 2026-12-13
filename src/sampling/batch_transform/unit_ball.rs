@@ -1,6 +1,6 @@
+use crate::Domain;
 use crate::core::EngineError;
 use crate::evaluation::{Batch, BatchTransform};
-use crate::utils::domain::Domain;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
 

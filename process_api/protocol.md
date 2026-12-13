@@ -106,11 +106,11 @@ statistical assumption, not a capability flag.
 Evaluators return the descriptor contract during `initialize`:
 
 ```json
-{"ok":true,"evaluation_protocol":"gammaboard-evaluation-v3",
+{"ok":true,"evaluation_protocol":"gammaboard-evaluation-v4",
  "descriptor":{"domain":{"rectangular":{"discrete_cardinalities":[],"continuous_dims":1}},
                "components":["real","imag"],"scalar_projection":"abs",
                "observables":true,"details":true,"diagnostics":true},
- "evaluation_encodings":["gammaboard-evaluation-binary-v3","json"],"metadata":{}}
+ "metadata":{}}
 ```
 
 The descriptor declares available channels, not a fixed output mode. Components
@@ -131,7 +131,7 @@ loading and explicit paths. Fixed `output` configuration is not supported; the
 accumulator and task select output channels per request.
 
 Each `evaluate` request contains the usual `nr_samples` and coordinate offsets,
-plus `outputs` and `encoding`. When `observable_weights=true`, append `N` f64 outer
+plus `outputs`. When `observable_weights=true`, append `N` f64 outer
 weights after the coordinates. Weights must be finite; zero and signed weights
 are allowed. The SDK exposes them as `request.weights`. Numerical values remain
 unweighted; use the weights exactly once when preparing sparse observables.
@@ -139,22 +139,21 @@ Requests without this flag retain the coordinate-only layout:
 
 ```json
 {"nr_samples":2,"outputs":{"components":["imag","real"],"observables":false,
-                             "details":true,"diagnostics":true},"encoding":"json"}
+                             "details":true,"diagnostics":true}}
 ```
 
-A JSON response is `{"samples":[{"values":[...],"details":{...},"diagnostics":{...},
-"observables":{...}}, ...]}` with no binary block. Omit unrequested channels.
-There must be exactly one finite value row per input, in original input order and
-requested component order. Unsupported channels fail explicitly. Different calls
+The response carries one row per input in its binary block, laid out as described
+under [Sample rows](#sample-rows). Omit unrequested channels. There must be exactly
+one finite value row per input, in original input order and requested component order. Unsupported channels fail explicitly. Different calls
 on the same initialized evaluator may select different components/channels.
 
 `details` contains `integrand_value_re`, `integrand_value_im` and optional/null
 `parameterization_jacobian`. Values already include any evaluator parameterization
 Jacobian; details describe the raw integrand and do not trigger another multiplication.
 GammaBoard applies outer weights to numerical values and feedback, then masks
-stratum mismatches before forming observable moments. `observable_sample` carries
-one already-weighted FeynKit contribution with its definition. The
-`observables` snapshot channel remains unweighted and has `sample_count=1`.
+stratum mismatches before forming observable moments. A sparse observable sample
+is one already-weighted FeynKit contribution that shares the response's definition.
+An observable snapshot remains unweighted and has `sample_count=1`.
 Return exactly one representation. Empty draws count. Correlated fills sum within each draw before squaring. Dense snapshots carry FeynKit protocol-5 centered moments for bins, flows, inclusive totals and the configured covariance layout, and an explicit `include_upper_edge`. Continuous bins must use FeynKit's edges `(x_max - x_min) * (i / n_bins) + x_min` and classify values by them; the host rejects any other grid. Bins without entries carry zero weight, moments and mitigated count. An evaluator using the Python SDK can use `continuous_edge`, `continuous_bin` and `one_draw_moment` for a single coalesced observation. The host validates the complete snapshot before applying weights or masking a miss.
 
 `diagnostics` is the per-sample GammaLoopDiagnostics record below: `count_total=1`,
@@ -162,10 +161,10 @@ nonnegative counters and finite nonnegative timings. Missing diagnostics are
 unavailable, not measured zero. The two optional canonical preparation timings
 may individually be absent/null; an explicit zero means measured zero.
 
-### Compact selected output
+### Sample rows
 
-A binary response is `{"encoding":"gammaboard-evaluation-binary-v3"}`, optionally
-with `observable_schema` on the first observable response. All numbers are little
+The JSON result is `{}`, with `observable_schema` on the first sparse observable
+response. The samples are the frame's binary block. All numbers are little
 endian, rows are concatenated without padding, and each row has:
 
 1. `C` f64 values in requested component order.
@@ -188,7 +187,7 @@ Each optional f64 uses a u8 tag (`0` absent, `1` followed by f64 present).
 No extra bytes are permitted. Schema is retained across changes in output selection;
 empty batches need no schema. Sparse responses require a stable definition. Snapshot
 frames include their complete layout; the receiving accumulator checks merge
-compatibility. Both encodings have identical semantics.
+compatibility.
 
 Evaluators must implement this descriptor-based contract. Samplers, materializers
 and transforms use their role-specific v10 methods. Python evaluator providers

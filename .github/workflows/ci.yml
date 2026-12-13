@@ -47,6 +47,9 @@ jobs:
           target/debug/examples/synthetic_evaluator --check benchmarks/synthetic/args.json --samples 16 --repetitions 1
           target/debug/examples/synthetic_evaluator --check benchmarks/synthetic/args.json --format json --samples 16 --repetitions 1
       - run: cargo test --locked --workspace
+      - name: Test the standalone Rust SDK worker example
+        # A separate workspace, as an external worker project would be.
+        run: cargo test --locked --manifest-path process_api/examples/rust_evaluator/Cargo.toml
       - name: Run PostgreSQL store integration tests
         run: |
           for migration in migrations/*.sql; do
@@ -111,7 +114,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        features: [minimal, symbolica]
+        features: [minimal, gammaloop]
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/rust-toolchain
@@ -129,13 +132,14 @@ jobs:
         env:
           BUILD_FEATURES: ${{ matrix.features }}
         run: |
-          flags=(--locked --no-default-features)
-          if [[ "$BUILD_FEATURES" == symbolica ]]; then
-            flags+=(--features symbolica)
-            dependencies=$(cargo tree "${flags[@]}" --edges normal --prefix none)
-            grep -E '^feynkit-observables v' <<< "$dependencies"
-            if grep -E '^(gammalooprs|gammaloop-api) v' <<< "$dependencies"; then exit 1; fi
+          # The default build has FeynKit observables but must not compile GammaLoop.
+          dependencies=$(cargo tree --locked --edges normal --prefix none)
+          grep -E '^feynkit-observables v' <<< "$dependencies"
+          if grep -E '^(gammalooprs|gammaloop-api) v' <<< "$dependencies"; then exit 1; fi
+          if [[ "$BUILD_FEATURES" == gammaloop ]]; then
+            flags=(--locked --features gammaloop)
           else
+            flags=(--locked --no-default-features)
             dependencies=$(cargo tree "${flags[@]}" --prefix none)
             if grep -E '^(symbolica|feynkit-observables) v' <<< "$dependencies"; then exit 1; fi
           fi

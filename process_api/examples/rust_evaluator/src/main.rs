@@ -1,208 +1,116 @@
-mod evaluator;
-mod protocol;
+//! A process evaluator over a nested, ragged domain, built on the Rust SDK.
 
-use evaluator::BranchingDomainEvaluator;
-use protocol::{read_request, send_error, send_result, EvalBatchParams, InitializeParams};
+mod evaluator;
+
+use evaluator::branching_domain_value;
+use gammaboard_process::{
+    ensure, run_evaluator, Batch, Domain, DomainBranch, Error, EvaluationBatch, EvaluationRequest,
+    Evaluator, EvaluatorDescriptor, Result,
+};
+use serde_json::Value;
+
+struct BranchingDomainEvaluator {
+    scale: f64,
+}
+
+/// `[0]` has three continuous coordinates, `[1, 0]` one, and `[1, 1, d2]` five.
+fn domain() -> Domain {
+    Domain::discrete(
+        Some("d0".to_owned()),
+        [
+            DomainBranch::new(0, Domain::continuous(3)),
+            DomainBranch::new(
+                1,
+                Domain::discrete(
+                    Some("d1".to_owned()),
+                    [
+                        DomainBranch::new(0, Domain::continuous(1)),
+                        DomainBranch::new(1, Domain::rectangular_with_cardinalities(5, [5])),
+                    ],
+                ),
+            ),
+        ],
+    )
+}
+
+impl Evaluator for BranchingDomainEvaluator {
+    fn new(_domain: Option<&Domain>, args: Value) -> Result<Self> {
+        let scale = match args.get("scale") {
+            None => 1.0,
+            Some(scale) => scale
+                .as_f64()
+                .ok_or_else(|| Error::msg("args.scale must be a number"))?,
+        };
+        ensure!(scale.is_finite(), "args.scale must be finite");
+        Ok(Self { scale })
+    }
+
+    fn descriptor(&self) -> EvaluatorDescriptor {
+        EvaluatorDescriptor::values(domain(), ["value"])
+    }
+
+    fn evaluate(&mut self, batch: &Batch, _request: &EvaluationRequest) -> Result<EvaluationBatch> {
+        let values = batch
+            .rows()
+            .map(|row| Ok(self.scale * branching_domain_value(row.discrete, row.continuous)?))
+            .collect::<Result<_>>()?;
+        Ok(EvaluationBatch::values(values))
+    }
+}
 
 fn main() {
-    let mut evaluator: Option<BranchingDomainEvaluator> = None;
-    let mut fixed_widths: Option<(Option<usize>, Option<usize>)> = None;
-
-    let mut reader = std::io::stdin().lock();
-    let mut writer = std::io::stdout().lock();
-    loop {
-        let request = match read_request(&mut reader) {
-            Ok(Some(request)) => request,
-            Ok(None) => break,
-            Err(error) => {
-                eprintln!("failed to read request: {error}");
-                break;
-            }
-        };
-
-        let result: Result<(serde_json::Value, Vec<u8>), String> = match request.method.as_str() {
-            "initialize" => {
-                let params: Result<InitializeParams, _> = serde_json::from_value(request.params);
-                match params.and_then(|params| {
-                    if params.protocol != "gammaboard-jsonrpc-v10" {
-                        return Err(serde_json::Error::io(std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            format!("unsupported protocol: {}", params.protocol),
-                        )));
-                    }
-                    if params.role != "evaluator" {
-                        return Err(serde_json::Error::io(std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            format!("expected evaluator role, got {}", params.role),
-                        )));
-                    }
-                    fixed_widths = Some(domain_fixed_widths(&params.domain));
-                    evaluator = Some(BranchingDomainEvaluator::from_args(&params.args).map_err(
-                        |error| {
-                            serde_json::Error::io(std::io::Error::new(
-                                std::io::ErrorKind::InvalidInput,
-                                error,
-                            ))
-                        },
-                    )?);
-                    Ok((serde_json::json!({"ok":true,"evaluation_protocol":"gammaboard-evaluation-v3","evaluation_encodings":["json"],"descriptor":{"domain":params.domain,"components":["value"]}}),Vec::new()))
-                }) {
-                    Ok(value) => Ok(value),
-                    Err(error) => Err(error.to_string()),
-                }
-            }
-            "diagnostics" if evaluator.is_some() => {
-                Ok((serde_json::json!({"diagnostics": {}}), Vec::new()))
-            }
-            "evaluate" => {
-                let params: Result<EvalBatchParams, _> = serde_json::from_value(request.params);
-                match (evaluator.as_ref(), fixed_widths, params) {
-                    (None, _, _) | (_, None, _) => Err("worker not initialized".to_string()),
-                    (Some(evaluator), Some(widths), Ok(params)) => {
-                        decode_eval_batch(params, &request.binary, widths).and_then(
-                            |(
-                                discrete,
-                                discrete_offsets,
-                                continuous,
-                                continuous_offsets,
-                                nr_samples,
-                            )| {
-                                evaluator
-                                    .eval_batch(
-                                        &discrete,
-                                        &discrete_offsets,
-                                        &continuous,
-                                        &continuous_offsets,
-                                        nr_samples,
-                                    )
-                                    .map(|values| {
-                                        (serde_json::json!({"samples":values.iter().map(|value|serde_json::json!({"values":[value]})).collect::<Vec<_>>()}), Vec::new())
-                                    })
-                            },
-                        )
-                    }
-                    (_, _, Err(error)) => Err(error.to_string()),
-                }
-            }
-            other => Err(format!("unknown method: {other}")),
-        };
-
-        match result {
-            Ok((value, binary)) => {
-                if let Err(error) = send_result(&mut writer, request.id, value, &binary) {
-                    eprintln!("failed to send result: {error}");
-                    break;
-                }
-            }
-            Err(error) => {
-                if let Err(send_error) = send_error(&mut writer, request.id, &error) {
-                    eprintln!("failed to send error response: {send_error}");
-                    break;
-                }
-            }
-        }
-    }
+    run_evaluator::<BranchingDomainEvaluator>()
 }
 
-type DecodedBatch = (Vec<i64>, Vec<usize>, Vec<f64>, Vec<usize>, usize);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gammaboard_process::{serve_evaluator, wire};
+    use serde_json::json;
 
-fn decode_eval_batch(
-    params: EvalBatchParams,
-    binary: &[u8],
-    fixed_widths: (Option<usize>, Option<usize>),
-) -> Result<DecodedBatch, String> {
-    if params.encoding != "json"
-        || params.outputs["components"] != serde_json::json!(["value"])
-        || ["observables", "details", "diagnostics"]
-            .iter()
-            .any(|key| params.outputs[key].as_bool().unwrap_or(false))
-    {
-        return Err("unsupported evaluation request".into());
-    }
-    let discrete_offsets = resolve_offsets(
-        params.xs_discrete_offsets,
-        params.nr_samples,
-        fixed_widths.0,
-        "discrete",
-    )?;
-    let continuous_offsets = resolve_offsets(
-        params.xs_continuous_offsets,
-        params.nr_samples,
-        fixed_widths.1,
-        "continuous",
-    )?;
-    let discrete_len = *discrete_offsets.last().unwrap_or(&0);
-    let continuous_len = *continuous_offsets.last().unwrap_or(&0);
-    let expected_bytes = (discrete_len + continuous_len) * 8;
-    if binary.len() != expected_bytes {
-        return Err(format!(
-            "eval_batch binary length mismatch: expected {expected_bytes}, got {}",
-            binary.len()
-        ));
-    }
-    let split = discrete_len * 8;
-    let discrete = binary[..split]
-        .chunks_exact(8)
-        .map(|chunk| i64::from_le_bytes(chunk.try_into().expect("8-byte chunk")))
-        .collect();
-    let continuous = binary[split..]
-        .chunks_exact(8)
-        .map(|chunk| f64::from_le_bytes(chunk.try_into().expect("8-byte chunk")))
-        .collect();
-    Ok((
-        discrete,
-        discrete_offsets,
-        continuous,
-        continuous_offsets,
-        params.nr_samples,
-    ))
-}
-
-fn resolve_offsets(
-    offsets: Option<Vec<usize>>,
-    nr_samples: usize,
-    fixed_width: Option<usize>,
-    label: &str,
-) -> Result<Vec<usize>, String> {
-    match offsets {
-        Some(offsets) => Ok(offsets),
-        None => fixed_width
-            .map(|width| (0..=nr_samples).map(|index| index * width).collect())
-            .ok_or_else(|| format!("missing xs_{label}_offsets for ragged domain")),
-    }
-}
-
-fn domain_fixed_widths(domain: &serde_json::Value) -> (Option<usize>, Option<usize>) {
-    if let Some(rectangular) = domain.get("rectangular") {
-        return (
-            rectangular
-                .get("discrete_cardinalities")
-                .and_then(serde_json::Value::as_array)
-                .map(Vec::len),
-            rectangular
-                .get("continuous_dims")
-                .and_then(serde_json::Value::as_u64)
-                .map(|v| v as usize),
+    #[test]
+    fn serves_ragged_batches_over_the_wire() {
+        let mut binary: Vec<u8> = [0_i64, 1, 0, 1, 1, 4]
+            .into_iter()
+            .flat_map(i64::to_le_bytes)
+            .collect();
+        binary.extend(
+            [1.0_f64, 2.0, 3.0, 4.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+                .into_iter()
+                .flat_map(f64::to_le_bytes),
         );
+        let requests = [
+            (
+                "initialize",
+                json!({"protocol": wire::PROTOCOL, "role": "evaluator", "domain": domain(),
+                       "args": {"scale": 2.0}}),
+                vec![],
+            ),
+            (
+                "evaluate",
+                json!({"nr_samples": 3, "outputs": {"components": ["value"]},
+                       "xs_discrete_offsets": [0, 1, 3, 6], "xs_continuous_offsets": [0, 3, 4, 9]}),
+                binary,
+            ),
+        ];
+        let mut input = Vec::new();
+        for (id, (method, params, binary)) in requests.iter().enumerate() {
+            let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+            wire::write_frame(&mut input, &serde_json::to_vec(&request).unwrap(), binary).unwrap();
+        }
+        let mut output = Vec::new();
+        serve_evaluator::<BranchingDomainEvaluator>(&mut input.as_slice(), &mut output).unwrap();
+        let mut output = output.as_slice();
+        let mut result = || -> (Value, Vec<u8>) {
+            let (json, binary) = wire::read_frame(&mut output).unwrap().unwrap();
+            let result = serde_json::from_slice::<Value>(&json).unwrap()["result"].take();
+            (result, binary)
+        };
+        assert_eq!(result().0["descriptor"]["components"], json!(["value"]));
+        let values: Vec<u8> = [28.0_f64, 52.0, 78.0]
+            .into_iter()
+            .flat_map(f64::to_le_bytes)
+            .collect();
+        assert_eq!(result().1, values);
     }
-    let Some(branches) = domain
-        .get("discrete")
-        .and_then(|value| value.get("branches"))
-        .and_then(serde_json::Value::as_array)
-    else {
-        return (None, None);
-    };
-    let widths: Vec<_> = branches
-        .iter()
-        .filter_map(|branch| branch.get("domain"))
-        .map(domain_fixed_widths)
-        .collect();
-    let continuous = common_width(widths.iter().map(|width| width.1));
-    let discrete = common_width(widths.iter().map(|width| width.0)).map(|width| width + 1);
-    (discrete, continuous)
-}
-
-fn common_width(mut widths: impl Iterator<Item = Option<usize>>) -> Option<usize> {
-    let first = widths.next()??;
-    widths.all(|width| width == Some(first)).then_some(first)
 }

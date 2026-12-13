@@ -22,7 +22,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "python/src"))
 from check_common import CheckError, RemoteError, RpcWorker, Unexercised
 from gammaboard_process import EvaluationRequest, EvaluatorDescriptor
 from gammaboard_process.evaluation import (
-    BINARY_ENCODING,
     EVALUATION_PROTOCOL,
     EvaluationDecoder,
 )
@@ -113,6 +112,14 @@ def compare(actual, expected, rtol, atol, path="output"):
         raise CheckError(f"{path}: {actual!r} != {expected!r}")
 
 
+def outputs(request):
+    """The wire form of a request: weights travel in the binary block."""
+    return {
+        name: getattr(request, name)
+        for name in ("components", "observables", "details", "diagnostics")
+    }
+
+
 class EvaluatorWorker(RpcWorker):
     def __init__(self, options):
         super().__init__(
@@ -132,22 +139,19 @@ class EvaluatorWorker(RpcWorker):
                     "worker must implement the selected-output evaluator contract"
                 )
             self.descriptor = EvaluatorDescriptor(**self.initialized["descriptor"])
-            self.encodings = self.initialized.get("evaluation_encodings", ["json"])
             self.decoder = EvaluationDecoder(self.descriptor.observable_schema)
         except BaseException:
             self.close()
             raise
 
-    def evaluate(self, points, request, encoding):
+    def evaluate(self, points, request):
         request.validate(self.descriptor)
         params, binary = inputs(points)
         response, output = self.call(
             "evaluate",
-            params | {"outputs": vars(request), "encoding": encoding},
+            params | {"outputs": outputs(request)},
             binary,
         )
-        if (encoding == "json") != (response.get("encoding") is None):
-            raise CheckError("worker ignored requested encoding")
         return self.decoder.decode(response, output, request, len(points))
 
 
@@ -175,20 +179,17 @@ def check(options):
             descriptor.details,
             descriptor.diagnostics,
         )
-        encoding = BINARY_ENCODING if BINARY_ENCODING in worker.encodings else "json"
-        if encoding not in worker.encodings:
-            raise Unexercised("no supported output encoding advertised")
-        baseline = worker.evaluate(options.points, request, encoding)
+        baseline = worker.evaluate(options.points, request)
         checks.append(dict(check="descriptor and full output", status="pass"))
         record(
             "empty batch",
-            lambda: compare_rows(worker.evaluate([], request, encoding), []),
+            lambda: compare_rows(worker.evaluate([], request), []),
         )
         for size in sorted(set([1, 2, 3, len(options.points)])):
             rows = []
             for i in range(0, len(options.points), size):
                 rows.extend(
-                    worker.evaluate(options.points[i : i + size], request, encoding)
+                    worker.evaluate(options.points[i : i + size], request)
                 )
             record(f"batch size {size}", lambda: compare_rows(rows, baseline))
         for components in [
@@ -208,28 +209,8 @@ def check(options):
             record(
                 f"components {components}",
                 lambda: compare_rows(
-                    worker.evaluate(options.points, selected, encoding), expected
+                    worker.evaluate(options.points, selected), expected
                 ),
-            )
-        if BINARY_ENCODING in worker.encodings and "json" in worker.encodings:
-            record(
-                "JSON/binary equivalence",
-                lambda: compare_rows(
-                    worker.evaluate(
-                        options.points,
-                        request,
-                        "json" if encoding != "json" else BINARY_ENCODING,
-                    ),
-                    baseline,
-                ),
-            )
-        else:
-            checks.append(
-                dict(
-                    check="JSON/binary equivalence",
-                    status="skip",
-                    reason="both encodings are not advertised",
-                )
             )
         if options.reference is not None:
             record(
@@ -244,16 +225,11 @@ def check(options):
                 )
             )
         base, binary = inputs(options.points)
-        base |= {"outputs": vars(request), "encoding": encoding}
+        base |= {"outputs": outputs(request)}
         bad = [
             (
                 "unknown component",
                 base | {"outputs": {"components": ["__unsupported_component__"]}},
-                binary,
-            ),
-            (
-                "unknown encoding",
-                base | {"encoding": "__unsupported_encoding__"},
                 binary,
             ),
             ("truncated coordinates", base, binary[:-1] if binary else b"\0"),
@@ -311,7 +287,7 @@ def check(options):
             record(
                 name + " and recovery",
                 lambda: compare_rows(
-                    worker.evaluate(options.points, request, encoding), baseline
+                    worker.evaluate(options.points, request), baseline
                 ),
             )
     with EvaluatorWorker(options) as worker:
@@ -321,7 +297,7 @@ def check(options):
         record(
             "fresh-process replay",
             lambda: compare_rows(
-                worker.evaluate(options.points, request, encoding), baseline
+                worker.evaluate(options.points, request), baseline
             ),
         )
     return checks, descriptor.to_dict()

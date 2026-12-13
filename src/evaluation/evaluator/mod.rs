@@ -3,7 +3,7 @@ pub(crate) mod gammaloop;
 #[cfg(not(feature = "gammaloop"))]
 #[path = "gammaloop_disabled.rs"]
 pub(crate) mod gammaloop;
-mod gammaloop_config;
+pub(crate) use gammaboard_gammaloop::config as gammaloop_config;
 #[cfg(feature = "gammaloop")]
 mod gammaloop_metadata;
 pub(crate) mod process;
@@ -13,9 +13,9 @@ mod symbolica_config;
 pub(crate) mod unit;
 pub(crate) mod validation_cache;
 
+use crate::Domain;
 use crate::core::{AccumulatorConfig, EngineError, EvaluatorConfig};
 use crate::evaluation::Evaluator;
-use crate::utils::domain::Domain;
 
 use self::gammaloop::GammaLoopEvaluator;
 use self::process::ProcessEvaluator;
@@ -178,7 +178,7 @@ impl EvaluatorConfig {
     pub fn resolve_descriptor(&self) -> Result<crate::EvaluatorDescriptor, EngineError> {
         #[cfg(feature = "gammaloop")]
         if let Self::Gammaloop { params } = self {
-            return gammaloop_metadata::inspect(params)?.descriptor(params);
+            return gammaloop_metadata::descriptor(&*gammaloop_metadata::inspect(params)?, params);
         }
         if let Self::ProcessEvaluator { params } = self {
             return params.resolve_descriptor();
@@ -279,7 +279,7 @@ mod no_gammaloop_tests {
 
         assert!(
             err.to_string()
-                .contains("requires a gammaboard build with the default \"gammaloop\" feature")
+                .contains("requires a gammaboard build with `--features gammaloop`")
         );
     }
 }

@@ -12,7 +12,7 @@ process-rust-evaluator-sif:
 # Prepare the bundled example or a state from --card, with pinned GammaLoop.
 [positional-arguments]
 prepare-gammaloop *args:
-    cargo run --locked --example prepare_gammaloop -- "$@"
+    cargo run --locked --features gammaloop --example prepare_gammaloop -- "$@"
 
 # One CLI: measure and immediately produce separate plots and local reports.
 benchmark *args:

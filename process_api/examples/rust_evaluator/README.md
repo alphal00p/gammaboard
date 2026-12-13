@@ -1,6 +1,7 @@
 # Rust Ragged-Domain Evaluator
 
-Standalone non-Python process evaluator example packaged with Apptainer.
+Standalone process evaluator built on the [Rust SDK](../../rust/README.md) and
+packaged with Apptainer.
 
 For a local worker, build directly from the repository root:
 
@@ -9,16 +10,17 @@ cargo build --release --locked --manifest-path process_api/examples/rust_evaluat
 ```
 
 Set the run card's `command` to the absolute path of the resulting
-`rust-evaluator-worker` binary. It has no GammaBoard native-backend dependency.
+`rust-evaluator-worker` binary. It depends only on the SDK crate, not on GammaBoard's
+native backends.
 The bundled [run card](run.toml) uses uniform sampling; its default command uses
 the container option below.
 
-It demonstrates the direct process protocol shape:
+- `src/main.rs` declares the domain and implements the SDK's `Evaluator` trait.
+- `src/evaluator.rs` is the integrand: one form per discrete path.
 
-- `../common/wire.rs` reads and writes `Content-Length` framed JSON-RPC;
-  `src/protocol.rs` defines this example's payloads.
-- `src/evaluator.rs` owns config parsing and a vectorized ragged-domain function.
-- `src/main.rs` only connects the protocol to the evaluator.
+The project is its own Cargo workspace and uses the SDK by relative path. Outside
+this repository, depend on it by Git revision as the [SDK guide](../../rust/README.md)
+shows.
 
 Build the worker image from the repo root:
 
@@ -47,7 +49,8 @@ d0 = 1, d1 = 0 -> 1 continuous dimension
 d0 = 1, d1 = 1, d2 in 0..=4 -> 5 continuous dimensions
 ```
 
-Configure it through `evaluator.domain`; `args.scale` is optional:
+The worker declares this domain. `evaluator.domain` in the run card asserts it, and
+`args.scale` is optional:
 
 ```toml
 args = { scale = 1.0 }

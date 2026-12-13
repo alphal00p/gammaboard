@@ -3,7 +3,7 @@ use super::{Batch, Evaluator, ObservableTrainingProjection, SampleOutput};
 use crate::{AccumulatorConfig, Domain, EngineError};
 use serde::{Deserialize, Serialize};
 
-pub const EVALUATION_PROTOCOL: &str = "gammaboard-evaluation-v3";
+pub use gammaboard_process::evaluation::EVALUATION_PROTOCOL;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]

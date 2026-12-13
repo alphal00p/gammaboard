@@ -1,7 +1,7 @@
+use crate::Domain;
 use crate::core::EngineError;
 use crate::sampling::latent_batch::IndexedBatchBuilder;
 use crate::sampling::{DiscreteSubspace, Generation, LatentBatch, PdfPoint, Sampler};
-use crate::utils::domain::Domain;
 use crate::utils::synthetic_timing::{TimingModel, TimingStats};
 use rand::Rng;
 use serde::{Deserialize, Serialize};

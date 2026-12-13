@@ -60,7 +60,7 @@ def cases():
             result.append(
                 Case("process", payload, 100, window, 400000, backend="binary")
             )
-    for backend in ["native", "binary", "json"]:
+    for backend in ["native", "binary"]:
         for window in [0, 5000]:
             result.append(
                 Case(
@@ -111,7 +111,7 @@ def card(case, worker):
         if case.backend == "native"
         else {
             "kind": "process_evaluator",
-            "command": [str(worker), "--format", case.backend],
+            "command": [str(worker)],
             "args": params,
         }
     )
@@ -421,7 +421,7 @@ def report(output, rows):
         "## Scope and evidence",
         "",
         "- Constant integrand f=1 with exact known integral. Values-only cases retain histogram capability but request no histograms. Sparse/dense layouts use 8 histograms × 64 bins; occupancy is 1/32 per sample, with uniform relative weights. Separate entropy controls vary the dense weights while retaining the same occupancy.",
-        "- Core/process cases cap evaluator batches at 1,024 and generation at 20,000. These are memory-controlled automatic-batching tests, not the production default caps. JSON transport controls use 2 × 16 bins and a matched batch cap of 256 for all three paths.",
+        "- Core/process cases cap evaluator batches at 1,024 and generation at 20,000. These are memory-controlled automatic-batching tests, not the production default caps. Transport controls use 2 × 16 bins and a matched batch cap of 256 for both paths.",
         "- Each core workload uses the same fixed sample budget across inference/training. Synthetic training has no optimization cost unless an update delay is specified. It isolates feedback barriers and work allocation; it is not a Havana or neural-model benchmark.",
         "- Two repetitions reverse case order. Shared-host load is recorded; this is not an exclusive-host measurement. Ratios compare this same frozen implementation, not historical benchmark timings.",
         "- Evaluator cumulative timers overlap asynchronous work and may stop publishing before the final accepted sample; coverage is recorded. Do not add them to reconstruct task wall time. Interior publication-based rates are secondary and omitted for short intervals.",

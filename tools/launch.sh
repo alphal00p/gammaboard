@@ -15,11 +15,11 @@ case "$profile" in
     dev-optim) build_args=(--profile dev-optim); directory=dev-optim ;;
     *) echo "unsupported GAMMABOARD_PROFILE=$profile" >&2; exit 2 ;;
 esac
-backend="${GAMMABOARD_BACKEND:-gammaloop}"
+backend="${GAMMABOARD_BACKEND:-symbolica}"
 case "$backend" in
     base) feature_args=(--no-default-features) ;;
-    symbolica) feature_args=(--no-default-features --features symbolica) ;;
-    gammaloop) feature_args=() ;;
+    symbolica) feature_args=() ;;
+    gammaloop) feature_args=(--features gammaloop) ;;
     *) echo "unsupported GAMMABOARD_BACKEND=$backend (expected base, symbolica, or gammaloop)" >&2; exit 2 ;;
 esac
 bin="${target_root}/${directory}/${family}"

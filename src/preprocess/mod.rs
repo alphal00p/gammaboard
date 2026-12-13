@@ -1,5 +1,5 @@
+use crate::Domain;
 use crate::core::{EngineError, IntegrationParams, RunStageSnapshot, RunTaskInput, RunTaskSpec};
-use crate::utils::domain::Domain;
 use serde::Deserialize;
 use serde_json::Value as JsonValue;
 

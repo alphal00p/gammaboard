@@ -1,9 +1,9 @@
+use crate::Domain;
 use crate::core::EngineError;
 use crate::core::EngineResultExt;
 use crate::evaluation::{Batch, Materializer};
 use crate::sampling::havana_grid::{sample_to_point, validate_havana_grid_domain};
 use crate::sampling::{LatentBatch, LatentBatchPayload, StageHandoff};
-use crate::utils::domain::Domain;
 use symbolica::numerical_integration::{Grid, Sample};
 
 pub struct HavanaInferenceMaterializer {

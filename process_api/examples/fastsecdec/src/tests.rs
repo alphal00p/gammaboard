@@ -40,26 +40,26 @@ fn request(worker: &Worker, ids: &[usize], padding: f64) -> (Value, Vec<u8>) {
     }
     (
         json!({"nr_samples": ids.len(), "xs_continuous_offsets": offsets,
-        "outputs": {"components": COMPONENTS}, "encoding": "json"}),
+        "outputs": {"components": COMPONENTS}}),
         binary,
     )
 }
 
-fn assert_samples_close(actual: &Value, expected: &Value) {
-    let actual = actual["samples"].as_array().unwrap();
-    let expected = expected["samples"].as_array().unwrap();
+/// The reply's sample-major values.
+fn values((_, binary): (Value, Vec<u8>)) -> Vec<f64> {
+    binary
+        .chunks_exact(8)
+        .map(|word| f64::from_le_bytes(word.try_into().unwrap()))
+        .collect()
+}
+
+fn assert_values_close(actual: &[f64], expected: &[f64]) {
     assert_eq!(actual.len(), expected.len());
     for (actual, expected) in actual.iter().zip(expected) {
-        let actual = actual["values"].as_array().unwrap();
-        let expected = expected["values"].as_array().unwrap();
-        assert_eq!(actual.len(), expected.len());
-        for (actual, expected) in actual.iter().zip(expected) {
-            let (actual, expected) = (actual.as_f64().unwrap(), expected.as_f64().unwrap());
-            assert!(
-                (actual - expected).abs() <= 1e-12 * expected.abs().max(1.0),
-                "{actual} != {expected}"
-            );
-        }
+        assert!(
+            (actual - expected).abs() <= 1e-12 * expected.abs().max(1.0),
+            "{actual} != {expected}"
+        );
     }
 }
 
@@ -73,44 +73,25 @@ fn native_mixed_dimensions_preserve_rows_vectors_and_ignore_padding() {
     let mut ids: Vec<_> = (0..padded.dimensions.len()).rev().collect();
     ids.extend([0, padded.sectors.len(), 0]);
     let (params, data) = request(&padded, &ids, 0.03);
-    let (baseline, _) = padded.evaluate(&params, &data).unwrap();
+    let baseline = values(padded.evaluate(&params, &data).unwrap());
+    assert_eq!(baseline.len(), ids.len() * 3);
     let (params, data) = request(&padded, &ids, 0.97);
-    assert_samples_close(&padded.evaluate(&params, &data).unwrap().0, &baseline);
+    assert_values_close(&values(padded.evaluate(&params, &data).unwrap()), &baseline);
     let (mut params, data) = request(&explicit, &ids, 0.0);
-    assert_samples_close(&explicit.evaluate(&params, &data).unwrap().0, &baseline);
+    assert_values_close(
+        &values(explicit.evaluate(&params, &data).unwrap()),
+        &baseline,
+    );
     params["outputs"]["components"] = json!(["eps_0", "eps_m2"]);
-    let (subset, _) = explicit.evaluate(&params, &data).unwrap();
-    for (full, subset) in baseline["samples"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .zip(subset["samples"].as_array().unwrap())
-    {
-        assert_samples_close(
-            &json!({"samples": [subset]}),
-            &json!({"samples": [{
-                "values": [full["values"][2], full["values"][0]]
-            }]}),
-        );
-    }
-    params["encoding"] = json!("gammaboard-evaluation-binary-v3");
-    let (_, binary) = explicit.evaluate(&params, &data).unwrap();
-    let expected: Vec<u8> = subset["samples"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .flat_map(|sample| {
-            sample["values"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .flat_map(|value| value.as_f64().unwrap().to_le_bytes())
-        })
+    let subset = values(explicit.evaluate(&params, &data).unwrap());
+    let expected: Vec<f64> = baseline
+        .chunks_exact(3)
+        .flat_map(|row| [row[2], row[0]])
         .collect();
-    assert_eq!(binary, expected);
+    assert_values_close(&subset, &expected);
     for (row, &id) in ids.iter().enumerate() {
         if id == padded.sectors.len() {
-            assert_eq!(baseline["samples"][row]["values"], json!(padded.exact));
+            assert_eq!(baseline[row * 3..row * 3 + 3], padded.exact);
         }
     }
     assert_eq!(

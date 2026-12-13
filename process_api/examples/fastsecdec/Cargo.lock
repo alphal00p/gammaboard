@@ -762,10 +762,19 @@ name = "gammaboard-fastsecdec"
 version = "0.1.0"
 dependencies = [
  "fastsecdec",
+ "gammaboard-process",
  "serde",
  "serde_json",
  "symbolica",
  "tempfile",
+]
+
+[[package]]
+name = "gammaboard-process"
+version = "0.3.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

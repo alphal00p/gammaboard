@@ -5,13 +5,13 @@ mod naive_monte_carlo;
 mod process;
 mod raster;
 
+use crate::Domain;
 use crate::Materializer;
 use crate::core::{EngineError, MaterializerConfig, SamplingConfig};
 #[cfg(feature = "symbolica")]
 use crate::sampling::materializer::HavanaInferenceMaterializer;
 use crate::sampling::materializer::{IdentityMaterializer, ProcessMaterializer};
 use crate::sampling::{Sampler, SavedSampler, StageHandoff};
-use crate::utils::domain::Domain;
 use serde_json::Value as JsonValue;
 
 #[cfg(feature = "symbolica")]

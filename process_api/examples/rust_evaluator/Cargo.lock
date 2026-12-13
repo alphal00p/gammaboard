@@ -6,6 +6,14 @@ version = 4
 name = "gammaboard-example-rust-evaluator"
 version = "0.1.0"
 dependencies = [
+ "gammaboard-process",
+ "serde_json",
+]
+
+[[package]]
+name = "gammaboard-process"
+version = "0.3.0"
+dependencies = [
  "serde",
  "serde_json",
 ]

@@ -12,4 +12,4 @@ Use the SDK from the same GammaBoard revision. The [process-worker guide](../REA
 is the reference for setup, Python callbacks, snapshots, examples and the standalone
 protocol/lifecycle checker. The [execution model](../../docs/execution-model.md) defines runtime
 ownership and recovery; the [wire protocol](../protocol.md) specifies encoding for
-workers in any language.
+workers in any language. Rust workers use the [`gammaboard-process` crate](../rust/README.md).

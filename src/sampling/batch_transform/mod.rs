@@ -20,10 +20,7 @@ impl BatchTransformConfig {
         }
     }
 
-    pub fn build(
-        &self,
-        domain: &crate::utils::domain::Domain,
-    ) -> Result<Box<dyn BatchTransform>, EngineError> {
+    pub fn build(&self, domain: &crate::Domain) -> Result<Box<dyn BatchTransform>, EngineError> {
         let transform: Box<dyn BatchTransform> = match self {
             Self::UnitBall { params } => {
                 Box::new(UnitBallBatchTransform::from_params(params.clone()))

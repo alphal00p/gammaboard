@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use symbolica::numerical_integration::{Grid, Sample};
 use tracing::info;
 
-use crate::utils::domain::Domain;
+use crate::Domain;
 use crate::{
     EngineError, Generation, LatentBatch,
     sampling::havana_grid::{build_havana_grid, sample_components, validate_havana_grid_domain},

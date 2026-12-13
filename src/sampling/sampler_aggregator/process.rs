@@ -1,13 +1,11 @@
 use serde_json::Value;
 
+use crate::Domain;
 use crate::core::EngineError;
 use crate::process_runtime::{build_process_worker_command, parse_process_offsets};
-use crate::process_worker::{
-    PROCESS_PROTOCOL, ProcessWorker, extend_le_f64, read_le_f64, read_le_i64,
-};
+use crate::process_worker::{PROCESS_PROTOCOL, ProcessWorker, read_le_f64, read_le_i64};
 use crate::sampling::latent_batch::IndexedBatchBuilder;
 use crate::sampling::{DiscreteSubspace, Generation, LatentBatch, PdfPoint, Sampler};
-use crate::utils::domain::Domain;
 
 use crate::ProcessConfig;
 
@@ -240,7 +238,7 @@ impl ProcessSamplerWorker {
         let prefixes = feedback.strata.as_ref().map(|s| &s.prefixes);
         let mut binary =
             Vec::with_capacity(feedback.len() * if prefixes.is_some() { 24 } else { 8 });
-        extend_le_f64(&mut binary, &feedback.unmasked_values);
+        gammaboard_process::batch::extend_f64(&mut binary, &feedback.unmasked_values);
         if let Some(strata) = &feedback.strata {
             for &label in strata.requested.iter().chain(&strata.actual) {
                 binary.extend_from_slice(&(label as u64).to_le_bytes());
@@ -499,7 +497,7 @@ fn offsets_total_len(
 
 #[cfg(test)]
 mod tests {
-    use crate::utils::domain::Domain;
+    use crate::Domain;
     use serde_json::json;
 
     #[test]
@@ -530,7 +528,7 @@ mod tests {
             assert_eq!(training_remaining, Some(10));
             batch.validate_nr_samples().unwrap();
             let materialized = batch.payload.as_batch().unwrap();
-            domain.validate_batch(&materialized).unwrap();
+            materialized.validate_domain(&domain).unwrap();
             for (index, point) in materialized.points().iter().enumerate() {
                 assert_eq!(point.continuous, continuous[index * 2..index * 2 + 2]);
                 assert_eq!(
@@ -552,7 +550,7 @@ mod tests {
 
     #[test]
     fn generation_decoder_preserves_ragged_layout_and_rejects_invalid_frames() {
-        use crate::utils::domain::DomainBranch;
+        use crate::DomainBranch;
         let domain = Domain::discrete(
             None,
             [
@@ -576,7 +574,7 @@ mod tests {
             .into_batch()
             .unwrap();
         let materialized = batch.payload.into_batch().unwrap();
-        domain.validate_batch(&materialized).unwrap();
+        materialized.validate_domain(&domain).unwrap();
         assert_eq!(materialized.points()[0].continuous, [0.2]);
         assert_eq!(materialized.points()[1].continuous, [0.3, 0.4]);
         assert!(super::decode_generation(&domain, 1, &response, &binary).is_err());

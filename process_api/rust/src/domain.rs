@@ -341,18 +341,7 @@ impl Domain {
         }
     }
 
-    pub fn validate_point(&self, point: &crate::evaluation::Point) -> Result<(), String> {
-        self.validate_point_parts(&point.discrete, &point.continuous)
-    }
-
-    pub fn validate_batch(&self, batch: &crate::evaluation::Batch) -> Result<(), String> {
-        for (sample_idx, point) in batch.points().iter().enumerate() {
-            self.validate_point(point)
-                .map_err(|err| format!("sample {sample_idx}: {err}"))?;
-        }
-        Ok(())
-    }
-
+    /// Check one sample's discrete path, cardinalities and continuous width.
     pub fn validate_point_parts(&self, discrete: &[i64], continuous: &[f64]) -> Result<(), String> {
         let expected_continuous_dims = self.continuous_dims_at_leaf_path(discrete)?;
         if continuous.len() != expected_continuous_dims {

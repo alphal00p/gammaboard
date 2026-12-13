@@ -461,7 +461,7 @@ def test_real_cargo_reuses_dependencies_but_updates_revision(tmp_path):
     (source / "src").mkdir(parents=True)
     (source / "dependency/src").mkdir(parents=True)
     (source / "Cargo.toml").write_text(
-        '[package]\nname="gammaboard"\nversion="0.1.0"\nedition="2021"\n[[bin]]\nname="gb"\npath="src/client.rs"\n[dependencies]\ncache_dep={path="dependency"}\n'
+        '[package]\nname="gammaboard"\nversion="0.1.0"\nedition="2021"\n[[bin]]\nname="gb"\npath="src/client.rs"\n[features]\ngammaloop=[]\n[dependencies]\ncache_dep={path="dependency"}\n'
     )
     (source / "dependency/Cargo.toml").write_text(
         '[package]\nname="cache_dep"\nversion="0.1.0"\nedition="2021"\n'

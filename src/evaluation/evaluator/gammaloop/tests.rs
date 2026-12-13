@@ -130,9 +130,10 @@ fn observable_batches_are_isolated_after_mixed_modes_and_failure() {
             ),
             Sample::Continuous(F(1.0), vec![]),
         ];
+        let (integrand, model) = evaluator.inner.parts();
         let failure = GammaLoopEvaluator::call_external("evaluate_samples_raw", || {
-            evaluator.integrand.evaluate_samples_raw(
-                EvaluationTarget::Physical(&evaluator.model),
+            integrand.evaluate_samples_raw(
+                EvaluationTarget::Physical(model),
                 &samples,
                 1,
                 false,

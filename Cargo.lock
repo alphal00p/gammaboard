@@ -2016,6 +2016,8 @@ dependencies = [
  "flate2",
  "futures-util",
  "gammaboard-client",
+ "gammaboard-gammaloop",
+ "gammaboard-process",
  "gammaloop-api",
  "gammalooprs",
  "jsonwebtoken",
@@ -2057,6 +2059,30 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml 1.1.6+spec-1.1.0",
+]
+
+[[package]]
+name = "gammaboard-gammaloop"
+version = "0.3.0"
+dependencies = [
+ "clap",
+ "feynkit-observables",
+ "gammaboard-process",
+ "gammaloop-api",
+ "gammalooprs",
+ "libc",
+ "num",
+ "serde",
+ "serde_json",
+ "symbolica",
+]
+
+[[package]]
+name = "gammaboard-process"
+version = "0.3.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

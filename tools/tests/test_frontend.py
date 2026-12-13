@@ -195,8 +195,8 @@ if name=='npm':
         for backend, profile, flags in [
             (None, 'debug', []),
             ('base', 'release', ['--release', '--no-default-features']),
-            ('symbolica', 'debug', ['--no-default-features', '--features', 'symbolica']),
-            ('gammaloop', 'dev-optim', ['--profile', 'dev-optim']),
+            ('symbolica', 'debug', []),
+            ('gammaloop', 'dev-optim', ['--profile', 'dev-optim', '--features', 'gammaloop']),
         ]:
             with self.subTest(backend=backend, profile=profile):
                 if backend is not None:

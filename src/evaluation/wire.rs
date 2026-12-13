@@ -4,17 +4,13 @@ use super::{EvaluationRequest, GammaLoopDiagnostics, SampleEvaluation, SampleOut
 use crate::EngineError;
 use serde::{Deserialize, Serialize};
 
-pub const ENCODING: &str = "gammaboard-evaluation-binary-v3";
 fn fail(s: impl Into<String>) -> EngineError {
     EngineError::eval(s)
 }
 
+/// JSON half of an evaluate response; the samples travel in the binary block.
 #[derive(Default, Serialize, Deserialize)]
 pub struct EvaluationResponse {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub samples: Option<Vec<SampleOutput>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub encoding: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observable_schema: Option<serde_json::Value>,
 }
@@ -120,9 +116,7 @@ impl Encoder {
         let schema = None;
         self.schema_sent |= schema.is_some();
         Ok(EvaluationResponse {
-            encoding: Some(ENCODING.into()),
             observable_schema: schema,
-            ..Default::default()
         })
     }
 }
@@ -156,7 +150,7 @@ impl Decoder {
         }
     }
     /// Pins the stream to one sparse definition: the descriptor's, else the first
-    /// one received. Binary schemas and JSON contributions must both match it.
+    /// one received. Every later schema must match it.
     #[cfg(feature = "symbolica")]
     fn pin_definition(
         &mut self,
@@ -187,29 +181,6 @@ impl Decoder {
         request: &EvaluationRequest,
         emit: &mut dyn FnMut(SampleOutput) -> Result<(), EngineError>,
     ) -> Result<(), EngineError> {
-        if response.encoding.is_none() {
-            if !bytes.is_empty() || response.observable_schema.is_some() {
-                return Err(fail("unexpected binary data/schema in JSON evaluation"));
-            }
-            let samples = response
-                .samples
-                .ok_or_else(|| fail("missing evaluation samples"))?;
-            if samples.len() != count {
-                return Err(fail("evaluation result count mismatch"));
-            }
-            for sample in samples {
-                validate_received(request, &sample)?;
-                #[cfg(feature = "symbolica")]
-                if let Some(contribution) = &sample.observable_sample {
-                    self.pin_definition(Some(&contribution.definition))?;
-                }
-                emit(sample)?;
-            }
-            return Ok(());
-        }
-        if response.encoding.as_deref() != Some(ENCODING) || response.samples.is_some() {
-            return Err(fail("unsupported evaluation encoding"));
-        }
         #[cfg(feature = "symbolica")]
         if request.observables || response.observable_schema.is_some() {
             // Only sparse producers share a definition. Snapshot frames are self-contained.
@@ -384,7 +355,7 @@ mod tests {
         (request, sample)
     }
     #[test]
-    fn selected_binary_and_json_preserve_details_and_missing_optional_timings() {
+    fn selected_outputs_preserve_details_and_missing_optional_timings() {
         let (request, sample) = fixture();
         let expected = serde_json::to_value(&sample).unwrap();
         let mut encoder = Encoder::default();
@@ -397,18 +368,6 @@ mod tests {
         };
         decoder
             .decode(encoder.response().unwrap(), &bytes, 1, &request, &mut check)
-            .unwrap();
-        decoder
-            .decode(
-                EvaluationResponse {
-                    samples: Some(vec![sample]),
-                    ..Default::default()
-                },
-                &[],
-                1,
-                &request,
-                &mut check,
-            )
             .unwrap();
         // Output selection can change on the same worker/connection.
         let values = EvaluationRequest::values(vec!["real".into()]);
@@ -500,10 +459,7 @@ mod schema_tests {
         for _ in 0..2 {
             decoder
                 .decode(
-                    EvaluationResponse {
-                        encoding: Some(ENCODING.into()),
-                        ..Default::default()
-                    },
+                    EvaluationResponse::default(),
                     &row,
                     1,
                     &request,
@@ -519,7 +475,7 @@ mod schema_tests {
     }
 
     #[test]
-    fn json_contributions_must_match_the_declared_definition() {
+    fn response_schemas_must_match_the_pinned_definition() {
         use super::super::observables::*;
         let declared = ObservableBundleDefinition::default();
         let other = ObservableBundleDefinition::new(&serde_json::from_value(serde_json::json!({"quantities":{"x":{"type":"particle","pdgs":[1],"quantity":"Px"}},"observables":{"h":{"quantity":"x","x_min":0.,"x_max":1.,"n_bins":1}}})).unwrap()).unwrap();
@@ -527,7 +483,8 @@ mod schema_tests {
             observables: true,
             ..EvaluationRequest::values(vec!["real".into()])
         };
-        let response = |definition: &ObservableBundleDefinition| {
+        let decode = |decoder: &mut Decoder, definition: &ObservableBundleDefinition| {
+            let mut encoder = Encoder::default();
             let mut sample = SampleOutput::values(vec![2.]);
             sample.observable_sample = Some(SampleContribution {
                 definition: definition.clone(),
@@ -536,13 +493,15 @@ mod schema_tests {
                     .prepare_sample(&Vec::<Vec<Event<f64>>>::new(), &1.0)
                     .unwrap(),
             });
-            EvaluationResponse {
-                samples: Some(vec![sample]),
-                ..Default::default()
-            }
-        };
-        let decode = |decoder: &mut Decoder, definition| {
-            decoder.decode(response(definition), &[], 1, &request, &mut |_| Ok(()))
+            let mut bytes = Vec::new();
+            encoder.append(&sample, &request, &mut bytes).unwrap();
+            decoder.decode(
+                encoder.response().unwrap(),
+                &bytes,
+                1,
+                &request,
+                &mut |_| Ok(()),
+            )
         };
         let schema = serde_json::to_value(&declared).unwrap();
         let mut decoder = Decoder::with_schema(Some(schema));

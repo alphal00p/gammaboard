@@ -65,9 +65,9 @@ class GammaLoopTableTests(unittest.TestCase):
         params = dict(state_folder="/state", integrand_name="1L", preprocessing=dict(read_only=True))
         samples = dict(train=2048, inference=4096)
         native = tomllib.loads(gammaloop_ab.card("native", params, Path("/w/gammaloop_process"), samples, 512))
-        process = tomllib.loads(gammaloop_ab.card("process", params, Path("/w/gammaloop_process"), samples, 512, "json"))
+        process = tomllib.loads(gammaloop_ab.card("process", params, Path("/w/gammaloop_process"), samples, 512))
         self.assertEqual(native["evaluator"]["kind"], "gammaloop")
-        self.assertEqual(process["evaluator"]["command"], ["/w/gammaloop_process", "--observable-format", "json"])
+        self.assertEqual(process["evaluator"]["command"], ["/w/gammaloop_process"])
         self.assertEqual(process["evaluator"]["args"], params)
         for card in (native, process):
             self.assertEqual([t["stop_condition"]["max_samples"] for t in card["task_queue"]], [2048, 4096])

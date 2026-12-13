@@ -5,7 +5,7 @@ use std::{
 };
 
 use super::symbolica_config::{SymbolicaParams, SymbolicaSource};
-use crate::utils::domain::Domain;
+use crate::Domain;
 use crate::{
     Batch, EngineError, core::AccumulatorConfig, evaluation::Evaluator,
     resources::resolve_resource_path, runtime_context::evaluator_tmp_dir,

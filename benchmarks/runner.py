@@ -91,6 +91,13 @@ SMOKE_CPUS = 4
 SMOKE_CPU_SLOTS = 16
 
 
+def helper(examples, binary, name):
+    """A helper executable: a Cargo example, or a binary beside the service
+    (the GammaLoop worker is its own crate's binary)."""
+    path = examples / name
+    return path if path.is_file() else binary.with_name(name)
+
+
 def snapshot(root, binary, examples, names):
     """Copy everything a harness executes, so rebuilds cannot change a running suite."""
     inputs = root / "inputs"
@@ -98,7 +105,7 @@ def snapshot(root, binary, examples, names):
     shutil.copy2(binary, inputs / "gammaboard")
     shutil.copy2(binary.with_name("gb"), inputs / "gb")
     for name in sorted(set(names)):
-        shutil.copy2(examples / name, inputs / "examples" / name)
+        shutil.copy2(helper(examples, binary, name), inputs / "examples" / name)
     shutil.copytree(
         bench.ROOT / "benchmarks", inputs / "benchmarks", ignore=shutil.ignore_patterns("__pycache__")
     )
@@ -222,7 +229,7 @@ def execute(
     missing = [
         name
         for name in sorted({e for h in harnesses for e in h.examples})
-        if not (examples / name).is_file()
+        if not helper(examples, binary, name).is_file()
     ]
     if missing:
         raise ValueError(f"missing example executables in {examples}: {', '.join(missing)}")

@@ -8,6 +8,7 @@ use super::models::{
     RegisteredNode, RunSampleProgress, RunStageSnapshot, RuntimeLogEvent,
     SamplerAggregatorPerformanceSnapshot,
 };
+use crate::Domain;
 use crate::core::SamplerAggregatorCheckpoint;
 use crate::core::{EvaluationBatch, SubmitAttempt, WorkHint};
 use crate::core::{RunSpec, RunTask, RunTaskInput, SamplerQueueTuning};
@@ -16,7 +17,6 @@ use crate::stores::read_models::{
     EvaluatorPerformanceHistoryEntry, RegisteredWorkerEntry, RunProgress, RuntimeLogPage,
     SamplerPerformanceHistoryEntry, TaskOutputSnapshot, TaskStageSnapshot,
 };
-use crate::utils::domain::Domain;
 use async_trait::async_trait;
 use serde_json::Value as JsonValue;
 

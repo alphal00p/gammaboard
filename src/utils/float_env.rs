@@ -61,9 +61,6 @@ impl CallSite {
 
 /// `EvaluatorConfig::build`, which loads compiled integrand libraries.
 pub(crate) static EVALUATOR_BUILD: CallSite = CallSite::new("evaluator build");
-/// Every call into GammaLoop integrand code.
-#[cfg(feature = "gammaloop")]
-pub(crate) static GAMMALOOP_CALL: CallSite = CallSite::new("gammaloop call");
 
 /// Restores the floating-point control state on drop, including during unwinding.
 /// Sticky exception status flags are left as they are.

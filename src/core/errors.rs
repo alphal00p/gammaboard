@@ -145,6 +145,17 @@ impl From<serde_json::Error> for EngineError {
 
 /// Map any `Display` error into a `EngineError` variant by its
 /// stringified message, replacing `.map_err(|err| X::ctor(err.to_string()))`.
+impl From<gammaboard_gammaloop::Error> for EngineError {
+    fn from(error: gammaboard_gammaloop::Error) -> Self {
+        use gammaboard_gammaloop::ErrorKind;
+        match error.kind {
+            ErrorKind::Build => Self::build(error.message),
+            ErrorKind::Eval => Self::eval(error.message),
+            ErrorKind::InvalidInput => Self::invalid_input(error.message),
+        }
+    }
+}
+
 pub trait EngineResultExt<T> {
     fn engine_err(self) -> Result<T, EngineError>;
     fn build_err(self) -> Result<T, EngineError>;

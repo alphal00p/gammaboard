@@ -58,11 +58,10 @@ def invoke(tmp_path, mode):
     return result, json.loads(result.stdout)
 
 
-def test_checker_exercises_ragged_constant_sidecars_encodings_and_replay(tmp_path):
+def test_checker_exercises_ragged_constant_sidecars_and_replay(tmp_path):
     result, report = invoke(tmp_path, "good")
     assert result.returncode == 0, (result.stderr, report)
     checks = {c["check"]: c["status"] for c in report["checks"]}
-    assert checks["JSON/binary equivalence"] == "pass"
     assert checks["fresh-process replay"] == "pass"
     assert checks["reference outputs"] == "skip"
     assert checks["components ['linear', 'constant']"] == "pass"

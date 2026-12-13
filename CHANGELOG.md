@@ -2,6 +2,38 @@
 
 ## Unreleased — FeynKit observable protocol 5 (fresh deployment)
 
+- Process evaluators return samples only as binary rows. The selected-output contract
+  is now `gammaboard-evaluation-v4`: `initialize` no longer lists
+  `evaluation_encodings`, `evaluate` takes no `encoding`, and the result is the binary
+  block plus an optional `observable_schema`; the row layout is that of the former
+  `gammaboard-evaluation-binary-v3`. The JSON `samples` response is gone, with the
+  Python SDK's `json_response`, `BINARY_ENCODING` and `ObservableContribution.to_dict`,
+  the GammaLoop worker's `--observable-format`, the synthetic wrapper's `--format`,
+  the A/B benchmark's `--observable-format` and the checker's JSON/binary comparison.
+  Rebuild workers with the SDK; a `v3` worker is refused at start-up. The hepkit
+  cancellation audit inspected JSON contributions and is skipped for such workers.
+- GammaLoop is no longer compiled into the default build. The default features are
+  now `symbolica` (FeynKit observables included); a default service runs GammaLoop
+  through the [process worker](process_api/examples/rust_gammaloop/README.md). That
+  worker is now its own crate, `gammaboard-gammaloop`, which depends on GammaLoop and
+  the Rust SDK but not on GammaBoard; build it with
+  `cargo build -p gammaboard-gammaloop --features gammaloop` (binary
+  `target/<profile>/gammaloop_process`, no longer a Cargo example). The crate also
+  holds the GammaLoop run-card settings and state inspection, which GammaBoard uses
+  from it. The in-process backend is an adapter over the same evaluator and remains
+  available with `--features gammaloop`,
+  `GAMMABOARD_BACKEND=gammaloop` or `nix develop .#gammaloop`; `nix develop` alone
+  now selects `symbolica` and has no FORM. Slurm images and the physics workflow
+  enable the feature explicitly and behave as before.
+- Rust process workers have an SDK: the `gammaboard-process` crate in
+  [`process_api/rust`](process_api/rust/README.md), usable as a Git dependency. It has
+  the four role traits and runners of the Python SDK, the batch and evaluation codecs,
+  and the `gammaboard-jsonrpc-v10` transport. GammaBoard takes `Domain`, the protocol
+  and encoding names, the frame limits, the log sentinel and the frame writer from
+  it, so `gammaboard::utils::domain` is now `gammaboard::Domain` and friends. The
+  shared example sources `process_api/examples/common/{wire,batch}.rs` are removed;
+  the Rust evaluator, GammaLoop and FastSecDec workers and the synthetic and transport
+  benchmarks use the crate.
 - Evaluator builds and GammaLoop calls still restore the thread's MXCSR, and now
   also log a warning the first time native code changes it at each call site. The
   warning names the bits that changed (FTZ, DAZ, rounding, exception masks) and

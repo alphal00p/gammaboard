@@ -60,10 +60,7 @@ It ends up in `target/<profile>/examples/` (under `$CARGO_TARGET_DIR` if you set
 one). The process card runs `synthetic_evaluator` from the workers' `PATH`, so put
 that directory on the `PATH` of whatever starts the workers, or replace `command`
 with an absolute path (also the way to go for remote workers). The wrapper uses the
-production evaluator contract and codecs. It defaults to binary transport; append
-`--format json` to its command for a JSON comparison. Use `fixed_batch_size = 16`
-under `[sampler_aggregator_runner_params.queue]` with the supplied JSON workload to
-stay below the protocol's 16 MiB JSON frame limit. It writes no sampler artifacts.
+production evaluator contract and codecs. It writes no sampler artifacts.
 
 For vector-only comparisons, replace each task's accumulator with
 `accumulator = { config = "scalar" }` in either card. For full observables, use
@@ -75,9 +72,7 @@ For vector-only comparisons, replace each task's accumulator with
 examples=target/release/examples  # wherever your profile put it
 $examples/synthetic_evaluator --describe benchmarks/synthetic/args.json
 $examples/synthetic_evaluator --check benchmarks/synthetic/args.json \
-  --samples 16 --repetitions 5 > synthetic-binary.json
-$examples/synthetic_evaluator --check benchmarks/synthetic/args.json \
-  --format json --samples 16 --repetitions 5 > synthetic-json.json
+  --samples 16 --repetitions 5 > synthetic.json
 ```
 
 The check compares native and subprocess accumulated results and feedback, using
@@ -85,7 +80,7 @@ both values-only and observable requests. It reports warmed batch timings after
 three unmeasured calls, and fails on any result mismatch. Timings include host
 reduction and, for the process path, encoding/adapters. They exclude startup,
 sampler work, database submission and result serialization. Keep batch sizes small
-when using large histogram layouts, especially with JSON. This check is a local
+when using large histogram layouts. This check is a local
 baseline, not an end-to-end throughput measurement.
 
 ## Smoke test
@@ -129,7 +124,7 @@ Useful comparisons, changing one axis at a time:
 2. Fixed layout with varying occupancy, then fixed occupancy with varying bin
    count: transport volume versus layout copying/merging. Include repeated and
    varying weights to expose compression sensitivity.
-3. Native, process binary, process JSON; first call versus warmed calls: startup,
+3. Native and process; first call versus warmed calls: startup,
    schema transfer and steady-state adapter costs.
 4. Inference, training with zero feedback cost, then delayed feedback/update:
    protocol overhead versus unavoidable sampler blocking.
@@ -237,8 +232,8 @@ Each trial has a fresh private PostgreSQL instance and records cleanup. `--pilot
 port offset is 450; use `--port-offset` if ports 4450/5850 are occupied.
 
 The main matrix crosses 0/100/1000 µs evaluation delay, values/sparse/dense output,
-and inference/training windows of 1000/5000/20000. Additional cases isolate binary
-and JSON subprocess transport, payload entropy, and 10/100 ms sampler updates.
+and inference/training windows of 1000/5000/20000. Additional cases isolate
+subprocess transport, payload entropy, and 10/100 ms sampler updates.
 All evaluator batching is automatic, with explicit memory-conscious caps recorded
 in the report. The synthetic sampler isolates protocol overhead; these are not
 Havana or neural-model training measurements. Raw results, telemetry, source and

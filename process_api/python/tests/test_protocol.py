@@ -284,13 +284,16 @@ def test_observable_outputs_are_unweighted_and_one_per_input(monkeypatch):
         },
     )
     binary = np.array([0.25, 0.75], dtype="<f8").tobytes()
-    result = worker.handle("evaluate", {"nr_samples": 2, "encoding": "json", "outputs": {"components": ["real", "imag"], "observables": True}}, binary)
-    assert len(result["samples"]) == 2
-    np.testing.assert_array_equal(
-        [v for row in result["samples"] for v in row["values"]], [0.25, 0, 0.75, 0]
+    result = worker.handle("evaluate", {"nr_samples": 2, "outputs": {"components": ["real", "imag"], "observables": True}}, binary)
+    from gammaboard_process.evaluation import EvaluationDecoder, EvaluationRequest
+
+    rows = EvaluationDecoder().decode(
+        result, result["__binary__"], EvaluationRequest(["real", "imag"], observables=True), 2
     )
+    np.testing.assert_array_equal([v for row in rows for v in row["values"]], [0.25, 0, 0.75, 0])
+    assert all(row["observables"] == {"histograms": {}} for row in rows)
     with pytest.raises(ValueError, match="input length"):
-        worker.handle("evaluate", {"nr_samples": 2, "encoding": "json", "outputs": {"components": ["real", "imag"], "observables": True}}, binary + binary)
+        worker.handle("evaluate", {"nr_samples": 2, "outputs": {"components": ["real", "imag"], "observables": True}}, binary + binary)
     original = worker.evaluator.evaluate
     for invalid in ["missing", "aggregate", "nonfinite"]:
 
@@ -306,7 +309,7 @@ def test_observable_outputs_are_unweighted_and_one_per_input(monkeypatch):
 
         worker.evaluator.evaluate = broken
         with pytest.raises(ValueError):
-            worker.handle("evaluate", {"nr_samples": 2, "encoding": "json", "outputs": {"components": ["real", "imag"], "observables": True}}, binary)
+            worker.handle("evaluate", {"nr_samples": 2, "outputs": {"components": ["real", "imag"], "observables": True}}, binary)
 
 
 def test_sampler_requires_restoration_at_initialization(monkeypatch):

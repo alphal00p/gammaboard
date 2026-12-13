@@ -1,9 +1,9 @@
 use symbolica::numerical_integration::{ContinuousGrid, DiscreteGrid, Grid, Sample};
 
+use crate::Domain;
 use crate::core::{EngineError, EngineResultExt};
 use crate::evaluation::Point;
 use crate::sampling::HavanaSamplerParams;
-use crate::utils::domain::Domain;
 
 const DEFAULT_DISCRETE_MAX_PROB_RATIO: f64 = 30.0;
 

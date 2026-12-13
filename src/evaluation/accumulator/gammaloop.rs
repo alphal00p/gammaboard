@@ -3,10 +3,6 @@ use crate::core::{AccumulatorMomentConfig, EngineError, RunSpec};
 use crate::evaluation::observables::{
     ObservableAccumulatorBundle, ObservableSnapshotBundle, observable_error,
 };
-#[cfg(feature = "gammaloop")]
-use gammalooprs::integrands::evaluation::{EvaluationResult, StabilityStatus};
-#[cfg(feature = "gammaloop")]
-use gammalooprs::settings::runtime::Precision;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone)]
@@ -130,85 +126,6 @@ pub struct GammaLoopAccumulatorDigest {
 }
 
 impl GammaLoopAccumulatorState {
-    #[cfg(feature = "gammaloop")]
-    pub fn diagnostics_from_evaluation_results(
-        results: &[EvaluationResult],
-    ) -> GammaLoopDiagnostics {
-        let mut diagnostics = GammaLoopDiagnostics {
-            total_canonical_sampling_preparation_time_ms: Some(0.0),
-            total_canonical_physical_preparation_time_ms: Some(0.0),
-            ..Default::default()
-        };
-        for result in results {
-            diagnostics.count_total += 1;
-            *diagnostics
-                .total_canonical_sampling_preparation_time_ms
-                .as_mut()
-                .unwrap() += result
-                .evaluation_metadata
-                .canonical_sampling_preparation_time
-                .as_secs_f64()
-                * 1000.0;
-            *diagnostics
-                .total_canonical_physical_preparation_time_ms
-                .as_mut()
-                .unwrap() += result
-                .evaluation_metadata
-                .canonical_physical_preparation_time
-                .as_secs_f64()
-                * 1000.0;
-            diagnostics.total_eval_time_ms +=
-                result.evaluation_metadata.total_timing.as_secs_f64() * 1000.0;
-            diagnostics.total_integrand_eval_time_ms += result
-                .evaluation_metadata
-                .integrand_evaluation_time
-                .as_secs_f64()
-                * 1000.0;
-            diagnostics.total_evaluator_eval_time_ms += result
-                .evaluation_metadata
-                .evaluator_evaluation_time
-                .as_secs_f64()
-                * 1000.0;
-            diagnostics.total_parameterization_time_ms += result
-                .evaluation_metadata
-                .parameterization_time
-                .as_secs_f64()
-                * 1000.0;
-            diagnostics.total_event_processing_time_ms += result
-                .evaluation_metadata
-                .event_processing_time
-                .as_secs_f64()
-                * 1000.0;
-            diagnostics.total_generated_events +=
-                result.evaluation_metadata.generated_event_count as i64;
-            diagnostics.total_accepted_events +=
-                result.evaluation_metadata.accepted_event_count as i64;
-            if result.evaluation_metadata.is_nan {
-                diagnostics.count_nan += 1;
-            }
-            if result.evaluation_metadata.loop_momenta_escalation.is_some() {
-                diagnostics.count_loop_momenta_escalated += 1;
-            }
-            let final_stability = result.evaluation_metadata.stability_results.last();
-            if result.evaluation_metadata.is_nan
-                || final_stability
-                    .map(|entry| matches!(entry.status, StabilityStatus::Unstable(_)))
-                    .unwrap_or(false)
-            {
-                diagnostics.count_nan_or_unstable += 1;
-            }
-            match final_stability
-                .map(|entry| entry.precision)
-                .unwrap_or(Precision::Double)
-            {
-                Precision::Double => diagnostics.count_double_precision += 1,
-                Precision::Quad => diagnostics.count_quad_precision += 1,
-                Precision::Arb => diagnostics.count_arb_precision += 1,
-            }
-        }
-        diagnostics
-    }
-
     pub fn empty_layout(
         bundle: &ObservableSnapshotBundle,
         masked: bool,

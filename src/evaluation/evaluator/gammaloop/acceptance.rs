@@ -699,7 +699,9 @@ fn quad_override_uses_native_stability_levels_and_preserves_the_reference_value(
     })
     .unwrap();
     assert!(
-        quad.integrand
+        quad.inner
+            .parts()
+            .0
             .get_settings()
             .stability
             .levels

@@ -6,12 +6,12 @@
 //! Nothing is claimed, submitted or written. It reports the outcome together
 //! with the floating-point environment of the threads involved, so a failure
 //! that depends on FTZ/DAZ can be told apart from one that does not.
+use crate::Domain;
 use crate::core::{
     BatchTransformConfig, EngineError, EvaluationBatch, EvaluatorConfig, RunSpecStore, RunTaskStore,
 };
 use crate::evaluation::{Batch, BatchResult, EvalBatchOptions, Evaluator, EvaluatorBatch};
 use crate::runners::stage_context::{SamplerInitialization, resolve_stage_context};
-use crate::utils::domain::Domain;
 use crate::utils::float_env::{FpControl, FpControlChange};
 use anyhow::{Context, bail};
 use serde::Serialize;
@@ -503,7 +503,7 @@ fn materialize(inputs: &ReplayInputs) -> Result<(Batch, Option<Vec<usize>>), Eng
             "materializers and transforms must preserve sample count",
         ));
     }
-    domain.validate_batch(&batch).map_err(|err| {
+    batch.validate_domain(domain).map_err(|err| {
         EngineError::engine(format!(
             "materialized batch does not match run domain: {err}"
         ))

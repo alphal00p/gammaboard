@@ -178,8 +178,9 @@
     in {
       devShells = rec {
         base = mkDevShell "base";
+        symbolica = mkDevShell "symbolica";
         gammaloop = mkDevShell "gammaloop";
-        default = gammaloop;
+        default = symbolica;
       };
     });
 }

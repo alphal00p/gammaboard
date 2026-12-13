@@ -1,7 +1,7 @@
 //! Read models for API/dashboard responses.
 
+use crate::Domain;
 use crate::core::{EvaluatorPerformanceMetrics, SamplerPerformanceMetrics, WorkerRole};
-use crate::utils::domain::Domain;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

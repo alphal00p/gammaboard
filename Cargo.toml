@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/gb"]
+members = ["crates/gb", "process_api/rust", "process_api/examples/rust_gammaloop"]
 resolver = "3"
 
 [package]
@@ -21,7 +21,7 @@ include = [
     "/ops/local/instance.example.toml",
     "/tools/prepare-gammaloop/**",
     "/process_api/examples/rust_gammaloop/**",
-    "/process_api/examples/common/**",
+    "/process_api/rust/**",
     "/tools/launch.sh",
     "/tools/frontend.py",
     "/crates/gb/**",
@@ -42,14 +42,18 @@ include = [
 ]
 
 [features]
-default = ["gammaloop"]
-symbolica = ["dep:symbolica", "dep:feynkit-observables"]
-gammaloop = ["symbolica", "dep:gammalooprs", "dep:gammaloop_api"]
+# GammaLoop is opt-in: the default service runs it as a process worker.
+default = ["symbolica"]
+symbolica = ["dep:symbolica", "dep:feynkit-observables", "gammaboard-gammaloop/observables"]
+gammaloop = ["symbolica", "dep:gammalooprs", "dep:gammaloop_api", "gammaboard-gammaloop/gammaloop"]
 
 [dependencies]
 feynkit-observables = { git = "https://github.com/alphal00p/gammaloop", rev = "323cf460c33a8e15bbb1e69fd3f3608477e43488", optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 gammaboard-client = { path = "crates/gb", version = "0.3.0" }
+gammaboard-process = { path = "process_api/rust", version = "0.3.0" }
+# Run-card settings always; the evaluator itself only with the `gammaloop` feature.
+gammaboard-gammaloop = { path = "process_api/examples/rust_gammaloop", version = "0.3.0" }
 sha2 = "0.10"
 gammalooprs = { git = "https://github.com/alphal00p/gammaloop", rev = "323cf460c33a8e15bbb1e69fd3f3608477e43488", package = "gammalooprs", optional = true }
 
@@ -116,12 +120,6 @@ required-features = ["gammaloop"]
 test = true
 
 [[example]]
-name = "gammaloop_process"
-path = "process_api/examples/rust_gammaloop/main.rs"
-required-features = ["gammaloop"]
-test = true
-
-[[example]]
 name = "capture_replay"
 path = "benchmarks/synthetic/capture.rs"
 required-features = ["gammaloop"]
@@ -145,6 +143,11 @@ required-features = ["gammaloop"]
 name = "hepkit_covariance"
 path = "benchmarks/hepkit/covariance.rs"
 required-features = ["symbolica"]
+
+# Its own worker: serves an SDK role when started with GAMMABOARD_SDK_WORKER.
+[[test]]
+name = "process_sdk"
+harness = false
 
 [[test]]
 name = "full_stack_cli"

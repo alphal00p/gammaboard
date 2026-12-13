@@ -1,0 +1,14 @@
+[package]
+name = "gammaboard-process"
+version = "0.3.0"
+edition = "2021"
+license = "MIT"
+description = "Wire protocol and worker SDK for GammaBoard process evaluators, samplers, materializers and transforms"
+repository = "https://github.com/alphal00p/gammaboard"
+readme = "README.md"
+keywords = ["integration", "monte-carlo", "distributed", "scientific"]
+categories = ["science"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }

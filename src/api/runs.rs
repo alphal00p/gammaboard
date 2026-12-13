@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
-use crate::utils::domain::Domain;
+use crate::Domain;
 
 const DEFAULT_RUN_CONFIG_TOML: &str = include_str!("../config_defaults/run.toml");
 

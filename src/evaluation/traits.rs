@@ -1,7 +1,7 @@
 use super::{Batch, BatchResult};
+use crate::Domain;
 use crate::core::{AccumulatorConfig, EngineError};
 use crate::sampling::LatentBatch;
-use crate::utils::domain::Domain;
 use serde_json::{Value as JsonValue, json};
 
 #[derive(Debug, Clone, Copy, Default)]

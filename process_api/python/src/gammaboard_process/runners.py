@@ -9,13 +9,11 @@ from .batch_codec import BatchCodec
 from .batches import Batch, GenerationStatus, SampleBatch
 from .domain import Domain
 from .evaluation import (
-    BINARY_ENCODING,
     EVALUATION_PROTOCOL,
     EvaluationBatch,
     EvaluationEncoder,
     EvaluationRequest,
     EvaluatorDescriptor,
-    json_response,
     normalize_values,
 )
 from .feedback import Feedback, StratumAssignments
@@ -108,7 +106,6 @@ class _EvaluatorWorker:
                 "metadata": _call_optional(self.evaluator, "metadata", {}),
                 "evaluation_protocol": EVALUATION_PROTOCOL,
                 "descriptor": descriptor.to_dict(),
-                "evaluation_encodings": [BINARY_ENCODING, "json"],
             }
         if self.evaluator is None:
             raise RuntimeError("worker not initialized")
@@ -117,9 +114,6 @@ class _EvaluatorWorker:
         if method != "evaluate":
             raise ValueError(f"unknown method: {method}")
         request = EvaluationRequest(**params["outputs"])
-        encoding = params.get("encoding", "json")
-        if encoding not in ("json", BINARY_ENCODING):
-            raise ValueError("unsupported evaluation encoding")
         request.validate(self.descriptor)
         observable_weights = params.get("observable_weights", False)
         if type(observable_weights) is not bool or (observable_weights and not request.observables):
@@ -143,8 +137,7 @@ class _EvaluatorWorker:
         if not isinstance(result, EvaluationBatch):
             raise TypeError("evaluator must return EvaluationBatch")
         values = normalize_values(result.values, params["nr_samples"], request.components)
-        return (self.encoder.encode(result, request, values)
-                if encoding == BINARY_ENCODING else json_response(result, request, values))
+        return self.encoder.encode(result, request, values)
 
 
 class _SamplerWorker:

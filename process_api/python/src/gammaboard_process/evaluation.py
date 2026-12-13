@@ -10,8 +10,7 @@ import numpy as np
 
 from .domain import Domain
 
-EVALUATION_PROTOCOL = "gammaboard-evaluation-v3"
-BINARY_ENCODING = "gammaboard-evaluation-binary-v3"
+EVALUATION_PROTOCOL = "gammaboard-evaluation-v4"
 
 
 @dataclass
@@ -85,7 +84,7 @@ class EvaluationRequest:
 class ObservableContribution:
     """One fully weighted draw from FeynKit, with its shared definition.
 
-    sample is an upstream ObservableSample (to_bytes/to_json) or its binary bytes.
+    sample is an upstream ObservableSample (anything with to_bytes) or its binary bytes.
     No GammaLoop or FeynKit import is required to forward an opaque contribution.
     """
     definition: dict
@@ -93,12 +92,6 @@ class ObservableContribution:
 
     def to_bytes(self):
         return self.sample if isinstance(self.sample, bytes) else self.sample.to_bytes()
-
-    def to_dict(self):
-        if isinstance(self.sample, bytes):
-            raise ValueError("opaque observable contributions require binary transport")
-        value = self.sample.to_json()
-        return {"definition": self.definition, "sample": json.loads(value) if isinstance(value, str) else value}
 
 
 @dataclass(slots=True)
@@ -379,10 +372,7 @@ class EvaluationEncoder:
         count = len(values)
         validate_batch(result, request, count)
         if not (request.observables or request.details or request.diagnostics):
-            return {
-                "encoding": BINARY_ENCODING,
-                "__binary__": np.ascontiguousarray(values, dtype="<f8").tobytes(),
-            }
+            return {"__binary__": np.ascontiguousarray(values, dtype="<f8").tobytes()}
         data = bytearray()
 
         def optional(value):
@@ -425,106 +415,80 @@ class EvaluationEncoder:
                 )
                 for key in OPTIONAL_TIMES:
                     optional(d.get(key))
-        response = {"encoding": BINARY_ENCODING, "__binary__": bytes(data)}
+        response = {"__binary__": bytes(data)}
         if self.schema is not None and not self.sent_schema:
             response["observable_schema"] = self.schema
             self.sent_schema = True
         return response
 
 
-def json_response(result, request, values):
-    validate_batch(result, request, len(values))
-    rows = []
-    for i, value in enumerate(values):
-        row = {"values": value.tolist()}
-        for name in ("observables", "details", "diagnostics"):
-            if name == "observables" and request.observables and result.observable_samples is not None:
-                row["observable_sample"] = result.observable_samples[i].to_dict()
-            elif getattr(request, name):
-                row[name] = getattr(result, name)[i]
-        rows.append(row)
-    return {"samples": rows}
-
-
 class EvaluationDecoder:
-    """Decode either selected-output encoding; retain the histogram schema across calls."""
+    """Decode evaluate responses; retain the histogram schema across calls."""
 
     def __init__(self, schema=None):
         self.schema = schema
         self.received_schema = False
 
     def decode(self, response, binary, request, count):
-        if response.get("encoding") is None:
-            if binary or response.get("observable_schema") is not None:
-                raise ValueError("unexpected binary/schema in JSON evaluation")
-            rows = response.get("samples")
-            if not isinstance(rows, list) or len(rows) != count:
-                raise ValueError("evaluation result count mismatch")
-        else:
-            if (
-                response["encoding"] != BINARY_ENCODING
-                or response.get("samples") is not None
+        schema = response.get("observable_schema")
+        if schema is not None:
+            if self.received_schema or (
+                self.schema is not None and self.schema != schema
             ):
-                raise ValueError("unsupported evaluation encoding")
-            schema = response.get("observable_schema")
-            if schema is not None:
-                if self.received_schema or (
-                    self.schema is not None and self.schema != schema
-                ):
-                    raise ValueError("observable schema changed or repeated")
-                if "histograms" in schema:
-                    raise ValueError("observable_schema must be a sparse definition")
-                self.schema = schema
-                self.received_schema = True
-            position = 0
+                raise ValueError("observable schema changed or repeated")
+            if "histograms" in schema:
+                raise ValueError("observable_schema must be a sparse definition")
+            self.schema = schema
+            self.received_schema = True
+        position = 0
 
-            def read(fmt):
-                nonlocal position
-                size = struct.calcsize(fmt)
-                if position + size > len(binary):
-                    raise ValueError("truncated evaluation binary")
-                value = struct.unpack_from(fmt, binary, position)
+        def read(fmt):
+            nonlocal position
+            size = struct.calcsize(fmt)
+            if position + size > len(binary):
+                raise ValueError("truncated evaluation binary")
+            value = struct.unpack_from(fmt, binary, position)
+            position += size
+            return value
+
+        def optional():
+            (tag,) = read("<B")
+            if tag not in (0, 1):
+                raise ValueError("invalid optional tag")
+            return read("<d")[0] if tag else None
+
+        rows = []
+        for _ in range(count):
+            row = {"values": list(read("<" + "d" * len(request.components)))}
+            if request.observables:
+                tag, size = read("<BI")
+                if size > len(binary) - position:
+                    raise ValueError("truncated observable frame")
+                payload = binary[position:position + size]
                 position += size
-                return value
-
-            def optional():
-                (tag,) = read("<B")
-                if tag not in (0, 1):
-                    raise ValueError("invalid optional tag")
-                return read("<d")[0] if tag else None
-
-            rows = []
-            for _ in range(count):
-                row = {"values": list(read("<" + "d" * len(request.components)))}
-                if request.observables:
-                    tag, size = read("<BI")
-                    if size > len(binary) - position:
-                        raise ValueError("truncated observable frame")
-                    payload = binary[position:position + size]
-                    position += size
-                    if tag == 0:
-                        row["observables"] = json.loads(payload)
-                    elif tag == 1:
-                        if self.schema is None:
-                            raise ValueError("missing observable definition")
-                        row["observable_sample"] = ObservableContribution(self.schema, bytes(payload))
-                    else:
-                        raise ValueError("unsupported observable representation")
-                if request.details:
-                    re, im = read("<dd")
-                    row["details"] = dict(
-                        integrand_value_re=re,
-                        integrand_value_im=im,
-                        parameterization_jacobian=optional(),
-                    )
-                if request.diagnostics:
-                    d = dict(zip(DIAGNOSTIC_COUNTS, read("<9q")))
-                    d.update(zip(DIAGNOSTIC_TIMES, read("<5d")))
-                    d.update((key, optional()) for key in OPTIONAL_TIMES)
-                    row["diagnostics"] = d
-                rows.append(row)
-            if position != len(binary):
-                raise ValueError("trailing evaluation binary")
+                if tag == 0:
+                    row["observables"] = json.loads(payload)
+                elif tag == 1:
+                    if self.schema is None:
+                        raise ValueError("missing observable definition")
+                    row["observable_sample"] = ObservableContribution(self.schema, bytes(payload))
+                else:
+                    raise ValueError("unsupported observable representation")
+            if request.details:
+                re, im = read("<dd")
+                row["details"] = dict(
+                    integrand_value_re=re,
+                    integrand_value_im=im,
+                    parameterization_jacobian=optional(),
+                )
+            if request.diagnostics:
+                d = dict(zip(DIAGNOSTIC_COUNTS, read("<9q")))
+                d.update(zip(DIAGNOSTIC_TIMES, read("<5d")))
+                d.update((key, optional()) for key in OPTIONAL_TIMES)
+                row["diagnostics"] = d
+            rows.append(row)
+        if position != len(binary):
+            raise ValueError("trailing evaluation binary")
         result = EvaluationBatch(
             values=np.asarray([r["values"] for r in rows], dtype=float).reshape(
                 count, len(request.components)

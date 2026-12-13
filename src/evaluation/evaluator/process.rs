@@ -1,11 +1,11 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::Domain;
 use crate::core::EngineError;
 use crate::evaluation::{Batch, Evaluator};
 use crate::process_runtime::{build_process_worker_command, default_process_args};
 use crate::process_worker::{PROCESS_PROTOCOL, ProcessWorker};
-use crate::utils::domain::Domain;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -80,7 +80,7 @@ impl Evaluator for ProcessEvaluator {
     ) -> Result<(), EngineError> {
         request.validate(&self.descriptor())?;
         let mut inputs = pack_eval_inputs(batch, &self.worker.domain);
-        let mut params = serde_json::json!({"nr_samples":batch.len(),"outputs":request,"encoding":self.worker.encoding});
+        let mut params = serde_json::json!({"nr_samples":batch.len(),"outputs":request});
         add_required_offsets(&mut params, &inputs);
         if request.observables {
             params["observable_weights"] = serde_json::json!(true);
@@ -173,7 +173,6 @@ struct ProcessRuntimeWorker {
     domain: Domain,
     metadata: Value,
     descriptor: crate::EvaluatorDescriptor,
-    encoding: String,
     decoder: crate::evaluation::wire::Decoder,
 }
 
@@ -221,15 +220,6 @@ impl ProcessRuntimeWorker {
                 "worker descriptor differs from configured descriptor",
             ));
         }
-        let encodings = response
-            .get("evaluation_encodings")
-            .and_then(Value::as_array)
-            .ok_or_else(|| EngineError::build("missing evaluation encodings"))?;
-        let encoding = [crate::evaluation::wire::ENCODING, "json"]
-            .into_iter()
-            .find(|e| encodings.iter().any(|v| v.as_str() == Some(e)))
-            .ok_or_else(|| EngineError::build("no supported evaluation encoding"))?
-            .to_string();
         let decoder =
             crate::evaluation::wire::Decoder::with_schema(descriptor.observable_schema.clone());
         let metadata = Self::expect_ack(response).map_err(EngineError::build)?;
@@ -238,7 +228,6 @@ impl ProcessRuntimeWorker {
             domain: descriptor.domain.clone(),
             metadata,
             descriptor,
-            encoding,
             decoder,
         })
     }
@@ -257,7 +246,7 @@ impl ProcessRuntimeWorker {
 #[cfg(test)]
 mod tests {
     use super::{ProcessEvaluatorParams, ProcessRuntimeWorker};
-    use crate::utils::domain::Domain;
+    use crate::Domain;
     use crate::{Batch, Point};
     use serde_json::json;
 
@@ -287,11 +276,11 @@ mod tests {
         let ragged_domain = Domain::discrete(
             None,
             [
-                crate::utils::domain::DomainBranch {
+                crate::DomainBranch {
                     index: 0,
                     domain: Box::new(Domain::continuous(1)),
                 },
-                crate::utils::domain::DomainBranch {
+                crate::DomainBranch {
                     index: 1,
                     domain: Box::new(Domain::rectangular(2, 1)),
                 },

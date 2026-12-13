@@ -1,8 +1,5 @@
 //! Native/process comparisons plus a diagnostic of sparse-sample JSON transport.
 //! The JSON decomposition is separate from the negotiated production binary v2 path.
-#[path = "../../process_api/examples/common/batch.rs"]
-mod worker_batch;
-
 use anyhow::{Result, ensure};
 use clap::Parser;
 use gammaboard::evaluation::observables::SampleContribution;
@@ -81,7 +78,7 @@ fn decompose(
     times: &mut BTreeMap<String, f64>,
 ) -> Result<Value> {
     let components = vec!["real".to_string(), "imag".to_string()];
-    let domain = native.domain();
+    let codec = gammaboard_process::BatchCodec::new(native.domain()).map_err(anyhow::Error::msg)?;
     let wire_input = timed(times, "input_pack_and_decode", || -> Result<Batch> {
         let binary: Vec<_> = batch
             .points()
@@ -89,9 +86,12 @@ fn decompose(
             .flat_map(|p| p.continuous.iter())
             .flat_map(|x| x.to_le_bytes())
             .collect();
-        let params =
-            serde_json::from_value::<worker_batch::EvalBatch>(json!({"nr_samples":batch.len()}))?;
-        params.decode(&binary, &domain)
+        let params = serde_json::from_value(json!({"nr_samples":batch.len()}))?;
+        Ok(Batch::from(
+            &codec
+                .decode_evaluate(params, &binary)
+                .map_err(anyhow::Error::msg)?,
+        ))
     })?;
     let (values, bundles) = timed(
         times,
@@ -169,7 +169,7 @@ fn decompose(
             .collect()
     });
     let mut replay = timed(times, "host_prepare_sample_outputs", || Replay {
-        domain,
+        domain: codec.domain().clone(),
         projection: native.training_projection(),
         samples: bundles
             .into_iter()

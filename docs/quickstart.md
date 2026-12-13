@@ -68,7 +68,8 @@ kept out of the menu.
 | [Parameter scan](../resources/templates/runs/tetrahedron-scan.toml) | A 3×3 grid of curve sharpness/phase, including scan heatmaps | `symbolica` |
 | [Tetrahedron campaign](../resources/templates/runs/tetrahedron-campaign.toml) | Two independently trained curve replicas, averaged with coefficients 1/2 and concurrent allocation | `symbolica` |
 
-The default build includes both features. See [build features](deployment.md#build-features)
+The default build includes `symbolica`; `gammaloop` is opt-in with
+`--features gammaloop` or `nix develop .#gammaloop`. See [build features](deployment.md#build-features)
 for smaller builds; their domains, stratification and process interfaces are unchanged.
 
 Prepare the two optional dependencies once in the worker environment:

@@ -1,21 +1,20 @@
 Bootstrap: docker
 From: rust:1.99.0-trixie
 
+# The worker depends on the SDK by relative path, so both keep their layout.
 %files
-    Cargo.toml /opt/evaluator/Cargo.toml
-    Cargo.lock /opt/evaluator/Cargo.lock
-    src /opt/evaluator/src
-    ../common /opt/common
+    Cargo.toml /opt/gammaboard/process_api/examples/rust_evaluator/Cargo.toml
+    Cargo.lock /opt/gammaboard/process_api/examples/rust_evaluator/Cargo.lock
+    src /opt/gammaboard/process_api/examples/rust_evaluator/src
+    ../../rust/Cargo.toml /opt/gammaboard/process_api/rust/Cargo.toml
+    ../../rust/src /opt/gammaboard/process_api/rust/src
 
 %post
     set -eux
-    cd /opt/evaluator
+    cd /opt/gammaboard/process_api/examples/rust_evaluator
     cargo build --release --locked
     install -Dm755 target/release/rust-evaluator-worker /usr/local/bin/rust-evaluator-worker
-    rm -rf /opt/evaluator/target /usr/local/cargo/registry /usr/local/cargo/git
+    rm -rf /opt/gammaboard /usr/local/cargo/registry /usr/local/cargo/git
 
 %runscript
     exec /usr/local/bin/rust-evaluator-worker "$@"
-
-%test
-    /usr/local/bin/rust-evaluator-worker --help >/dev/null 2>&1 || true

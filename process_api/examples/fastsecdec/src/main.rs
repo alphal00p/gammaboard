@@ -14,6 +14,7 @@ use fastsecdec::{
         FactorRole, ParametricDomain, ParametricIntegrand, ParametricTerm, PolynomialFactor,
     },
 };
+use gammaboard_process::wire;
 use serde_json::{Value, json};
 use symbolica::{parse, symbol};
 
@@ -24,8 +25,6 @@ mod fixture;
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
-#[path = "../../common/wire.rs"]
-mod wire;
 use coordinates::CoordinateMode;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -231,10 +230,6 @@ impl Worker {
                     .ok_or_else(|| format!("unknown component {name}"))
             })
             .collect::<std::result::Result<_, _>>()?;
-        let encoding = params["encoding"].as_str();
-        if !matches!(encoding, Some("json" | "gammaboard-evaluation-binary-v3")) {
-            return Err("unsupported selected-output encoding".into());
-        }
         // Group native vector batches by sector, then restore original sample order.
         let mut grouped = vec![Vec::new(); self.sectors.len() + 1];
         for (row, &sector) in batch.sectors.iter().enumerate() {
@@ -275,24 +270,11 @@ impl Worker {
             return Err("nonfinite result".into());
         }
         self.evaluated += count;
-        if encoding == Some("json") {
-            let samples: Vec<_> = values
-                .iter()
-                .map(|row| {
-                    json!({
-                        "values": columns.iter().map(|&column| row[column]).collect::<Vec<_>>()
-                    })
-                })
-                .collect();
-            Ok((json!({"samples": samples}), Vec::new()))
-        } else {
-            let data = values
-                .iter()
-                .flat_map(|row| columns.iter().flat_map(move |&c| row[c].to_le_bytes()))
-                .collect();
-            let reply = json!({"encoding":"gammaboard-evaluation-binary-v3"});
-            Ok((reply, data))
-        }
+        let data = values
+            .iter()
+            .flat_map(|row| columns.iter().flat_map(move |&c| row[c].to_le_bytes()))
+            .collect();
+        Ok((json!({}), data))
     }
 }
 
@@ -326,8 +308,8 @@ fn serve(writer: &mut impl Write) -> Result<()> {
                     loaded.set_scale(q2)?;
                     loaded.set_coordinate_mode(CoordinateMode::from_args(&request.params["args"])?);
                     let reply = json!({
-                        "ok": true, "evaluation_protocol": "gammaboard-evaluation-v3",
-                        "evaluation_encodings": ["gammaboard-evaluation-binary-v3", "json"], "descriptor": loaded.descriptor(),
+                        "ok": true, "evaluation_protocol": "gammaboard-evaluation-v4",
+                        "descriptor": loaded.descriptor(),
                         "metadata": loaded.metadata
                     });
                     worker = Some(loaded);
@@ -353,8 +335,8 @@ fn serve(writer: &mut impl Write) -> Result<()> {
             }
         })();
         match result {
-            Ok((value, bytes)) => wire::send_result(writer, request.id, value, &bytes)?,
-            Err(error) => wire::send_error(writer, request.id, &error.to_string())?,
+            Ok((value, bytes)) => wire::send_result(writer, &request.id, value, &bytes)?,
+            Err(error) => wire::send_error(writer, &request.id, &error.to_string())?,
         }
         if shutdown {
             break;

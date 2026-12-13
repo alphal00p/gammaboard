@@ -3,8 +3,8 @@ use crate::evaluation::EvalBatchOptions;
 use crate::evaluation::EvaluatorBatch;
 use crate::evaluation::stratification::integrand_batch;
 use crate::sampling::{DiscreteSubspace, Generation, StageHandoff};
-use crate::utils::domain::{DiscreteAxisRole, DomainBranch};
 use crate::{AccumulatorConfig, Domain, EvaluatorConfig, SamplingConfig};
+use crate::{DiscreteAxisRole, DomainBranch};
 use serde_json::json;
 
 fn ragged_prefix() -> Domain {

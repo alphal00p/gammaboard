@@ -1,7 +1,7 @@
+use crate::Domain;
 use crate::evaluation::{
     GammaLoopParams, ProcessEvaluatorParams, SymbolicaParams, UnitEvaluatorParams,
 };
-use crate::utils::domain::Domain;
 
 use crate::core::tasks::DiscreteProjectionConfig;
 use crate::runners::{EvaluatorRunnerParams, SamplerAggregatorRunnerParams};

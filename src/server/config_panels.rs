@@ -1,10 +1,10 @@
+use crate::Domain;
 use crate::core::{EngineError, EvaluatorConfig, SamplingConfig};
 use crate::runners::{EvaluatorRunnerParams, SamplerAggregatorRunnerParams};
 use crate::server::panels::{
     PanelHistoryMode, PanelKind, PanelSpec, PanelState, PanelWidth, key_value, key_value_panel,
     sized_panel_spec,
 };
-use crate::utils::domain::Domain;
 use serde_json::Value as JsonValue;
 use serde_json::json;
 

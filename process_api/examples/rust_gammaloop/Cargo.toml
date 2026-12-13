@@ -1,0 +1,34 @@
+[package]
+name = "gammaboard-gammaloop"
+version = "0.3.0"
+edition = "2024"
+license = "MIT"
+description = "GammaLoop as a GammaBoard process evaluator, and its run-card settings"
+repository = "https://github.com/alphal00p/gammaboard"
+readme = "README.md"
+publish = false
+
+[features]
+# Without features this crate is only the settings GammaBoard reads from run cards.
+default = []
+# Binding observable components to a FeynKit definition.
+observables = ["dep:feynkit-observables"]
+# The evaluator and the `gammaloop_process` worker.
+gammaloop = ["observables", "dep:gammalooprs", "dep:gammaloop_api", "dep:symbolica", "dep:clap", "dep:libc"]
+
+[[bin]]
+name = "gammaloop_process"
+path = "src/main.rs"
+required-features = ["gammaloop"]
+
+[dependencies]
+gammaboard-process = { path = "../../rust", version = "0.3.0" }
+num = "0.4.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+feynkit-observables = { git = "https://github.com/alphal00p/gammaloop", rev = "323cf460c33a8e15bbb1e69fd3f3608477e43488", optional = true }
+gammalooprs = { git = "https://github.com/alphal00p/gammaloop", rev = "323cf460c33a8e15bbb1e69fd3f3608477e43488", package = "gammalooprs", optional = true }
+gammaloop_api = { git = "https://github.com/alphal00p/gammaloop", rev = "323cf460c33a8e15bbb1e69fd3f3608477e43488", package = "gammaloop-api", default-features = false, features = ["cli"], optional = true }
+symbolica = { version = "3.0.1", optional = true, default-features = false, features = ["integer-gmp", "float-mpfr", "native_code_generation", "serde"] }
+clap = { version = "4.5", features = ["derive"], optional = true }
+libc = { version = "0.2", optional = true }

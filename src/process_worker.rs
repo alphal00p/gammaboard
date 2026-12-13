@@ -8,13 +8,13 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-pub(crate) const PROCESS_PROTOCOL: &str = "gammaboard-jsonrpc-v10";
-const JSON_RPC_VERSION: &str = "2.0";
+pub(crate) use gammaboard_process::wire::PROTOCOL as PROCESS_PROTOCOL;
+use gammaboard_process::wire::{
+    JSON_RPC_VERSION, LOG_SENTINEL as WORKER_LOG_SENTINEL, MAX_BINARY_FRAME_BYTES,
+    MAX_HEADER_LINE_BYTES as MAX_FRAME_HEADER_LINE_BYTES, MAX_JSON_FRAME_BYTES,
+};
 const MAX_STDOUT_LOG_BYTES_BEFORE_FRAME: usize = 64 * 1024;
 const MAX_STDERR_TAIL_LINES: usize = 40;
-const MAX_FRAME_HEADER_LINE_BYTES: usize = 8 * 1024;
-const MAX_JSON_FRAME_BYTES: usize = 16 * 1024 * 1024;
-const MAX_BINARY_FRAME_BYTES: usize = 256 * 1024 * 1024;
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 const DEFAULT_SHUTDOWN_GRACE_SECONDS: u64 = 30;
 const DEFAULT_TERMINATE_GRACE: Duration = Duration::from_secs(5);
@@ -171,26 +171,8 @@ impl ProcessWorker {
             .ok_or_else(|| format!("{label} worker stdin is closed"))?;
         let payload = serde_json::to_vec(value)
             .map_err(|error| format!("failed to serialize {label} request: {error}"))?;
-        write!(stdin, "Content-Length: {}\r\n", payload.len())
-            .map_err(|error| format!("failed writing {label} frame header: {error}"))?;
-        if !binary.is_empty() {
-            write!(stdin, "Binary-Length: {}\r\n", binary.len())
-                .map_err(|error| format!("failed writing {label} frame header: {error}"))?;
-        }
-        stdin
-            .write_all(b"\r\n")
-            .map_err(|error| format!("failed writing {label} frame header: {error}"))?;
-        stdin
-            .write_all(&payload)
-            .map_err(|error| format!("failed writing {label} frame payload: {error}"))?;
-        if !binary.is_empty() {
-            stdin
-                .write_all(binary)
-                .map_err(|error| format!("failed writing {label} binary payload: {error}"))?;
-        }
-        stdin
-            .flush()
-            .map_err(|error| format!("failed flushing {label} request: {error}"))
+        gammaboard_process::wire::write_frame(stdin, &payload, binary)
+            .map_err(|error| format!("failed writing {label} request frame: {error}"))
     }
 
     fn read_response<T: serde::de::DeserializeOwned>(
@@ -571,13 +553,6 @@ fn format_json_rpc_error(error: &Value) -> String {
     format!("process worker error: {error}")
 }
 
-/// Append `values` as little-endian `f64` bytes to `out`.
-pub(crate) fn extend_le_f64(out: &mut Vec<u8>, values: &[f64]) {
-    for value in values {
-        out.extend_from_slice(&value.to_le_bytes());
-    }
-}
-
 /// Read `count` little-endian `f64`s from `bytes` starting at `byte_offset`,
 /// returning the values and the next byte offset.
 pub(crate) fn read_le_f64(
@@ -795,10 +770,6 @@ fn redact_diagnostic(value: &str) -> String {
         result
     }
 }
-
-/// Sentinel prefix for structured worker logs on stderr. Must match `_SENTINEL`
-/// in process_api/python/src/gammaboard_process/log.py.
-const WORKER_LOG_SENTINEL: &str = "@gblog\t";
 
 /// Re-emit one worker stderr line through `tracing` and return the text to keep
 /// in the stderr tail. Structured `@gblog\t<level>\t<message>` lines are emitted

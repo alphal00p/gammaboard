@@ -9,8 +9,7 @@ helper revisions. Package versions alone do not establish format compatibility.
 | --- | --- |
 | GammaBoard and Python SDK package | 0.3 |
 | Process protocol | `gammaboard-jsonrpc-v10` |
-| Selected-output evaluator contract | `gammaboard-evaluation-v3` |
-| Selected-output binary encoding | `gammaboard-evaluation-binary-v3` |
+| Selected-output evaluator contract | `gammaboard-evaluation-v4` (binary sample rows only) |
 | Database model | 22 |
 | Batch accumulator payload | `GBAC` followed by byte `0x03` (compressed MessagePack and FeynKit deltas) |
 | Sampler checkpoint / saved sampler envelope | 10 |

@@ -109,9 +109,9 @@ There are two separate transport boundaries. They carry different data and shoul
 
 ### Evaluator subprocess → evaluator worker: already compact in main
 
-The evaluator process API already negotiates compact binary output. The selected-output contract uses `gammaboard-evaluation-binary-v3`.
+The evaluator process API returns compact binary sample rows (`gammaboard-evaluation-v4`).
 
-These formats send the immutable histogram schema once, followed by sparse numeric records for occupied bins. They preserve counts, correlated per-sample second moments, flow bins and signed zero. Values, optional point details and diagnostics are included according to the requested channels. JSON remains an available fallback.
+These formats send the immutable histogram schema once, followed by sparse numeric records for occupied bins. They preserve counts, correlated per-sample second moments, flow bins and signed zero. Values, optional point details and diagnostics are included according to the requested channels.
 
 This is sparse binary encoding, **not zlib compression**. The subprocess reports unweighted per-sample contributions. The evaluator worker applies the sample weights and reduces the samples into its accumulator. A vector-only request avoids returning histogram payloads; it also omits unrequested diagnostic/detail channels.
 

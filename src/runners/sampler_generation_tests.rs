@@ -1,7 +1,7 @@
 use super::*;
+use crate::Domain;
 use crate::core::{BatchQueueCounts, RunTaskSpec};
 use crate::test_support::RecordingStore;
-use crate::utils::domain::Domain;
 use std::sync::{Arc, Mutex};
 
 #[derive(Default)]

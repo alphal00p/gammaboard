@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       minimal_host:
-        description: Also check the process wrapper from a --no-default-features host (extra build)
+        description: Also check the process wrapper from a default, GammaLoop-free host (extra build)
         type: boolean
         default: true
       container:
@@ -66,8 +66,9 @@ jobs:
       - name: Build services and GammaLoop tools
         run: |
           echo "PHYSICS=$RUNNER_TEMP/physics" >> "$GITHUB_ENV"
-          cargo build --locked --workspace --bins
-          cargo build --locked --example prepare_gammaloop --example gammaloop_process
+          # Includes the gammaloop_process worker, a binary of its own crate.
+          cargo build --locked --features gammaloop --workspace --bins
+          cargo build --locked --features gammaloop --example prepare_gammaloop
       - name: Generate GammaLoop states
         run: |
           mkdir -p "$PHYSICS/logs"
@@ -76,7 +77,7 @@ jobs:
             | tee "$PHYSICS/logs/prepare-gg_hhh.log"
           # Scalar bubble from the lib acceptance tests, integrand "default". The
           # reference-Gaussian e2e expects exactly this fixture.
-          GAMMABOARD_TEST_STATE_OUTPUT="$PHYSICS/acceptance" cargo test --locked --lib \
+          GAMMABOARD_TEST_STATE_OUTPUT="$PHYSICS/acceptance" cargo test --locked --features gammaloop --lib \
             evaluation::evaluator::gammaloop::acceptance::reference_maps_preserve_normalization_moments_and_channel_selection \
             -- --exact 2>&1 | tee "$PHYSICS/logs/prepare-acceptance.log"
           test -f "$PHYSICS/acceptance/state_manifest.toml"
@@ -92,14 +93,14 @@ jobs:
         env:
           GAMMABOARD_TEST_PHYSICS_INTEGRAND: 1L
         run: |
-          GAMMABOARD_TEST_PHYSICS_STATE="$PHYSICS/gg_hhh" cargo test --locked --lib \
+          GAMMABOARD_TEST_PHYSICS_STATE="$PHYSICS/gg_hhh" cargo test --locked --features gammaloop --lib \
             evaluation::evaluator::gammaloop::tests::observable_batches_are_isolated_after_mixed_modes_and_failure \
             -- --ignored --exact 2>&1 | tee "$PHYSICS/logs/native-observables.log"
       - name: Process wrapper matches the native evaluator
         run: |
-          export GAMMABOARD_TEST_GAMMALOOP_PROCESS="$PWD/target/debug/examples/gammaloop_process"
+          export GAMMABOARD_TEST_GAMMALOOP_PROCESS="$PWD/target/debug/gammaloop_process"
           export GAMMABOARD_TEST_GAMMALOOP_ARGS="$PHYSICS/gammaloop-args.json"
-          cargo test --locked --test rust_gammaloop_process -- --ignored 2>&1 \
+          cargo test --locked --features gammaloop --test rust_gammaloop_process -- --ignored 2>&1 \
             | tee "$PHYSICS/logs/rust_gammaloop_process.log"
       - name: Full-stack physics adapters
         # GammaLoop reference training/inference and the Symbolica Havana PDF run.
@@ -115,7 +116,7 @@ jobs:
         run: |
           export PATH="$(ls -d /usr/lib/postgresql/*/bin | sort -V | tail -n 1):$PATH"
           python -m pip install ./process_api/python matplotlib
-          cargo build --locked --example gammaloop_transport
+          cargo build --locked --features gammaloop --example gammaloop_transport
           python -m benchmarks smoke --only gammaloop_ab gammaloop_transport hepkit \
             --binary target/debug/gammaboard --gammaloop-state "$PHYSICS/gg_hhh" \
             --output "$PHYSICS/benchmark-smoke" 2>&1 | tee "$PHYSICS/logs/benchmark-smoke.log"
@@ -136,13 +137,13 @@ jobs:
           GAMMABOARD_E2E_OUTPUT="$PHYSICS/e2e" scripts/test_e2e.sh container 2>&1 \
             | tee "$PHYSICS/logs/e2e-container.log"
       - name: Process wrapper from a GammaLoop-free host
-        # Last on purpose: this rebuilds target/debug/gammaboard without GammaLoop,
-        # which the full-stack steps above must not pick up.
+        # Last on purpose: this rebuilds target/debug/gammaboard with default features,
+        # so without GammaLoop, which the full-stack steps above must not pick up.
         if: inputs.minimal_host
         run: |
-          export GAMMABOARD_TEST_GAMMALOOP_PROCESS="$PWD/target/debug/examples/gammaloop_process"
+          export GAMMABOARD_TEST_GAMMALOOP_PROCESS="$PWD/target/debug/gammaloop_process"
           export GAMMABOARD_TEST_GAMMALOOP_ARGS="$PHYSICS/gammaloop-args.json"
-          cargo test --locked --no-default-features --test rust_gammaloop_process -- --ignored 2>&1 \
+          cargo test --locked --test rust_gammaloop_process -- --ignored 2>&1 \
             | tee "$PHYSICS/logs/rust_gammaloop_process-minimal.log"
       - name: Preserve physics evidence
         if: always()

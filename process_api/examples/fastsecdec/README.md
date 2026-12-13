@@ -114,7 +114,7 @@ The reproduction directory contains:
 
 - `summary.json`, `coefficients.csv`: estimates, uncertainties, references and pulls.
 - `*.archive.json`: portable format-2 GammaBoard result archives.
-- `*.checker.json`: process-protocol checks, including batching and JSON/binary output.
+- `*.checker.json`: process-protocol checks, including batching and component selection.
 - `*.fsd`, `*.fsd.gammaboard.json`: generated native kernels and scientific metadata.
 - `*.toml`: rendered run cards and instance configuration.
 - `provenance.json`: binary/source/lockfile hashes, versions, seeds and accepted

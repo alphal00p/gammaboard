@@ -26,11 +26,11 @@ STAGES = {"train": "Training", "inference": "Inference"}
 EXAMPLE_ARGS = common.ROOT / "process_api/examples/rust_gammaloop/args.json"
 
 
-def card(backend, params, worker, samples, batch_size, observable_format=None):
+def card(backend, params, worker, samples, batch_size):
     evaluator = dict(kind="gammaloop", **params)
     if backend == "process":
         evaluator = dict(
-            kind="process_evaluator", command=[str(worker)] + (["--observable-format", observable_format] if observable_format else []), cwd=str(worker.parent), args=params,
+            kind="process_evaluator", command=[str(worker)], cwd=str(worker.parent), args=params,
         )
     return f'''name = "gammaloop-{backend}"
 evaluator = {common.inline(evaluator)}
@@ -112,7 +112,7 @@ def run_case(args, backend, label, params, samples, cpus):
     output = args.output / label
     output.mkdir()
     run_card = output / "run.toml"
-    run_card.write_text(card(backend, params, args.worker, samples, args.batch_size, args.observable_format))
+    run_card.write_text(card(backend, params, args.worker, samples, args.batch_size))
     started = time.monotonic()
     before_load = common.core_loads(cpus)
     print(f"{label}: starting fresh instance; samples={samples}", flush=True)
@@ -306,7 +306,7 @@ def measure(args, params, cpus):
     """Describe, calibrate, run alternating trials and summarise; shared by CLI and run(ctx).
 
     args carries output, binary (gb beside it), worker, port_offset, keep_instance,
-    batch_size, observable_format, seconds, repetitions and the optional fixed budgets.
+    batch_size, seconds, repetitions and the optional fixed budgets.
     """
     inputs = args.output / "inputs"
     inputs.mkdir(exist_ok=True)
@@ -334,7 +334,7 @@ def measure(args, params, cpus):
         samples = dict(train=args.train_samples, inference=args.inference_samples)
     else:
         samples = calibrate(args, params, cpus)
-    metadata.update(calibrated=args.train_samples is None, observable_format_override=args.observable_format, samples=samples)
+    metadata.update(calibrated=args.train_samples is None, samples=samples)
     common.write_json(args.output / "manifest.json", metadata)
     rows = []
     for repeat in range(args.repetitions):
@@ -364,7 +364,7 @@ def run(ctx):
     fixed = 2048 if ctx.smoke else None
     args = SimpleNamespace(
         output=ctx.output, binary=ctx.binary, worker=ctx.example("gammaloop_process"),
-        port_offset=ctx.port_offset, keep_instance=None, batch_size=512, observable_format=None,
+        port_offset=ctx.port_offset, keep_instance=None, batch_size=512,
         seconds=30, repetitions=1 if ctx.smoke else 3, train_samples=fixed, inference_samples=fixed,
     )
     table, checks, markdown, metadata = measure(args, params, cpus)
@@ -390,7 +390,6 @@ def main():
     parser.add_argument("--port-offset", type=int, default=460, help="API on 4000+offset, PostgreSQL on 5400+offset")
     parser.add_argument("--train-samples", type=int, help="fixed training budget; skips calibration when both budgets are set")
     parser.add_argument("--inference-samples", type=int)
-    parser.add_argument("--observable-format", choices=["binary", "json"], help="override the Rust wrapper's observable transport")
     args = parser.parse_args()
     if not math.isfinite(args.seconds) or args.seconds < 5 or args.repetitions < 1:
         parser.error("seconds must be finite and >= 5; repetitions must be positive")

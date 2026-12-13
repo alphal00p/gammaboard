@@ -9,6 +9,7 @@ mod run_spec;
 mod runtime_log;
 
 use super::queries;
+use crate::Domain;
 use crate::core::SamplerAggregatorCheckpoint;
 use crate::core::{
     AggregationStore, AssignmentTarget, BatchClaim, BatchQueueCounts, CompletedBatch,
@@ -20,7 +21,6 @@ use crate::core::{EvaluationBatch, SubmitAttempt, WorkHint};
 use crate::core::{IntegrationParams, RunSpec, SamplerQueueTuning, canonical_task_toml};
 use crate::database_traffic as traffic;
 use crate::evaluation::BatchResult;
-use crate::utils::domain::Domain;
 use serde_json::Value as JsonValue;
 use sqlx::PgPool;
 

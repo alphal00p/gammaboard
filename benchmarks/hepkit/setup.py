@@ -64,7 +64,11 @@ def setup(out):
         for exe in ["gammaboard", "gb"]:
             shutil.copy2(source / exe, arm / "bin" / exe)
         for exe in ["gammaloop_process", "synthetic_evaluator"]:
-            src = source / exe if name == "main" else ROOT / "target/release/examples" / exe
+            # The GammaLoop worker is its own crate's binary; older trees built it as an example.
+            src = source / exe if name == "main" else next(
+                (p for p in (ROOT / "target/release" / exe, ROOT / "target/release/examples" / exe) if p.exists()),
+                ROOT / "target/release/examples" / exe,
+            )
             if exe=='synthetic_evaluator' and not src.exists():continue
             shutil.copy2(src, arm / "bin" / exe)
         shutil.copytree(repo / "migrations", arm / "migrations")

@@ -16,6 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 fastsecdec = { git = "https://github.com/alphal00p/fastSecDec", rev = "c95a79d04b1121a0072fb1c2184c3595b456d656", default-features = false, features = ["native"] }
+gammaboard-process = { path = "../../rust" }
 symbolica = { version = "3.0.1", default-features = false, features = ["serde", "bincode"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["float_roundtrip"] }

@@ -2,6 +2,7 @@
 #![allow(clippy::too_many_arguments)]
 use crate::evaluation::EvaluatorBatch;
 
+use crate::Domain;
 use crate::core::{
     BatchClaim, BatchFailOutcome, BatchTransformConfig, EngineError, EvaluatorConfig,
     EvaluatorPerformanceMetrics, EvaluatorPerformanceSnapshot, EvaluatorWorkerStore, StoreError,
@@ -11,7 +12,6 @@ use crate::runners::busy_time::BusyTime;
 use crate::runners::process_memory::current_rss_bytes;
 use crate::runners::rolling_metric::RollingMetric;
 use crate::runners::stage_context::resolve_stage_context;
-use crate::utils::domain::Domain;
 use serde::{Deserialize, Serialize};
 use std::{
     any::Any,
@@ -1006,7 +1006,7 @@ where
                 )
                 .into());
             }
-            self.domain.validate_batch(&batch).map_err(|err| {
+            batch.validate_domain(&self.domain).map_err(|err| {
                 EngineError::engine(format!(
                     "materialized batch does not match run domain: {err}"
                 ))

@@ -11,7 +11,7 @@
 //! use gammaboard::{Batch, Domain, Point};
 //!
 //! let batch = Batch::from_iter([Point::new(vec![0.5], vec![], 1.0)]);
-//! Domain::continuous(1).validate_batch(&batch).unwrap();
+//! batch.validate_domain(&Domain::continuous(1)).unwrap();
 //! assert_eq!(batch.len(), 1);
 //! ```
 
@@ -78,6 +78,7 @@ pub use evaluation::{
     SampleOutput, ScalarAccumulatorState, VectorAccumulatorState, WeightFactor, evaluate_requested,
     extract_accumulator_metric, extract_accumulator_metric_with_runtime,
 };
+pub use gammaboard_process::{DiscreteAxisRole, Domain, DomainBranch};
 pub use sampling::{
     DiscreteSubspace, Feedback, Generation, LatentBatch, LatentBatchPayload, PdfPoint, Sampler,
     SavedSampler, StageHandoff, StageHandoffOwned, StratumAssignments,
@@ -89,7 +90,6 @@ pub use stores::{
 pub use stores::{get_pg_pool, init_pg_store};
 #[cfg(feature = "symbolica")]
 pub use symbolica_license::activate_symbolica_oem_license;
-pub use utils::domain::{DiscreteAxisRole, Domain, DomainBranch};
 pub type BinResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 #[cfg(test)]

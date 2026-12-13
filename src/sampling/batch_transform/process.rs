@@ -1,12 +1,12 @@
 use serde_json::Value;
 
+use crate::Domain;
 use crate::core::EngineError;
 use crate::evaluation::{Batch, BatchTransform};
 use crate::process_runtime::{
     build_process_worker_command, decode_process_batch, expect_process_ack,
 };
 use crate::process_worker::{PROCESS_PROTOCOL, ProcessWorker};
-use crate::utils::domain::Domain;
 
 use crate::ProcessConfig;
 
@@ -122,8 +122,8 @@ fn row_major_batch(batch: &Batch) -> RowMajorBatch {
 #[cfg(test)]
 mod tests {
     use super::{ProcessBatchTransform, ProcessConfig};
+    use crate::Domain;
     use crate::evaluation::{Batch, BatchTransform, Point};
-    use crate::utils::domain::Domain;
     use serde_json::json;
 
     #[test]

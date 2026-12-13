@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
+# Independent workspace: this is what a worker outside the repository looks like.
 [workspace]
 
 [[bin]]
@@ -11,5 +12,7 @@ name = "rust-evaluator-worker"
 path = "src/main.rs"
 
 [dependencies]
-serde = { version = "1.0", features = ["derive"] }
+# Outside this repository, depend on the same GammaBoard revision as the service:
+# gammaboard-process = { git = "https://github.com/alphal00p/gammaboard", rev = "<revision>" }
+gammaboard-process = { path = "../../rust" }
 serde_json = "1.0"
