@@ -16,6 +16,10 @@ pub enum StoreError {
     RetryableTransaction { sqlstate: String, message: String },
     #[error("runtime activation must be retried: {0}")]
     RetryActivation(String),
+    /// The assignment needs a fresh worker process, for example one that has
+    /// not loaded another GammaLoop state. Not a failure of the assignment.
+    #[error("worker process must restart: {0}")]
+    RestartProcess(String),
     #[error("serialization error: {0}")]
     Serialization(String),
     #[error("batch {batch_id} is no longer owned by node uuid '{node_uuid}'")]
@@ -52,6 +56,14 @@ impl StoreError {
 
     pub fn is_retry_activation(&self) -> bool {
         matches!(self, Self::RetryActivation(_))
+    }
+
+    pub fn restart_process(message: impl Into<String>) -> Self {
+        Self::RestartProcess(message.into())
+    }
+
+    pub fn is_restart_process(&self) -> bool {
+        matches!(self, Self::RestartProcess(_))
     }
 
     pub fn is_batch_ownership_lost(&self) -> bool {

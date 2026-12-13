@@ -20,7 +20,7 @@ pub(crate) mod wall_time_rate;
 pub(crate) mod window_metric;
 
 pub use evaluator::{EvaluatorRunner, EvaluatorRunnerError, EvaluatorRunnerParams};
-pub use node_runner::{NodeRunner, NodeRunnerConfig, NodeRunnerStore};
+pub use node_runner::{NODE_UUID_ENV, NodeExit, NodeRunner, NodeRunnerConfig, NodeRunnerStore};
 pub use queue::{QueueTickResult, SamplerQueue, SamplerQueueConfig};
 pub use sampler_aggregator::{RunnerError, SamplerAggregatorRunner, SamplerAggregatorRunnerParams};
 pub use task_control::{TaskControlLoop, TaskControlLoopConfig};

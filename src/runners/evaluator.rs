@@ -690,6 +690,9 @@ where
         } = self.load_task_context(task_id).await?;
 
         if evaluator_config != self.evaluator_config {
+            if let Some(reason) = evaluator_config.process_restart_reason()? {
+                return Err(StoreError::restart_process(reason).into());
+            }
             let evaluator = evaluator_config.build().map_err(|err| {
                 EvaluatorRunnerError::Store(StoreError::store(format!(
                     "failed to build evaluator for task {}: {err}",

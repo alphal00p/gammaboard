@@ -24,6 +24,24 @@ fn missing_metadata_is_rejected_without_modifying_the_state() {
     assert_eq!(std::fs::read_to_string(manifest).unwrap(), "version = 7\n");
 }
 
+#[test]
+fn only_another_state_or_revision_needs_a_fresh_process() {
+    let state = |path: &str, revision: &str| (std::path::PathBuf::from(path), revision.to_string());
+    let a = state("/states/a", "r1");
+    assert_eq!(restart_reason(&[], &a), None);
+    assert_eq!(restart_reason(std::slice::from_ref(&a), &a), None);
+    for other in [state("/states/b", "r1"), state("/states/a", "r2")] {
+        let reason = restart_reason(std::slice::from_ref(&a), &other).unwrap();
+        assert!(reason.contains("/states/a (revision r1)"), "{reason}");
+        assert!(
+            reason.contains(&format!("{} (revision {})", other.0.display(), other.1)),
+            "{reason}"
+        );
+    }
+    // Once two states are loaded, neither may be loaded again.
+    assert!(restart_reason(&[a.clone(), state("/states/b", "r1")], &a).is_some());
+}
+
 fn stable_result(result: &BatchResult) -> JsonValue {
     fn remove_timings(value: &mut JsonValue) {
         match value {

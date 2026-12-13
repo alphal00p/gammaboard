@@ -327,12 +327,42 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
             warn!("run has no RunSpec; evaluator not started");
             return Ok(None);
         };
-        let Some(evaluator_config) = spec.integration_params.evaluator.clone() else {
+        let Some(root_config) = spec.integration_params.evaluator.clone() else {
             debug!(
                 "run has no root evaluator config; evaluator assignment remains idle until reassigned"
             );
             return Ok(None);
         };
+        // Build what the current task evaluates. Its own evaluator may load another
+        // GammaLoop state, and a process restarted for that state must not load
+        // the root's first.
+        let evaluator_config = traffic
+            .scope(None, crate::database_traffic::DEFINITIONS, async {
+                let Some(task) = self.store.load_active_run_task(target.run_id).await? else {
+                    return Ok(root_config);
+                };
+                match resolve_stage_context(
+                    &self.store,
+                    target.run_id,
+                    &task,
+                    task.sequence_nr,
+                    None,
+                )
+                .await
+                {
+                    Ok(resolved) => Ok(resolved.evaluator_config),
+                    Err(err) if err.is_database_error() => Err(err),
+                    // The runner reports a task without evaluator context per batch.
+                    Err(_) => Ok(root_config),
+                }
+            })
+            .await?;
+        if let Some(reason) = evaluator_config
+            .process_restart_reason()
+            .map_err(|err| StoreError::store(format!("failed to build evaluator: {err}")))?
+        {
+            return Err(StoreError::restart_process(reason));
+        }
         let role_store = self
             .init_role_store(target.role, crate::runners::MAX_EVALUATOR_DB_CONNECTIONS)
             .await?
@@ -393,6 +423,16 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
         // anything, so the loser cannot roll back, re-checkpoint or fail the
         // run of the winner. It waits for the slot instead of exiting. `start`
         // claims again, which fails if the slot was lost during the build.
+        // Claim only once the run has sampler work: until its task activates,
+        // each retry would show this node as the run's live sampler.
+        if !self
+            .store
+            .load_active_run_task(target.run_id)
+            .await?
+            .is_some_and(|task| task.task.runs_on_sampler_worker())
+        {
+            return Ok(None);
+        }
         let worker = ActiveWorker::new(
             self.store.clone(),
             self.node_name.clone(),

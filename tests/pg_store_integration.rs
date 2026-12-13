@@ -4243,6 +4243,53 @@ async fn campaign_core_hours_count_only_publishing_sample_tasks() {
 
 #[tokio::test]
 #[ignore = "requires an isolated postgres database with project migrations applied"]
+async fn campaign_with_several_folded_children_can_be_deleted() {
+    let (_guard, store) = locked_test_store().await;
+    let parent: i32 = sqlx::query_scalar(
+        "INSERT INTO runs(name,point_spec) VALUES('folded-campaign','{}') RETURNING id",
+    )
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    let campaign:i64=sqlx::query_scalar("INSERT INTO run_tasks(run_id,name,sequence_nr,task,task_toml) VALUES($1,'campaign',0,'{\"kind\":\"integration_campaign\",\"stop_condition\":{}}','') RETURNING id").bind(parent).fetch_one(store.pool()).await.unwrap();
+    for label in ["a", "b", "c"] {
+        let child:i32=sqlx::query_scalar("INSERT INTO runs(name,point_spec,parent_run_id,parent_task_id,spawn_kind,spawn_label) VALUES($1,'{}',$2,$3,'integration_campaign',$1) RETURNING id")
+            .bind(label).bind(parent).bind(campaign).fetch_one(store.pool()).await.unwrap();
+        let task:i64=sqlx::query_scalar("INSERT INTO run_tasks(run_id,name,sequence_nr,task,task_toml,state) VALUES($1,'sample',0,'{\"kind\":\"sample\",\"stop_condition\":{\"max_samples\":100}}','','active') RETURNING id")
+            .bind(child).fetch_one(store.pool()).await.unwrap();
+        sqlx::query("INSERT INTO task_performance_series(task_id,run_id,first_ms,last_ms) VALUES($1,$2,0,2000)")
+            .bind(task).bind(child).execute(store.pool()).await.unwrap();
+        sqlx::query("INSERT INTO task_performance_bins(task_id,role,start_ms,from_ms,to_ms,v) VALUES($1,'evaluator',0,0,2000,'{2000,1}')")
+            .bind(task).execute(store.pool()).await.unwrap();
+        // Finishing the child folds its series into the campaign's.
+        sqlx::query("UPDATE run_tasks SET state='completed' WHERE id=$1")
+            .bind(task)
+            .execute(store.pool())
+            .await
+            .unwrap();
+    }
+    let folded: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM task_performance_series WHERE campaign_task_id=$1 AND folded",
+    )
+    .bind(campaign)
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    assert_eq!(folded, 3);
+    // Every child leaves the frozen series while the cascade deletes the
+    // campaign task: only the first update of that row skips its key check.
+    store.remove_run(parent).await.unwrap();
+    let left: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM campaign_performance_series WHERE task_id=$1")
+            .bind(campaign)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    assert_eq!(left, 0);
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated postgres database with project migrations applied"]
 async fn campaign_scheduling_edits_reassign_immediately_without_waiting_for_grants() {
     use gammaboard::api::runs::{create_run, parse_run_add_config_toml};
     use gammaboard::core::{IntegrationCampaignAllocationSpec, IntegrationCampaignStopCondition};
