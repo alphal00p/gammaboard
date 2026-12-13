@@ -1,8 +1,7 @@
-"""One-arm smoke of the paired hepkit pipeline on the gg -> HHH state.
+"""Smoke of the GammaLoop pipeline on the gg -> HHH state.
 
-The full study (README.md) compares two builds on four validated states. This
-builds a minimal single-arm root from the orchestrator's snapshots and runs one
-tiny complete task through the study's own code: private deployment, card,
+Builds a minimal single-arm root from the orchestrator's snapshots and runs one
+tiny complete task: private deployment, card,
 replay sampler, observer, measurement, packet summary, verification, teardown.
 """
 
@@ -19,13 +18,13 @@ from benchmarks.hepkit import run as pipeline
 
 ARM = "candidate"
 FIXTURE = "gg-hhh"
-# Two feedback windows with a checkpoint between them, like the study's checkpoint
-# case: the barrier makes the periodic save land exactly on 1,024 samples.
+# Two feedback windows with a checkpoint between them:
+# the barrier makes the periodic save land exactly on 1,024 samples.
 CASE = pipeline.Case("real", "full", 0, 1024, 2048, fixture=FIXTURE, workers=1, max_batch=512, checkpoint=1024)
 
 
 def prepare(ctx, cpus):
-    """The layout setup.py freezes, for one arm and one fixture."""
+    """The root run.task expects, for one arm and one fixture."""
     root, arm = ctx.output, ctx.output / ARM
     (arm / "bin").mkdir(parents=True)
     (root / "inputs").mkdir()
@@ -62,7 +61,7 @@ def prepare(ctx, cpus):
 
 def run(ctx):
     if not ctx.smoke:
-        raise RuntimeError("hepkit is smoke-only here; the paired study needs the inputs in benchmarks/hepkit/README.md")
+        raise RuntimeError("hepkit runs only as a smoke test")
     if ctx.gammaloop_state is None:
         raise RuntimeError("hepkit smoke needs the gg -> HHH state from prepare_gammaloop")
     if len(ctx.cpus) < 4:

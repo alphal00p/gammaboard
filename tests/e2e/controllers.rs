@@ -1028,13 +1028,13 @@ sampler = {{ config = {{ kind = "naive_monte_carlo", seed = {seed} }} }}
             ])
             .await?;
         let store = gammaboard::PgStore::new(harness.pool.clone());
-        let assigned = gammaboard::api::nodes::auto_assign_run(&store, parent, None).await?;
+        let started = store.try_start_run(parent, None).await?;
+        let assigned = started["start"]["assignments"].as_array().unwrap();
+        let with_role = |role| assigned.iter().filter(|a| a["role"] == role).count();
         assert_eq!(
-            (
-                assigned.assigned_samplers.len(),
-                assigned.assigned_evaluators.len()
-            ),
-            (2, 4)
+            (with_role("sampler_aggregator"), with_role("evaluator")),
+            (2, 4),
+            "{started}"
         );
         harness.wait_for("slow child has a complete worker bundle", Duration::from_secs(30), || async {
         Ok(sqlx::query_scalar::<_, bool>("SELECT count(*)=3 FROM nodes n JOIN runs r ON r.id=n.active_run_id WHERE r.parent_run_id=$1 AND r.spawn_label='slow-b'")

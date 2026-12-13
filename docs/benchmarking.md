@@ -51,7 +51,7 @@ reruns a subset into a fresh output directory.
 | `gammaloop_ab` | Native versus process GammaLoop (Table 1), 30 s stages, 3 repetitions | 4 | 2,048 samples |
 | `gammaloop_transport` | In-process adapter costs, batches 128/512/1,024 | 1 | one batch |
 | `synthetic` | Smoke only: native vs process-wrapper moments, traced fixed-stream replay | 4 | |
-| `hepkit` | Smoke only; the paired study needs saved artifacts ([README](../benchmarks/hepkit/README.md)) | 4 | 2,048 samples |
+| `hepkit` | Smoke only: one GammaLoop task on a replayed stream ([README](../benchmarks/hepkit/README.md)) | 4 | 2,048 samples |
 
 Smoke layouts may put several roles on one CPU so they fit a small CI runner.
 The baseline pins roles to disjoint physical cores, but the host is not reserved:
@@ -63,9 +63,9 @@ shorthand for `python3 -m benchmarks`.
 
 | Question | Entry point | Recorded comparison |
 | --- | --- | --- |
-| Training barriers, uniform/guided scheduling and transport costs | [Consolidated synthetic/physics suite](../benchmarks/synthetic/README.md#consolidated-fixed-work-comparison) | None kept; the 5 December study is in git history up to `b7d368c5` |
+| Training barriers, uniform/guided scheduling and transport costs | Removed; the consolidated synthetic/physics suite is in git history up to `f553f6bd` | None kept; the 5 December study is in git history up to `b7d368c5` |
 | Native/process evaluator correctness without a database | [Synthetic evaluator kit](../benchmarks/synthetic/README.md#check-without-a-database) | Tests run in CI |
-| GammaLoop metadata, FeynKit observables and result pipelines, two builds side by side | [Paired GammaLoop pipeline suite](../benchmarks/hepkit/README.md) | None kept; the protocol-3 figures are in git history up to `b7d368c5` |
+| GammaLoop metadata, FeynKit observables and result pipelines, two builds side by side | Removed; the paired GammaLoop pipeline suite is in git history up to `f553f6bd` | None kept; the protocol-3 figures are in git history up to `b7d368c5` |
 
 [The baseline](baseline.md) separates numbers measured on the current build from
 ones carried over from earlier commits. Recorded numbers are tied to their
@@ -197,8 +197,7 @@ protocol or isolated I/O improvements alone do not establish end-to-end gains.
 source provenance; use current runs to judge current code. The Python harnesses
 live in [benchmarks/](../benchmarks/). [src/benchmark/](../src/benchmark/) is the
 Rust side: the I/O, protocol and amortization measurements behind
-`gammaboard benchmark`, the GammaLoop pipeline kit that the
-[paired suite](../benchmarks/hepkit/README.md) builds on, and `record_performance`,
+`gammaboard benchmark`, and `record_performance`,
 which the campaign fixture uses to publish worker reports through the production
 path.
 

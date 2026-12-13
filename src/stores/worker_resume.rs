@@ -11,22 +11,6 @@ struct OfflineLaunchRecipe {
 }
 
 impl PgStore {
-    pub async fn offline_nodes(&self) -> Result<Vec<Value>, sqlx::Error> {
-        sqlx::query_scalar(r#"
-            SELECT jsonb_build_object(
-                'node_name',n.name,'node_uuid',n.uuid,'last_seen',n.last_seen,
-                'pool_run_id',n.pool_run_id,'pool_run_name',r.name,'pool_role',n.pool_role,
-                'restore_requested',n.resume_requested,'backend',l.backend,
-                'launch_state',l.state,'launch_pending',p.pending,
-                'can_start',n.launch_group IS NOT NULL AND l.id IS NOT NULL AND NOT p.pending,
-                'status',CASE WHEN p.pending THEN 'starting' ELSE 'offline' END)
-            FROM nodes n LEFT JOIN runs r ON r.id=n.pool_run_id
-            LEFT JOIN node_launch_requests l ON l.id=n.launch_request_id
-            CROSS JOIN LATERAL (SELECT worker_launch_pending(n.name,n.launch_request_id,n.last_seen) AS pending) p
-            WHERE n.lease_expires_at<=now() ORDER BY n.name
-        "#).fetch_all(self.pool()).await
-    }
-
     /// Queue one saved worker recipe without changing its name or assignments.
     pub async fn start_offline_node(
         &self,
@@ -115,15 +99,6 @@ impl PgStore {
 
     /// Reserve names and persist their complete launch recipe before either backend runs.
     pub async fn reserve_worker_launch(
-        &self,
-        backend: &str,
-        groups: Vec<Value>,
-    ) -> Result<i64, sqlx::Error> {
-        self.reserve_worker_launch_with_args(backend, groups, json!({}))
-            .await
-    }
-
-    pub async fn reserve_worker_launch_with_args(
         &self,
         backend: &str,
         groups: Vec<Value>,

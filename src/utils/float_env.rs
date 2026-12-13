@@ -308,14 +308,6 @@ pub struct FpControlChange {
     pub after: FpControl,
 }
 
-impl FpControlChange {
-    /// FTZ or DAZ was switched on: subnormal results or inputs become zero.
-    pub fn enables_flush_to_zero(&self) -> bool {
-        (self.after.flush_to_zero() && !self.before.flush_to_zero())
-            || (self.after.denormals_are_zero() && !self.before.denormals_are_zero())
-    }
-}
-
 impl fmt::Display for FpControlChange {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let (before, after) = (self.before, self.after);
@@ -515,7 +507,7 @@ pub(crate) mod tests {
         on_default_thread(|| {
             let ((), change) = observe(&TEST_SITE, load_fast_math_library);
             let change = change.expect("FTZ/DAZ change");
-            assert!(change.enables_flush_to_zero());
+            assert!(change.after.flush_to_zero() && change.after.denormals_are_zero());
             assert_eq!(change.before, FpControl::IEEE_DEFAULT);
             assert_eq!(change.after.mxcsr(), 0x9fc0);
             assert_eq!(
@@ -528,7 +520,7 @@ pub(crate) mod tests {
             before: FpControl::IEEE_DEFAULT,
             after: FpControl::from_mxcsr(0x7d80 | 0x3f),
         };
-        assert!(!change.enables_flush_to_zero());
+        assert!(!change.after.flush_to_zero() && !change.after.denormals_are_zero());
         assert_eq!(
             change.to_string(),
             "rounding to nearest -> toward zero, exception masks (all exceptions masked) -> \

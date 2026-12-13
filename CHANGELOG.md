@@ -33,7 +33,22 @@
   it, so `gammaboard::utils::domain` is now `gammaboard::Domain` and friends. The
   shared example sources `process_api/examples/common/{wire,batch}.rs` are removed;
   the Rust evaluator, GammaLoop and FastSecDec workers and the synthetic and transport
-  benchmarks use the crate.
+  benchmarks use the crate. The FastSecDec worker now implements the SDK's
+  `Evaluator` trait and is served by `serve_evaluator`; its hand-written request
+  loop and batch decoder are gone.
+- Removed API that only tests called: `api::nodes::auto_assign_run` (the service
+  starts runs through `PgStore::try_start_run`), `stop_all_nodes_gracefully`,
+  `PgStore::offline_nodes` (use `worker_views`), the two-argument
+  `reserve_worker_launch` (`reserve_worker_launch_with_args` takes its name),
+  `ControlPlaneStore::{resume_worker_pool, starting_pool_assignments}`,
+  `parse_run_add_config_toml_with_replacements`, `ServerConfig::security_warnings`,
+  `FpControlChange::enables_flush_to_zero` and
+  `AccumulatorState::{empty_scalar, empty_vector}`.
+- Benchmarks: the paired hepkit main-versus-candidate study and the synthetic
+  52-case matrix, paired, consolidated three-version and captured-NLO replay studies
+  are removed with the `hepkit_pipeline`, `hepkit_covariance` and `capture_replay`
+  examples and the `benchmark::hepkit` module. Their inputs were never in the
+  repository. The `synthetic` and `hepkit` smoke harnesses stay.
 - Evaluator builds and GammaLoop calls still restore the thread's MXCSR, and now
   also log a warning the first time native code changes it at each call site. The
   warning names the bits that changed (FTZ, DAZ, rounding, exception masks) and

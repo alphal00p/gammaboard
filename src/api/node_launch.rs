@@ -134,7 +134,7 @@ pub async fn launch(
         args["toml"] = json!(toml);
     }
     let id = store
-        .reserve_worker_launch_with_args(if local { "local" } else { "external" }, groups, args)
+        .reserve_worker_launch(if local { "local" } else { "external" }, groups, args)
         .await
         .map_err(|e| match e {
             sqlx::Error::Protocol(message)

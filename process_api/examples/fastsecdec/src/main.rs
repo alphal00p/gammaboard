@@ -14,7 +14,10 @@ use fastsecdec::{
         FactorRole, ParametricDomain, ParametricIntegrand, ParametricTerm, PolynomialFactor,
     },
 };
-use gammaboard_process::wire;
+use gammaboard_process::{
+    self as sdk, Batch, Domain, EvaluationBatch, EvaluationRequest, Evaluator, EvaluatorDescriptor,
+    serve_evaluator,
+};
 use serde_json::{Value, json};
 use symbolica::{parse, symbol};
 
@@ -59,7 +62,7 @@ fn prepare(path: &str) -> Result<Value> {
     let kernels = generated.compile()?;
     std::fs::write(path, kernels.to_bytes()?)?;
     fixture::write_manifest(path, "massless_triangle", kernels.content_id())?;
-    let mut worker = Worker::new(kernels)?;
+    let mut worker = Worker::from_kernels(kernels)?;
     worker.set_scale(1.0)?;
     Ok(json!({"descriptor": worker.descriptor(), "metadata": worker.metadata}))
 }
@@ -75,7 +78,7 @@ struct Worker {
 }
 
 impl Worker {
-    fn new(kernels: KernelSet) -> Result<Self> {
+    fn from_kernels(kernels: KernelSet) -> Result<Self> {
         if kernels.orders() != [-2, -1, 0]
             || kernels
                 .components()
@@ -195,45 +198,61 @@ impl Worker {
             (v[2] - l * v[1] + l * l * v[0] / 2.0) / self.q2,
         ]
     }
+}
 
-    fn descriptor(&self) -> Value {
-        json!({
-            "domain": self.coordinate_mode.domain(&self.dimensions),
-            "components": COMPONENTS,
-            "observables": false, "details": false, "diagnostics": false
-        })
+fn failed(error: impl std::fmt::Display) -> sdk::Error {
+    sdk::Error::msg(error)
+}
+
+impl Evaluator for Worker {
+    fn new(_domain: Option<&Domain>, args: Value) -> sdk::Result<Self> {
+        let path = args["artifact"]
+            .as_str()
+            .ok_or_else(|| failed("args.artifact is required"))?;
+        let mut worker = fixture::load(path).map_err(failed)?;
+        let q2 = match args.get("q2") {
+            Some(value) => value.as_f64().ok_or_else(|| failed("q2 must be numeric"))?,
+            None => 1.0,
+        };
+        worker.set_scale(q2).map_err(failed)?;
+        worker.set_coordinate_mode(CoordinateMode::from_args(&args).map_err(failed)?);
+        Ok(worker)
     }
 
-    fn evaluate(&mut self, params: &Value, binary: &[u8]) -> Result<(Value, Vec<u8>)> {
-        let batch = self
-            .coordinate_mode
-            .decode(params, binary, &self.dimensions)?;
-        let count = batch.sectors.len();
-        let selection = &params["outputs"];
-        for channel in ["observables", "details", "diagnostics"] {
-            if selection[channel].as_bool().unwrap_or(false) {
-                return Err(format!("unsupported output channel {channel}").into());
-            }
-        }
-        let names: Vec<String> = match selection.get("components") {
-            Some(value) => serde_json::from_value(value.clone())?,
-            None => return Err("missing output components".into()),
-        };
-        let columns: Vec<usize> = names
+    fn descriptor(&self) -> EvaluatorDescriptor {
+        EvaluatorDescriptor::values(self.coordinate_mode.domain(&self.dimensions), COMPONENTS)
+    }
+
+    fn metadata(&self) -> Value {
+        self.metadata.clone()
+    }
+
+    fn evaluate(
+        &mut self,
+        batch: &Batch,
+        request: &EvaluationRequest,
+    ) -> sdk::Result<EvaluationBatch> {
+        let columns: Vec<usize> = request
+            .components
             .iter()
             .map(|name| {
                 COMPONENTS
                     .iter()
                     .position(|candidate| candidate == name)
-                    .ok_or_else(|| format!("unknown component {name}"))
+                    .ok_or_else(|| failed(format!("unknown component {name}")))
             })
-            .collect::<std::result::Result<_, _>>()?;
+            .collect::<sdk::Result<_>>()?;
+        sdk::ensure!(
+            batch.continuous().iter().all(|x| (0.0..=1.0).contains(x)),
+            "coordinates must lie in the unit cube"
+        );
         // Group native vector batches by sector, then restore original sample order.
+        // The SDK has already checked each row's sector and width against the domain.
         let mut grouped = vec![Vec::new(); self.sectors.len() + 1];
-        for (row, &sector) in batch.sectors.iter().enumerate() {
-            grouped[sector].push(row);
+        for (row, sample) in batch.rows().enumerate() {
+            grouped[sample.discrete[0] as usize].push(row);
         }
-        let mut values = vec![[0.0; 3]; count];
+        let mut values = vec![[0.0; 3]; batch.len()];
         for (id, rows) in grouped.iter().enumerate() {
             if id == self.sectors.len() {
                 for &row in rows {
@@ -248,12 +267,7 @@ impl Worker {
             let dimension = context.dimension();
             let points: Vec<f64> = rows
                 .iter()
-                .flat_map(|&row| {
-                    batch.continuous
-                        [batch.continuous_offsets[row]..batch.continuous_offsets[row] + dimension]
-                        .iter()
-                        .copied()
-                })
+                .flat_map(|&row| batch.row(row).continuous[..dimension].iter().copied())
                 .collect();
             let mut output = vec![0.0; rows.len() * 3];
             context.evaluate_weighted_batch(&points, &vec![1.0; rows.len()], &mut output)?;
@@ -261,73 +275,14 @@ impl Worker {
                 values[row].copy_from_slice(value);
             }
         }
-        for row in &mut values {
-            *row = self.scale(*row);
-        }
-        if values.iter().flatten().any(|v| !v.is_finite()) {
-            return Err("nonfinite result".into());
-        }
-        let data = values
-            .iter()
-            .flat_map(|row| columns.iter().flat_map(move |&c| row[c].to_le_bytes()))
-            .collect();
-        Ok((json!({}), data))
+        Ok(EvaluationBatch::values(
+            values
+                .into_iter()
+                .map(|row| self.scale(row))
+                .flat_map(|row| columns.iter().map(move |&column| row[column]))
+                .collect(),
+        ))
     }
-}
-
-fn serve(writer: &mut impl Write) -> Result<()> {
-    let mut reader = std::io::stdin().lock();
-    let mut worker: Option<Worker> = None;
-    while let Some(request) = wire::read_request(&mut reader)? {
-        let result = (|| -> Result<(Value, Vec<u8>)> {
-            match request.method.as_str() {
-                "initialize" => {
-                    if worker.is_some() {
-                        return Err("already initialized".into());
-                    }
-                    if request.params["protocol"] != wire::PROTOCOL
-                        || request.params["role"] != "evaluator"
-                    {
-                        return Err("unsupported protocol or role".into());
-                    }
-                    if !request.binary.is_empty() {
-                        return Err("initialize takes no binary data".into());
-                    }
-                    let path = request.params["args"]["artifact"]
-                        .as_str()
-                        .ok_or("args.artifact is required")?;
-                    let mut loaded = fixture::load(path)?;
-                    let q2 = match request.params["args"].get("q2") {
-                        Some(value) => value.as_f64().ok_or("q2 must be numeric")?,
-                        None => 1.0,
-                    };
-                    loaded.set_scale(q2)?;
-                    loaded.set_coordinate_mode(CoordinateMode::from_args(&request.params["args"])?);
-                    let reply = json!({
-                        "ok": true, "evaluation_protocol": gammaboard_process::evaluation::EVALUATION_PROTOCOL,
-                        "descriptor": loaded.descriptor(),
-                        "metadata": loaded.metadata
-                    });
-                    worker = Some(loaded);
-                    Ok((reply, Vec::new()))
-                }
-                "evaluate" => worker
-                    .as_mut()
-                    .ok_or("not initialized")?
-                    .evaluate(&request.params, &request.binary),
-                "diagnostics" => {
-                    worker.as_ref().ok_or("not initialized")?;
-                    Ok((json!({"diagnostics": {}}), Vec::new()))
-                }
-                other => Err(format!("unknown method: {other}").into()),
-            }
-        })();
-        match result {
-            Ok((value, bytes)) => wire::send_result(writer, &request.id, value, &bytes)?,
-            Err(error) => wire::send_error(writer, &request.id, &error.to_string())?,
-        }
-    }
-    Ok(())
 }
 
 // Native algebra libraries can log to stdout. Keep protocol bytes on a private
@@ -375,7 +330,8 @@ fn main() -> Result<()> {
                 json!({"descriptor": worker.descriptor(), "metadata": worker.metadata})
             )?;
         }
-        None => serve(&mut output)?,
+        None => serve_evaluator::<Worker>(&mut std::io::stdin().lock(), &mut output)
+            .map_err(|error| error.to_string())?,
         _ => {
             return Err(
                 "usage: fastsecdec-worker [prepare|prepare-dimension-fixture|inspect ARTIFACT]"

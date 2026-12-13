@@ -136,7 +136,7 @@ class HepkitSmokeTests(unittest.TestCase):
                 with self.subTest(entry=entry.__module__):
                     with self.assertRaisesRegex(RuntimeError, "prepare_gammaloop"):
                         entry(context(root))
-            with self.assertRaisesRegex(RuntimeError, "smoke-only"):
+            with self.assertRaisesRegex(RuntimeError, "only as a smoke test"):
                 smoke.run(context(root, smoke=False, gammaloop_state=Path(root)))
             self.assertEqual(list(Path(root).iterdir()), [])
 

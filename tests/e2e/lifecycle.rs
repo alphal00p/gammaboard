@@ -90,18 +90,8 @@ sampler = { config = { kind = "naive_monte_carlo" } }
     harness.start_node("e").await?;
     harness.assign_node("e", "evaluator", "lifecycle");
     let store = gammaboard::PgStore::new(harness.pool.clone());
-    let result = node_api::stop_all_nodes_gracefully(
-        &store,
-        node_api::GracefulNodeShutdownParams {
-            sampler_drain_timeout_seconds: 10,
-            node_stop_timeout_seconds: 10,
-            poll_interval_ms: 25,
-        },
-    )
-    .await?;
-    assert!(!result.sampler_drain_timed_out);
-    assert!(result.assignments_cleared >= 2);
-    assert_eq!(result.active_samplers_remaining, 0);
+    assert!(node_api::unassign_all_nodes(&store).await? >= 2);
+    node_api::stop_all_nodes(&store).await?;
     harness.reap_children(&["s", "e"]).await?;
     let saved = harness.run_sampler_checkpoint(run).await?.unwrap();
     let count = saved["completed_samples"].as_i64().unwrap();

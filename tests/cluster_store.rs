@@ -44,7 +44,7 @@ impl Database {
         Ok(())
     }
     async fn request(&self, count: i32) -> anyhow::Result<i64> {
-        Ok(self.store.reserve_worker_launch("external",vec![json!({"count":count,"name_prefix":"worker","config":{},"capabilities":{},"max_start_failures":3})]).await?)
+        Ok(self.store.reserve_worker_launch("external",vec![json!({"count":count,"name_prefix":"worker","config":{},"capabilities":{},"max_start_failures":3})], serde_json::json!({})).await?)
     }
 }
 fn token(claim: &Value) -> &str {

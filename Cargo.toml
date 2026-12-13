@@ -26,7 +26,6 @@ include = [
     "/tools/frontend.py",
     "/crates/gb/**",
     "/benchmarks/gammaloop_transport/**",
-    "/benchmarks/hepkit/**",
     "/benchmarks/synthetic/**",
     "/tests/fixtures/json_worker.py",
     "/migrations/**",
@@ -119,11 +118,6 @@ required-features = ["gammaloop"]
 test = true
 
 [[example]]
-name = "capture_replay"
-path = "benchmarks/synthetic/capture.rs"
-required-features = ["gammaloop"]
-
-[[example]]
 name = "synthetic_evaluator"
 path = "benchmarks/synthetic/main.rs"
 test = true
@@ -132,16 +126,6 @@ test = true
 name = "gammaloop_transport"
 path = "benchmarks/gammaloop_transport/main.rs"
 required-features = ["gammaloop"]
-
-[[example]]
-name = "hepkit_pipeline"
-path = "benchmarks/hepkit/main.rs"
-required-features = ["gammaloop"]
-
-[[example]]
-name = "hepkit_covariance"
-path = "benchmarks/hepkit/covariance.rs"
-required-features = ["symbolica"]
 
 # Its own worker: serves an SDK role when started with GAMMABOARD_SDK_WORKER.
 [[test]]

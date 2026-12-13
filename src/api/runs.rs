@@ -110,13 +110,6 @@ pub fn parse_run_add_config_toml_from_base(
     super::run_definition::parse(raw, BTreeMap::new(), Some(base))
 }
 
-pub fn parse_run_add_config_toml_with_replacements(
-    raw: &str,
-    replacements: BTreeMap<String, toml::Value>,
-) -> Result<RunDefinition, ApiError> {
-    super::run_definition::parse(raw, replacements, None)
-}
-
 pub fn load_run_add_config_file(path: &Path) -> Result<RunDefinition, ApiError> {
     let raw = fs::read_to_string(path)
         .map_err(|e| ApiError::BadRequest(format!("{}: {e}", path.display())))?;
@@ -1495,41 +1488,6 @@ sampler = { config = { kind = "naive_monte_carlo" } }
             panic!("expected sample task");
         };
         assert_eq!(stop_condition.max_samples, Some(12));
-    }
-
-    #[test]
-    fn parse_run_add_allows_external_replacement_injection() {
-        let mut replacements = BTreeMap::new();
-        replacements.insert(
-            "run_name".to_string(),
-            toml::Value::String("child".to_string()),
-        );
-        replacements.insert("samples".to_string(), toml::Value::Integer(32));
-        let config = parse_run_add_config_toml_with_replacements(
-            r#"
-name = '$(run_name:"fallback")'
-
-[evaluator]
-kind = "unit"
-continuous_dims = 1
-discrete_dims = 0
-
-[[task_queue]]
-kind = "sample"
-stop_condition = { max_samples = "$(samples:8)" }
-accumulator = { config = "scalar" }
-sampler = { config = { kind = "naive_monte_carlo" } }
-"#,
-            replacements,
-        )
-        .expect("run config");
-
-        assert_eq!(config.name, "child");
-        let tasks = &config.integration().unwrap().task_queue;
-        let RunTaskSpec::Sample { stop_condition, .. } = &tasks[0].task else {
-            panic!("expected sample task");
-        };
-        assert_eq!(stop_condition.max_samples, Some(32));
     }
 
     #[test]

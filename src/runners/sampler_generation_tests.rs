@@ -248,7 +248,7 @@ fn runner(
         "sampler-uuid",
         task,
         sampler,
-        AccumulatorState::empty_scalar(),
+        AccumulatorState::from_config(&crate::AccumulatorConfig::scalar()),
         serde_json::from_value(json!({"kind":"unit", "continuous_dims":2, "discrete_dims":0}))
             .unwrap(),
         &Domain::continuous(2),
@@ -269,7 +269,7 @@ fn draw_count(runner: &mut SamplerAggregatorRunner<RecordingStore>) -> usize {
 }
 
 fn two_sample_accumulator() -> AccumulatorState {
-    let mut state = AccumulatorState::empty_scalar();
+    let mut state = AccumulatorState::from_config(&crate::AccumulatorConfig::scalar());
     let AccumulatorState::Vector(vector) = &mut state else {
         unreachable!()
     };

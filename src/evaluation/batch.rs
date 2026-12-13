@@ -353,7 +353,7 @@ mod tests {
     fn training_values_roundtrip_binary() {
         let result = BatchResult::new(
             Some(crate::sampling::Feedback::new(vec![1.0, 2.0, 3.5])),
-            AccumulatorState::empty_scalar(),
+            AccumulatorState::from_config(&crate::AccumulatorConfig::scalar()),
         );
         let bytes = result.feedback_to_bytes().expect("encode values");
         let restored = BatchResult::feedback_from_bytes(
@@ -381,7 +381,7 @@ mod tests {
                 f64::NAN,
                 f64::INFINITY,
             ])),
-            AccumulatorState::empty_scalar(),
+            AccumulatorState::from_config(&crate::AccumulatorConfig::scalar()),
         );
 
         result

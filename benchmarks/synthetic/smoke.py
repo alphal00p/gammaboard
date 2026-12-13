@@ -9,10 +9,9 @@ timings are not measurements. The synthetic suite has no baseline sizes.
   wrapper. `verify` compares native and process moments, which must agree.
 - `consolidated/`: a frozen stream replayed by the Python process workers
   (`fixed_sampler.py`, `fixed_cost_evaluator.py`) with a partial last window
-  and pipeline tracing, checked by the consolidated suite's `validate`.
+  and pipeline tracing, checked by `consolidated.validate`.
 """
 
-import json
 import random
 import shutil
 import time
@@ -130,7 +129,7 @@ def fixed_stream(ctx, cpus, port_offset):
     output = ctx.output / "consolidated"
     inputs = output / "inputs"
     inputs.mkdir(parents=True)
-    # Run copies, as prepare_consolidated freezes them, so the worker scripts'
+    # Run copies, so the worker scripts'
     # directory on sys.path is not the benchmark package.
     for name in ["fixed_sampler.py", "fixed_cost_evaluator.py"]:
         shutil.copy2(Path(__file__).with_name(name), inputs / name)

@@ -1,11 +1,8 @@
-"""Verify paired scientific outputs, frozen inputs and private-instance cleanup."""
+"""Verify that trials of one workload agree on moments and layouts, and cleaned up."""
 
-import argparse
 import json
 import math
-import tomllib
 from collections import defaultdict
-from pathlib import Path
 
 from benchmarks import common
 from benchmarks.common import histograms
@@ -63,17 +60,11 @@ def layouts(bundle):
     }
 
 
-def verify(output, allow_incomplete=False):
+def verify(output):
     groups = defaultdict(list)
     trials = []
-    pending = []
-    replay_components = []
-    replay_reference = None
     for directory in output.glob("*/trial-*"):
         if not (directory / "measurement.json").exists():
-            if allow_incomplete:
-                pending.append(str(directory))
-                continue
             raise ValueError(f"incomplete trial {directory}")
         row = json.loads((directory / "measurement.json").read_text())
         cleanup = json.loads((directory / "cleanup.json").read_text())
@@ -86,41 +77,12 @@ def verify(output, allow_incomplete=False):
         if not row["scientific"]["valid"]:
             raise ValueError(f"invalid scientific output: {directory}")
         case = Case(**json.loads((directory / "case.json").read_text()))
-        if case.family == "nlo-replay":
-            expected_hash = json.loads((output / "inputs.json").read_text())[
-                "stream_sha256"
-            ]
-            hashes = {d.get("sha256") for d in row.get("sampler_diagnostics", []) if d}
-            if hashes != {expected_hash}:
-                raise ValueError(f"replay input hash not verified: {directory}")
         key = (
             case.samples,
             case.payload == "values",
             json.dumps(evaluator_args(case)["observables"], sort_keys=True),
         )
-        # Real replay has a separate verifier grouping by its fixed input stream.
-        if case.family == "nlo-replay":
-            key = (case.samples, case.payload)
         bundle = json.loads((directory / "results.json").read_text())
-        if case.family == "nlo-replay":
-            common_moments = {
-                k: v
-                for k, v in moments(bundle).items()
-                if k.startswith("component/")
-                and k.rsplit("/", 1)[-1]
-                in ["count", "sum_weighted_value", "sum_abs", "sum_sq"]
-            }
-            replay_components.append((directory, common_moments))
-            if replay_reference is None:
-                card = tomllib.loads((directory / "run.toml").read_text())
-                stream_path = Path(
-                    card["task_queue"][0]["sampler"]["config"]["args"]["path"]
-                )
-                if common.file_hash(stream_path) != expected_hash:
-                    raise ValueError("saved replay stream changed")
-                replay_reference = json.loads(stream_path.read_text())[
-                    "training_projection_sum"
-                ]
         groups[key].append((directory, moments(bundle), layouts(bundle)))
         trials.append(row)
     expected_path = output / "expected-cohort.json"
@@ -131,7 +93,7 @@ def verify(output, allow_incomplete=False):
         if actual - expected:
             raise ValueError("unexpected trials in the cohort")
         missing = sorted(expected - actual)
-        if missing and not allow_incomplete:
+        if missing:
             raise ValueError(f"missing {len(missing)} planned trials")
     largest = 0.0
     checked = 0
@@ -151,60 +113,14 @@ def verify(output, allow_incomplete=False):
                         f"moment differs: {directory}/{name}: {value} != {expected}"
                     )
                 checked += 1
-    replay_checked = 0
-    replay_difference = 0.0
-    if replay_components:
-        reference = replay_components[0][1]
-        for directory, current in replay_components:
-            if current.keys() != reference.keys():
-                raise ValueError("replay component coverage changed")
-            for name, value in current.items():
-                if not math.isclose(
-                    value, reference[name], rel_tol=1e-10, abs_tol=1e-9
-                ):
-                    raise ValueError(
-                        f"full/values replay moment differs: {directory}/{name}"
-                    )
-                replay_difference = max(
-                    replay_difference,
-                    abs(value - reference[name]) / max(1, abs(reference[name])),
-                )
-                replay_checked += 1
-            if not math.isclose(
-                current["component/real/sum_weighted_value"],
-                replay_reference,
-                rel_tol=1e-10,
-                abs_tol=1e-9,
-            ):
-                raise ValueError(
-                    "replayed integral differs from the standalone capture"
-                )
     result = {
         "valid": True,
-        "complete": not pending and not missing,
-        "pending_trials": pending,
-        "missing_planned_trials": missing,
         "trials": len(trials),
         "groups": len(groups),
         "moment_comparisons": checked,
-        "replay_common_moment_comparisons": replay_checked,
-        "replay_common_max_scaled_difference": replay_difference,
-        "replay_capture_sum_matches": True if replay_components else None,
         "max_scaled_moment_difference": largest,
         "samples": sum(r["samples"] for r in trials),
         "allocated_core_hours": sum(r["allocated_core_seconds"] for r in trials) / 3600,
     }
     common.write_json(output / "verification.json", result)
     return result
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("output", type=Path)
-    parser.add_argument("--allow-incomplete", action="store_true")
-    args = parser.parse_args()
-    print(json.dumps(verify(args.output, args.allow_incomplete), indent=2))
-
-
-if __name__ == "__main__":
-    main()

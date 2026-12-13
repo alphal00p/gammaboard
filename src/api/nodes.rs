@@ -1,7 +1,7 @@
 use crate::api::ApiError;
 use crate::core::{
     CapabilityRequirements, ControlPlaneStore, NodeCapabilities, NodeLaunchRequest, RegisteredNode,
-    RunReadStore, RunSpecStore, RunTaskSpec, RunTaskState, RunTaskStore, WorkerRole,
+    RunReadStore, WorkerRole,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
@@ -15,16 +15,6 @@ pub struct AssignedNode {
     pub run_id: i32,
     pub run_name: String,
     pub role: WorkerRole,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct AutoAssignResult {
-    pub run_id: i32,
-    pub run_name: String,
-    pub sampler_already_assigned: bool,
-    pub resumed_nodes: u64,
-    pub assigned_samplers: Vec<String>,
-    pub assigned_evaluators: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -240,18 +230,6 @@ pub async fn stop_idle_nodes(store: &impl ControlPlaneStore) -> Result<StoppedAl
     Ok(StoppedAllNodes { rows_updated })
 }
 
-pub async fn stop_all_nodes_gracefully(
-    store: &impl ControlPlaneStore,
-    params: GracefulNodeShutdownParams,
-) -> Result<GracefulNodeShutdownResult, ApiError> {
-    bounded_shutdown(params.clone(), async {
-        let assignments_cleared = store.clear_all_desired_assignments().await?;
-        let rows_updated = store.request_all_nodes_shutdown().await?;
-        wait_for_graceful_node_shutdown(store, params, assignments_cleared, rows_updated).await
-    })
-    .await
-}
-
 /// Deployment shutdown saves launch intent and assignments for explicit restoration.
 pub async fn stop_workers_for_restart(
     store: &crate::stores::PgStore,
@@ -345,91 +323,6 @@ async fn wait_for_graceful_node_shutdown(
 
         tokio::time::sleep(Duration::from_millis(params.poll_interval_ms.max(1))).await;
     }
-}
-
-/// Auto-assigns currently free nodes to sampler/evaluator roles for a run.
-pub async fn auto_assign_run(
-    store: &(impl ControlPlaneStore + RunReadStore + RunSpecStore + RunTaskStore),
-    run_id: i32,
-    max_evaluators: Option<usize>,
-) -> Result<AutoAssignResult, ApiError> {
-    let run = worker_pool_run(store, run_id).await?;
-    let run_id = run.run_id;
-    let run_spec = store
-        .load_run_spec(run_id)
-        .await?
-        .ok_or_else(|| ApiError::NotFound(format!("run {run_id} spec not found")))?;
-    let nodes = store.list_nodes(None).await?;
-    let starting = store.starting_pool_assignments(run_id).await?;
-    let existing = nodes
-        .iter()
-        .filter_map(|node| node.pool_assignment)
-        .chain(starting)
-        .filter(|a| a.run_id == run_id)
-        .fold((0usize, 0usize), |(s, e), a| match a.role {
-            WorkerRole::SamplerAggregator => (s + 1, e),
-            WorkerRole::Evaluator => (s, e + 1),
-        });
-    if max_evaluators.is_some_and(|limit| existing.1 > limit) {
-        return Err(ApiError::BadRequest(format!(
-            "run already has {} evaluators; unassign workers before lowering its cap",
-            existing.1
-        )));
-    }
-    let (max_samplers, min_evaluators) = store
-        .list_run_tasks(run_id)
-        .await?
-        .into_iter()
-        .find(|task| task.state != RunTaskState::Completed)
-        .and_then(|task| match task.task {
-            RunTaskSpec::IntegrationCampaign {
-                allocation,
-                children,
-                ..
-            } => Some((
-                allocation.max_active_runs.min(children.len()),
-                allocation.min_evaluators_per_run,
-            )),
-            _ => None,
-        })
-        .unwrap_or((1, 0));
-    let free = nodes
-        .into_iter()
-        .filter(|node| node.pool_assignment.is_none() && node.desired_assignment.is_none())
-        .collect::<Vec<_>>();
-    let (samplers, evaluators) = plan_auto_roles(
-        &free,
-        &run_spec.integration_params.sampler_requirements,
-        &run_spec.integration_params.evaluator_requirements,
-        existing,
-        (max_samplers, min_evaluators),
-        max_evaluators.unwrap_or(usize::MAX),
-    );
-    let resumed_nodes = store.resume_worker_pool(run_id).await?;
-    let mut assigned_samplers = Vec::new();
-    let mut assigned_evaluators = Vec::new();
-    for (selected, role, assigned) in [
-        (
-            samplers,
-            WorkerRole::SamplerAggregator,
-            &mut assigned_samplers,
-        ),
-        (evaluators, WorkerRole::Evaluator, &mut assigned_evaluators),
-    ] {
-        for node in selected {
-            store.assign_worker_pool(&node.name, role, run_id).await?;
-            assigned.push(node.name);
-        }
-    }
-
-    Ok(AutoAssignResult {
-        run_id,
-        run_name: run.run_name,
-        sampler_already_assigned: existing.0 > 0,
-        resumed_nodes,
-        assigned_samplers,
-        assigned_evaluators,
-    })
 }
 
 /// Reserve complete sampler/evaluator bundles before consuming flexible workers.

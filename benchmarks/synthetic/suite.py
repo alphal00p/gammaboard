@@ -1,19 +1,14 @@
-"""Controlled full-pipeline unit-evaluator matrix; each trial owns a fresh instance."""
+"""Unit-evaluator trials through the full pipeline; each trial owns a fresh instance."""
 
-import argparse
 import csv
 import html
 import json
 import math
-import os
 import shutil
-import socket
 import statistics
-import subprocess
 import time
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass
 from datetime import datetime
-from pathlib import Path
 
 from benchmarks import common
 from benchmarks.common import histograms, inline
@@ -44,40 +39,6 @@ class Case:
     def key(self):
         mode = f"w{self.window}" if self.window else "inference"
         return f"{self.family}-{self.payload}-{self.delay_us}us-{mode}-{self.backend}-update{self.update_ms}"
-
-
-def cases():
-    result = []
-    for delay in [0, 100, 1000]:
-        for payload in ["values", "sparse", "dense"]:
-            samples = 160000 if delay == 1000 else (1000000 if delay == 0 else 400000)
-            if payload == "values" and delay == 0:
-                samples = 4000000
-            for window in [0, 1000, 5000, 20000]:
-                result.append(Case("core", payload, delay, window, samples))
-    for payload in ["values", "sparse", "dense"]:
-        for window in [0, 5000]:
-            result.append(
-                Case("process", payload, 100, window, 400000, backend="binary")
-            )
-    for backend in ["native", "binary"]:
-        for window in [0, 5000]:
-            result.append(
-                Case(
-                    "transport",
-                    "small",
-                    100,
-                    window,
-                    400000,
-                    backend=backend,
-                    max_batch=256,
-                )
-            )
-    for backend in ["native", "binary"]:
-        result.append(Case("entropy", "dense", 100, 5000, 400000, backend=backend))
-    for delay in [10, 100]:
-        result.append(Case("update", "values", 100, 5000, 400000, update_ms=delay))
-    return result
 
 
 def evaluator_args(case):
@@ -454,112 +415,3 @@ def report(output, rows):
         + table
         + "</tbody></table>"
     )
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--binary", type=Path, required=True)
-    parser.add_argument("--worker", type=Path, required=True)
-    parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument(
-        "--cpus",
-        help="two infrastructure, one sampler, eight evaluator physical CPU IDs",
-    )
-    parser.add_argument("--port-offset", type=int, default=450)
-    parser.add_argument("--repetitions", type=int, default=2)
-    parser.add_argument("--pilot", action="store_true")
-    args = parser.parse_args()
-    if args.repetitions < 1:
-        parser.error("repetitions must be positive")
-    cpus = (
-        list(map(int, args.cpus.split(",")))
-        if args.cpus
-        else common.idle_cpus(common.physical_cpus(), 11)
-    )
-    if (
-        len(cpus) != 11
-        or len(set(cpus)) != 11
-        or not set(cpus) <= set(common.physical_cpus())
-    ):
-        parser.error("11 distinct available physical cores required")
-    for port in [5400 + args.port_offset, 4000 + args.port_offset]:
-        with socket.socket() as sock:
-            if sock.connect_ex(("127.0.0.1", port)) == 0:
-                parser.error(f"port {port} occupied")
-    args.output = args.output.resolve()
-    args.output.mkdir(parents=True, exist_ok=False)
-    inputs = args.output / "inputs"
-    inputs.mkdir()
-    build_profile = args.binary.parent.name
-    for source, name in [
-        (args.binary, "gammaboard"),
-        (args.binary.with_name("gb"), "gb"),
-        (args.worker, "synthetic_evaluator"),
-    ]:
-        shutil.copy2(source, inputs / name)
-    args.binary = inputs / "gammaboard"
-    args.worker = inputs / "synthetic_evaluator"
-    for directory in ["migrations", "benchmarks", "src"]:
-        shutil.copytree(
-            common.ROOT / directory,
-            inputs / directory,
-            ignore=shutil.ignore_patterns("__pycache__"),
-        )
-    for name in ["Cargo.toml", "Cargo.lock"]:
-        shutil.copy2(common.ROOT / name, inputs / name)
-    (inputs / "working-tree.patch").write_bytes(
-        subprocess.check_output(["git", "diff"], cwd=common.ROOT)
-    )
-    os.environ["GAMMABOARD_MIGRATIONS_DIR"] = str(inputs / "migrations")
-    manifest = dict(
-        **common.machine_metadata(),
-        cpus=cpus,
-        pilot=args.pilot,
-        repetitions=args.repetitions,
-        build_profile_label=build_profile,
-        rustflags=os.environ.get("RUSTFLAGS", ""),
-        rustc=subprocess.check_output(["rustc", "--version"], text=True).strip(),
-        build_info=json.loads(
-            subprocess.check_output([str(args.binary), "build-info"], text=True)
-        ),
-        source_revision=subprocess.check_output(
-            ["git", "rev-parse", "HEAD"], text=True, cwd=common.ROOT
-        ).strip(),
-        postgres=subprocess.check_output(["postgres", "--version"], text=True).strip(),
-        hashes={
-            str(p.relative_to(inputs)): common.file_hash(p)
-            for p in inputs.rglob("*")
-            if p.is_file()
-        },
-    )
-    common.write_json(inputs / "manifest.json", manifest)
-    plan = cases()
-    if args.pilot:
-        plan = [
-            replace(plan[0], samples=20000),
-            replace(plan[5], samples=10000),
-            replace(plan[9], samples=10000, backend="binary"),
-        ]
-    common.write_json(args.output / "plan.json", [asdict(c) for c in plan])
-    rows = []
-    try:
-        for repeat in range(1, args.repetitions + 1):
-            for case in plan if repeat % 2 else reversed(plan):
-                rows.append(run_case(args, case, repeat, cpus))
-                common.write_json(args.output / "measurements.json", rows)
-                report(args.output, rows)
-    except BaseException as error:
-        common.write_json(
-            args.output / "failure.json", {"error": str(error), "completed": len(rows)}
-        )
-        report(args.output, rows)
-        raise
-    common.write_json(
-        args.output / "status.json",
-        {"complete": True, "trials": len(rows), "cases": len(plan)},
-    )
-    print(f"Report: {args.output / 'report.md'}", flush=True)
-
-
-if __name__ == "__main__":
-    main()

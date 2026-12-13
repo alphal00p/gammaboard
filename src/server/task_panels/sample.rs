@@ -2354,7 +2354,12 @@ mod tests {
             assert_eq!(points[0].y_min.is_some(), metric.uncertainty.is_some());
             assert_eq!(points[0].y_max.is_some(), metric.uncertainty.is_some());
         }
-        assert!(ess_history_panel(AccumulatorState::empty_scalar()).is_none());
+        assert!(
+            ess_history_panel(AccumulatorState::from_config(
+                &crate::AccumulatorConfig::scalar()
+            ))
+            .is_none()
+        );
     }
 
     fn discrete_bin(

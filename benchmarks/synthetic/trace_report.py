@@ -1,11 +1,9 @@
 """Summarize complete per-batch traces without adding overlapping timers."""
 
-import argparse
 import itertools
 import json
 import statistics
 from collections import defaultdict
-from pathlib import Path
 
 from benchmarks import common
 
@@ -295,18 +293,3 @@ def describe_trace(directory, case):
         )
     common.write_json(directory / "allocation.json", result)
     return result
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("output", type=Path)
-    args = parser.parse_args()
-    summaries = {}
-    for directory in args.output.glob("*/trial-*"):
-        if (directory / "trace").is_dir():
-            summaries[str(directory.relative_to(args.output))] = summarize(directory)
-    common.write_json(args.output / "traces.json", summaries)
-
-
-if __name__ == "__main__":
-    main()

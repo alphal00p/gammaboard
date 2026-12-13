@@ -151,14 +151,6 @@ impl AccumulatorState {
         Self::Empty(EmptyAccumulatorState::default())
     }
 
-    pub fn empty_scalar() -> Self {
-        Self::empty_vector()
-    }
-
-    pub fn empty_vector() -> Self {
-        Self::from_config(&AccumulatorConfig::scalar())
-    }
-
     pub fn empty_gammaloop() -> Self {
         Self::Gammaloop(Box::default())
     }

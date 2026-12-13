@@ -85,7 +85,7 @@ pub(super) fn prepare(path: &str) -> Result<Value> {
     let kernels = kernels()?;
     std::fs::write(path, kernels.to_bytes()?)?;
     write_manifest(path, "dimension_fixture", kernels.content_id())?;
-    let mut worker = Worker::new(kernels)?;
+    let mut worker = Worker::from_kernels(kernels)?;
     worker.mark_dimension_fixture();
     worker.set_scale(1.0)?;
     Ok(json!({"descriptor": worker.descriptor(), "metadata": worker.metadata}))
@@ -102,7 +102,7 @@ pub(super) fn write_manifest(path: &str, kind: &str, content_id: &str) -> Result
 }
 
 pub(super) fn load(path: &str) -> Result<Worker> {
-    let mut worker = Worker::new(KernelSet::from_bytes(&std::fs::read(path)?)?)?;
+    let mut worker = Worker::from_kernels(KernelSet::from_bytes(&std::fs::read(path)?)?)?;
     match std::fs::read(format!("{path}.gammaboard.json")) {
         Ok(bytes) => {
             let manifest: Value = serde_json::from_slice(&bytes)?;

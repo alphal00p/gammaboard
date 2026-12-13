@@ -699,7 +699,7 @@ mod tests {
 
     #[test]
     fn versioned_payload_roundtrips_and_rejects_corruption() {
-        let state = AccumulatorState::empty_scalar();
+        let state = AccumulatorState::from_config(&crate::AccumulatorConfig::scalar());
         queue_roundtrip(&state);
         let encoded = encode(&state).unwrap();
         assert_eq!(
@@ -726,7 +726,10 @@ mod tests {
 
     #[test]
     fn compressed_frame_must_finish_exactly_at_its_declared_boundary() {
-        let encoded = encode(&AccumulatorState::empty_scalar()).unwrap();
+        let encoded = encode(&AccumulatorState::from_config(
+            &crate::AccumulatorConfig::scalar(),
+        ))
+        .unwrap();
         let with_body = |body: &[u8]| {
             let mut frame = encoded[..HEADER].to_vec();
             frame[MAGIC.len() + 8..HEADER].copy_from_slice(&(body.len() as u64).to_le_bytes());

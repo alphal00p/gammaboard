@@ -20,7 +20,7 @@ async fn offline_workers_start_saved_recipes_and_reject_live_or_pending_actions(
     let (_guard, store) = locked_test_store().await;
     let (run, _, _, _) = reliability_fixture(&store, 0).await;
     let original = store
-        .reserve_worker_launch_with_args(
+        .reserve_worker_launch(
             "local",
             vec![serde_json::json!({"name_prefix":"saved","count":2,"config":{"marker":"kept"}})],
             serde_json::json!({"custom":"retained"}),
@@ -34,7 +34,7 @@ async fn offline_workers_start_saved_recipes_and_reject_live_or_pending_actions(
         .unwrap();
     sqlx::query("UPDATE nodes SET uuid='saved-id',last_seen=now(),resume_requested=true,pool_run_id=$1,pool_role='sampler_aggregator' WHERE name='saved-1'").bind(run).execute(store.pool()).await.unwrap();
     let node = store
-        .offline_nodes()
+        .worker_views(Some(false), None, None)
         .await
         .unwrap()
         .into_iter()
@@ -45,7 +45,7 @@ async fn offline_workers_start_saved_recipes_and_reject_live_or_pending_actions(
     assert_eq!(node["can_start"], true);
     assert_eq!(node["launch_pending"], false);
     let waiting = store
-        .offline_nodes()
+        .worker_views(Some(false), None, None)
         .await
         .unwrap()
         .into_iter()
@@ -57,13 +57,6 @@ async fn offline_workers_start_saved_recipes_and_reject_live_or_pending_actions(
             .cancel_worker_restoration("saved-2", "")
             .await
             .unwrap()
-    );
-    assert!(
-        store
-            .starting_pool_assignments(run)
-            .await
-            .unwrap()
-            .is_empty()
     );
     assert!(
         store
@@ -139,7 +132,7 @@ async fn offline_workers_start_saved_recipes_and_reject_live_or_pending_actions(
             .unwrap()
     );
     let node = store
-        .offline_nodes()
+        .worker_views(Some(false), None, None)
         .await
         .unwrap()
         .into_iter()
@@ -154,7 +147,7 @@ async fn offline_workers_start_saved_recipes_and_reject_live_or_pending_actions(
             .unwrap()
     );
     let node = store
-        .offline_nodes()
+        .worker_views(Some(false), None, None)
         .await
         .unwrap()
         .into_iter()
@@ -215,6 +208,7 @@ async fn saved_worker_restoration_never_starts_separately_stopped_workers() {
             vec![serde_json::json!({
                 "name_prefix": prefix, "count": 3,
             })],
+            serde_json::json!({}),
         )
         .await
         .unwrap();
@@ -258,7 +252,7 @@ async fn saved_worker_restoration_never_starts_separately_stopped_workers() {
 
     // A plain deployment startup only reads this roster; it does not restore it.
     for _ in 0..2 {
-        let rows = store.offline_nodes().await.unwrap();
+        let rows = store.worker_views(Some(false), None, None).await.unwrap();
         for (index, name) in names.iter().enumerate() {
             let row = rows.iter().find(|row| row["node_name"] == *name).unwrap();
             assert_eq!(row["status"], "offline");
@@ -355,7 +349,6 @@ async fn offline_sampler_replacement_cancels_stale_intent_but_preserves_queued_l
         .announce_node("replacement", "replacement", &Default::default())
         .await
         .unwrap();
-    assert_eq!(store.starting_pool_assignments(run).await.unwrap().len(), 1);
     assert!(
         store
             .assign_worker_pool("replacement", WorkerRole::SamplerAggregator, run)
@@ -2118,6 +2111,7 @@ async fn sampler_assignment_reserves_extra_connections_until_the_old_role_stops(
             vec![serde_json::json!({
                 "count": capacity, "name_prefix": unique_id("pool-budget")
             })],
+            serde_json::json!({}),
         )
         .await
         .unwrap();
@@ -2186,7 +2180,11 @@ async fn sampler_assignment_reserves_extra_connections_until_the_old_role_stops(
         .unwrap();
     assert!(
         store
-            .reserve_worker_launch("external", vec![serde_json::json!({"count":1})])
+            .reserve_worker_launch(
+                "external",
+                vec![serde_json::json!({"count":1})],
+                serde_json::json!({})
+            )
             .await
             .unwrap_err()
             .to_string()
@@ -2199,7 +2197,11 @@ async fn sampler_assignment_reserves_extra_connections_until_the_old_role_stops(
         .await
         .unwrap();
     store
-        .reserve_worker_launch("external", vec![serde_json::json!({"count":1})])
+        .reserve_worker_launch(
+            "external",
+            vec![serde_json::json!({"count":1})],
+            serde_json::json!({}),
+        )
         .await
         .expect("sampler shutdown releases the extra reservation");
     store.remove_run(run).await.unwrap();
@@ -2224,6 +2226,7 @@ async fn expired_launch_history_does_not_reserve_connections_or_require_simultan
             vec![serde_json::json!({
                 "count":capacity,"name_prefix":prefix,
             })],
+            serde_json::json!({}),
         )
         .await
         .unwrap();
@@ -2239,6 +2242,7 @@ async fn expired_launch_history_does_not_reserve_connections_or_require_simultan
             vec![serde_json::json!({
                 "count":capacity,"name_prefix":prefix,
             })],
+            serde_json::json!({}),
         )
         .await
         .expect(
@@ -2266,7 +2270,8 @@ async fn expired_launch_history_does_not_reserve_connections_or_require_simultan
                 "local",
                 vec![serde_json::json!({
                     "count":1,"name_prefix":prefix,
-                })]
+                })],
+                serde_json::json!({})
             )
             .await
             .unwrap_err()
@@ -2298,6 +2303,7 @@ async fn expired_launch_history_does_not_reserve_connections_or_require_simultan
             vec![serde_json::json!({
                 "count":1,"name_prefix":prefix,
             })],
+            serde_json::json!({}),
         )
         .await
         .expect("an expired, already connected worker is no longer a reservation");
@@ -2323,6 +2329,7 @@ async fn resumed_worker_requires_a_new_registration_before_its_launch_is_fulfill
         .reserve_worker_launch(
             "local",
             vec![serde_json::json!({"count":1,"name_prefix":prefix})],
+            serde_json::json!({}),
         )
         .await
         .unwrap();
@@ -2391,6 +2398,7 @@ async fn launch_history_preserves_outstanding_requests_and_worker_identity() {
             vec![serde_json::json!({
                 "count": 1, "name_prefix": prefix,
             })],
+            serde_json::json!({}),
         )
         .await
         .unwrap();
@@ -2646,7 +2654,7 @@ async fn checkpoint_and_stage_publish_atomically() {
         },
         state: json!({}),
     };
-    let observable = AccumulatorState::empty_scalar();
+    let observable = AccumulatorState::from_config(&gammaboard::AccumulatorConfig::scalar());
     // A current-format checkpoint at the empty initial boundary.
     let saved = json!({
         "format_version":gammaboard::compatibility::MODEL_VERSION, "performance_generation":0, "completed_samples":0, "task_id":task, "output_snapshot_id":null, "batches_completed":0,
@@ -3166,7 +3174,9 @@ async fn campaign_stall_checkpoint_jsonb_number_roundtrip_preserves_recovery() {
         "gammaloop_parameterization_jacobian",
         7.553_746_958_286_027e18,
     );
-    let AccumulatorState::Vector(mut observable) = AccumulatorState::empty_scalar() else {
+    let AccumulatorState::Vector(mut observable) =
+        AccumulatorState::from_config(&gammaboard::AccumulatorConfig::scalar())
+    else {
         unreachable!()
     };
     observable.ingest_vector(&[1.0], &point).unwrap();
@@ -3774,6 +3784,7 @@ async fn launch_connection_budget_rejects_before_creating_workers() {
         .reserve_worker_launch(
             "local",
             vec![serde_json::json!({"count":1000000,"name_prefix":"over-budget"})],
+            serde_json::json!({}),
         )
         .await
         .unwrap_err();
@@ -4363,6 +4374,7 @@ async fn cancel_launch_is_idempotent_and_fenced_against_controller_claims() {
         .reserve_worker_launch(
             "local",
             vec![serde_json::json!({"count":1,"name_prefix":"cancel-local"})],
+            serde_json::json!({}),
         )
         .await
         .unwrap();
@@ -4373,6 +4385,7 @@ async fn cancel_launch_is_idempotent_and_fenced_against_controller_claims() {
         .reserve_worker_launch(
             "external",
             vec![serde_json::json!({"count":1,"name_prefix":"cancel-external"})],
+            serde_json::json!({}),
         )
         .await
         .unwrap();
@@ -4562,7 +4575,9 @@ async fn campaign_live_edits_preserve_results_validate_bulk_and_adopt_runs() {
     let a = child_id("A");
     let b = child_id("B");
     let source = store.list_run_tasks(a).await.unwrap().remove(0);
-    let mut accumulator = gammaboard::evaluation::AccumulatorState::empty_scalar();
+    let mut accumulator = gammaboard::evaluation::AccumulatorState::from_config(
+        &gammaboard::AccumulatorConfig::scalar(),
+    );
     if let gammaboard::evaluation::AccumulatorState::Vector(ref mut vector) = accumulator {
         vector
             .ingest_vector(&[2.], &Point::new(vec![0.], vec![], 1.))

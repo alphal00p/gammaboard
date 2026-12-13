@@ -80,7 +80,6 @@ serving. `serve_*` is the same loop over any reader and writer, for tests.
 
 `gammaboard_process::wire` is the transport alone: `read_request`, `send_result`,
 `send_error`, `send_progress` and the frame limits. `BatchCodec` decodes and
-encodes coordinate arrays for a domain. Workers that wrap an existing evaluator
-loop, such as the [FastSecDec worker](../examples/fastsecdec/README.md), use
-these directly. The [wire protocol](../protocol.md) is the specification; the
+encodes coordinate arrays for a domain. Programs that drive the protocol themselves, such as the
+[synthetic evaluator wrapper](../../benchmarks/synthetic/main.rs), use these directly. The [wire protocol](../protocol.md) is the specification; the
 [execution model](../../docs/execution-model.md) defines what each role must do.

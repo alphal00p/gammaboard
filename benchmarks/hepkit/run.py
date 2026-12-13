@@ -1,23 +1,14 @@
-"""Paired evaluator/result-pipeline suite. Each successful stage is resumable."""
-import argparse
-from dataclasses import asdict, dataclass, replace
+"""One GammaLoop pipeline task on a private deployment: card, environment, run and result check."""
+from dataclasses import dataclass
 import json
-import math
 import os
-from pathlib import Path
-import shutil
-import statistics
-import subprocess
 import time
-import traceback
 from types import SimpleNamespace
 
 from benchmarks import common
 from benchmarks.common import histograms, inline
 from benchmarks.synthetic import suite
-from benchmarks.hepkit.setup import FIXTURES, BASE
 from benchmarks.hepkit.observe import Observer
-from benchmarks.hepkit.process import measured
 
 
 @dataclass(frozen=True)
@@ -31,16 +22,6 @@ class Case(suite.Case):
     def key(self):
         size=f'-b{self.max_batch}' if self.queue=='fixed' and self.max_batch!=1024 else ''
         return f"{self.fixture}-{self.payload}-{self.backend}-{self.queue}{size}-w{self.window}-s{int(self.strata)}-e{self.workers}-cp{self.checkpoint}"
-
-
-def cases(samples=5000):
-    rows = [Case("real", mode, 0, 0, samples, fixture=f) for f in FIXTURES for mode in ["values", "full"]]
-    rows += [Case("real", "full", 0, 0, samples, fixture=f, strata=True) for f in ["gg-hhh", "nlo-os"]]
-    rows += [Case("real", "full", 0, 0, samples, fixture=f, backend="binary") for f in ["lo-gl0", "nlo-os"]]
-    rows += [Case("real", mode, 0, 0, samples, fixture=f, queue="auto") for f in ["lo-gl0", "nlo-os"] for mode in ["values", "full"]]
-    rows += [Case("real", mode, 0, w, max(samples, w*2), fixture="nlo-os", queue="auto") for mode in ["values", "full"] for w in [1000, 5000, 20000]]
-    assert len(rows) == 22 and len({r.key for r in rows}) == 22
-    return rows
 
 
 def card(root, arm, case):
@@ -136,21 +117,6 @@ def scientific(output):
     return result
 
 
-def equal(a, b, path=""):
-    if isinstance(a, dict) and isinstance(b, dict):
-        assert a.keys() == b.keys(), (path, a.keys()-b.keys(), b.keys()-a.keys())
-        for k in a:
-            equal(a[k], b[k], path + "/" + str(k))
-    elif isinstance(a, list) and isinstance(b, list):
-        assert len(a) == len(b), path
-        for i, (x, y) in enumerate(zip(a, b)):
-            equal(x, y, path + "/" + str(i))
-    elif isinstance(a, (int, float)) and isinstance(b, (int, float)):
-        assert math.isfinite(a) and math.isfinite(b) and math.isclose(a, b, rel_tol=2e-9, abs_tol=1e-24), (path, a, b)
-    else:
-        assert a == b, (path, a, b)
-
-
 def check(bundle, case):
     task = next(t for t in bundle["tasks"] if t["name"] == "measure")
     assert task["state"] == "completed" and task["samples"] == case.samples
@@ -163,66 +129,12 @@ def environment(root, arm):
     os.environ["GAMMABOARD_SERVICE_BINARY"] = str(root / arm / "bin/gammaboard")
     os.environ["GAMMABOARD_MIGRATIONS_DIR"] = str(root / arm / "migrations")
     data = json.loads((root/'manifest.json').read_text())['arms'][arm]
-    revision = data.get('gammaloop_revision', "00d7f4c9bb39c17f9cf95a122c3219e55daccb98" if arm == "main" else "2dcdaab67220b119d45dc193b27f34b4d3d3302e")
-    os.environ["GAMMABOARD_EXTERNAL_VERSIONS"] = json.dumps(dict(gammaloop_revision=revision))
+    os.environ["GAMMABOARD_EXTERNAL_VERSIONS"] = json.dumps(dict(gammaloop_revision=data["gammaloop_revision"]))
     for k in ["GAMMABOARD_ENDPOINT", "GAMMABOARD_INSTANCE", "GAMMABOARD_TOKEN", "PYTHONPATH", "PYTHONHOME"]:
         os.environ.pop(k, None)
     for k in ["OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"]:
         os.environ[k] = "1"
     os.environ["TOKIO_WORKER_THREADS"] = "2"
-
-
-def append(root, filename, row):
-    with (root / filename).open("a") as f:
-        f.write(json.dumps(row) + "\n")
-    print(json.dumps(row), flush=True)
-
-
-def compare_pair(root,rows,case,repeat,phase):
-    try:
-        equal(rows[0]['scientific'],rows[1]['scientific'],case.key)
-    except AssertionError as error:
-        # Retain failed science checks without stopping unrelated measurements.
-        append(root,'validation-issues.jsonl',dict(phase=phase,case=case.key,repeat=repeat,status='unresolved',error=str(error)))
-
-
-def micro(root, cpus):
-    for repeat in range(3):
-        for fixture in FIXTURES:
-            for arm in (["main", "candidate"] if repeat % 2 == 0 else ["candidate", "main"]):
-                environment(root, arm)
-                out = root / arm / "micro"; out.mkdir(exist_ok=True)
-                target = out / f"{fixture}-metadata-r{repeat}.json"
-                if not target.exists():
-                    command = [str(root / arm / "bin/hepkit_pipeline"), "--config", str(root / arm / f"{fixture}.json"), "--output", str(target), "--metadata"]
-                    with target.with_suffix(".log").open("w") as log:
-                        subprocess.run(common.pinned_command([cpus[3]], command), check=True, stdout=log, stderr=log, timeout=300)
-                value = json.loads(target.read_text())
-                append(root, "progress.jsonl", dict(stage="metadata", arm=arm, fixture=fixture, repeat=repeat, seconds=value["seconds"]))
-            for size in [128, 1024, 8192]:
-                for full in [False, True]:
-                    for backend in (["native", "binary"] if fixture in ["lo-gl0", "nlo-os"] else ["native"]):
-                        refs = []
-                        for arm in (["main", "candidate"] if repeat % 2 == 0 else ["candidate", "main"]):
-                            environment(root, arm)
-                            out = root / arm / "micro"
-                            target = out / f"{fixture}-{backend}-{'full' if full else 'values'}-b{size}-r{repeat}.json"
-                            config = root / arm / f"{fixture}.json"
-                            if backend == "binary":
-                                params = json.loads(config.read_text()); params.pop("kind")
-                                config = out / f"{fixture}-binary-config.json"
-                                common.write_json(config, dict(kind="process_evaluator", command=[str(root / arm / "bin/gammaloop_process")], args=params))
-                            if not target.exists():
-                                command = [str(root / arm / "bin/hepkit_pipeline"), "--config", str(config), "--fixture", str(root / "inputs" / f"{fixture}.json"),
-                                           "--output", str(target), "--batch", str(size), "--calls", "3"] + (["--full"] if full else [])
-                                with target.with_suffix(".log").open("w") as log:
-                                    subprocess.run(common.pinned_command([cpus[3]], command), check=True, stdout=log, stderr=log, timeout=900)
-                            value = json.loads(target.read_text())
-                            refs.append((arm, scientific(value["reference"])))
-                            append(root, "progress.jsonl", dict(stage="evaluator", arm=arm, fixture=fixture, backend=backend, full=full, batch=size, repeat=repeat,
-                                                               seconds=statistics.median(value["seconds"]), queue_bytes=value["queue_bytes"], schema_bytes=value["schema_bytes"]))
-                        equal(refs[0][1], refs[1][1], target.name)
-    common.write_json(root / "micro-complete.json", dict(pairs=108, repeats=3))
 
 
 def pair_cpus(root,key,count):
@@ -243,89 +155,7 @@ def task(root, cpus, arm, case, repeat, phase, port_offset=None):
         return row
     cpus=pair_cpus(root,f'{phase}-{repeat}-{case.key}',max(11,case.workers+3))
     args = SimpleNamespace(output=output, binary=root / arm / "bin/gammaboard", worker=root / arm / "bin/gammaloop_process",
-                           port_offset=(117 if arm == "main" else 118) if port_offset is None else port_offset, max_connections=128,
+                           port_offset=118 if port_offset is None else port_offset, max_connections=128,
                            card_factory=lambda c, _: card(root, arm, c), scientific_check=check,
                            observer=lambda session, directory: Observer(session,directory,checkpoint_events=bool(case.checkpoint)))
     return suite.run_case(args, case, repeat, cpus)
-
-
-def pipeline(root, cpus):
-    manifest=json.loads((root/'manifest.json').read_text())
-    for arm in ['main','candidate']:
-        archive=root/arm/'application-source.tar.gz'
-        if not archive.exists():
-            subprocess.run(['git','archive','--format=tar.gz','--output',str(archive),manifest['arms'][arm]['revision']],cwd=manifest['arms'][arm]['source_checkout'],check=True)
-    source=root/'inputs/harness-pipeline'
-    if not source.exists():
-        shutil.copytree(common.ROOT/'benchmarks/hepkit',source,ignore=shutil.ignore_patterns('__pycache__'))
-    # Cheap metadata is a headline; give it six balanced-order process pairs.
-    for repeat in range(3,6):
-        for fixture in FIXTURES:
-            for arm in (["main","candidate"] if repeat%2==0 else ["candidate","main"]):
-                environment(root,arm)
-                target=root/arm/"micro"/f"{fixture}-metadata-r{repeat}.json"
-                if target.exists():continue
-                command=[str(root/arm/"bin/hepkit_pipeline"),"--config",str(root/arm/f"{fixture}.json"),"--output",str(target),"--metadata"]
-                with target.with_suffix('.log').open('w') as log:
-                    measured(common.pinned_command([cpus[3]],command),log,target.with_suffix('.usage.json'),timeout=300)
-    budgets = root / "budgets.json"
-    if not budgets.exists():
-        chosen = []
-        for case in cases():
-            rates = []
-            for arm in ["main", "candidate"]:
-                row = task(root, cpus, arm, case, 0, "pilot")
-                rate = row.get("interior_samples_per_second", row["samples_per_second"])
-                if not case.window:
-                    micro = json.loads((root/arm/"micro"/f"{case.fixture}-{'binary' if case.backend=='binary' else 'native'}-{case.payload}-b1024-r0.json").read_text())
-                    # Avoid selecting startup-dominated budgets from a short pilot.
-                    rate = max(rate, .6*case.workers*1024/statistics.median(micro["seconds"]))
-                rates.append(rate)
-                append(root, "progress.jsonl", dict(stage="pilot", arm=arm, case=case.key, seconds=row["task_seconds"], samples=case.samples))
-            samples = max(100000 if case.window else 8192, math.ceil(min(rates)*40/1024)*1024, 20*case.window)
-            if case.window:
-                samples = math.ceil(samples/case.window)*case.window
-            chosen.append(asdict(replace(case, samples=samples)))
-        common.write_json(budgets, chosen)
-    chosen = [Case(**v) for v in json.loads(budgets.read_text())]
-    for repeat in range(3):
-        for case in chosen:
-            rows = []
-            for arm in (["main", "candidate"] if repeat % 2 == 0 else ["candidate", "main"]):
-                row = task(root, cpus, arm, case, repeat, "pipeline")
-                rows.append(row)
-                append(root, "progress.jsonl", dict(stage="pipeline", arm=arm, case=case.key, repeat=repeat, seconds=row["task_seconds"], samples=case.samples))
-            compare_pair(root,rows,case,repeat,'pipeline')
-    # Balance order and extend NLO headlines, apparent regressions and noisy cases.
-    followup = []
-    for case in chosen:
-        times = {arm: [json.loads((root/arm/"pipeline"/f"trial-{r:02d}-{case.key}"/"measurement.json").read_text())["task_seconds"] for r in range(3)] for arm in ["main","candidate"]}
-        regression = statistics.mean(times["candidate"])/statistics.mean(times["main"]) > 1.05
-        noisy = any(statistics.stdev(v)/statistics.mean(v)>0.1 for v in times.values())
-        if case.fixture == "nlo-os" or regression or noisy:
-            followup.append(case)
-    for repeat in range(3,6):
-        for case in followup:
-            rows=[]
-            for arm in (["main","candidate"] if repeat%2==0 else ["candidate","main"]):
-                row=task(root,cpus,arm,case,repeat,"pipeline"); rows.append(row)
-                append(root,"progress.jsonl",dict(stage="pipeline",arm=arm,case=case.key,repeat=repeat,seconds=row["task_seconds"],samples=case.samples))
-            compare_pair(root,rows,case,repeat,'pipeline')
-    common.write_json(root / "pipeline-complete.json", dict(conditions=len(chosen), pairs=3*(len(chosen)+len(followup)), extended=[c.key for c in followup]))
-
-
-def main():
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("root", type=Path)
-    p.add_argument("stage", choices=["micro", "pipeline"])
-    a = p.parse_args(); root = a.root.resolve()
-    cpus = json.loads((root / "manifest.json").read_text())["cpus"]
-    try:
-        globals()[a.stage](root, cpus)
-    except Exception:
-        append(root, "failures.jsonl", dict(stage=a.stage, time=time.time(), error=traceback.format_exc()))
-        raise
-
-
-if __name__ == "__main__":
-    main()

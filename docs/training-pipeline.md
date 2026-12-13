@@ -390,8 +390,8 @@ combined with another study's ratio: baselines, integrands and host costs differ
 Process-evaluator transport and process-sampler training are also distinct paths.
 Codec correctness does not establish a particular end-to-end compression speedup.
 
-Use the [consolidated suite](../benchmarks/synthetic/README.md#consolidated-fixed-work-comparison)
-for new measurements; [the baseline](baseline.md) lists what is measured on the
+The consolidated suite that produced these comparisons is removed (git history up
+to `f553f6bd`); [the baseline](baseline.md) lists what is measured on the
 current build and what is carried over from earlier ones. Task
 performance storage and campaign loading have their own
 [dashboard comparisons](../benchmarks/dashboard/README.md); those are request and

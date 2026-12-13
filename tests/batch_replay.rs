@@ -110,7 +110,10 @@ fn options(batch_id: i64) -> ReplayOptions {
 fn assert_build_changed_the_environment(report: &ReplayReport) {
     let trace = &report.float_environment;
     let change = trace.build_change.as_ref().expect("the build sets FTZ/DAZ");
-    assert!(change.enables_flush_to_zero(), "{change}");
+    assert!(
+        change.after.flush_to_zero() && !change.before.flush_to_zero(),
+        "{change}"
+    );
     assert_eq!(trace.before_build, Some(FpControl::IEEE_DEFAULT));
     assert_eq!(trace.after_build, Some(FpControl::IEEE_DEFAULT));
 }

@@ -2022,7 +2022,9 @@ mod tests {
                 },
                 state: json!({}),
             },
-            observable_state: crate::evaluation::AccumulatorState::empty_scalar(),
+            observable_state: crate::evaluation::AccumulatorState::from_config(
+                &crate::AccumulatorConfig::scalar(),
+            ),
             runtime_state: SamplerProgress::default(),
             queue: SamplerQueueCheckpoint {
                 batch_size_current: 128,

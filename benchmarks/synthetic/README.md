@@ -100,13 +100,11 @@ Four single trials, each on its own fresh private deployment via `suite.run_case
   once through the `synthetic_evaluator` process wrapper; `verify` checks that both
   give identical moments;
 - a frozen stream replayed by `fixed_sampler.py` into `fixed_cost_evaluator.py`,
-  with a partial last window and pipeline tracing, checked by the consolidated
-  suite's `validate` (reference sum, feedback accounting, complete trace).
+  with a partial last window and pipeline tracing, checked by
+  `consolidated.validate` (reference sum, feedback accounting, complete trace).
 
 Results go to `suite/` and `consolidated/` in the output directory. The timings only
-tell you the pipeline still works. The 11-core suite and the paired/consolidated
-comparisons below keep their own CPU and fixture requirements; the smoke run
-doesn't stand in for them.
+tell you the pipeline still works.
 
 ## Isolating other costs
 
@@ -139,143 +137,32 @@ accepted samples, queue occupancy and latency distributions alongside throughput
 Fixed CPU placement, warmup, repeated trials and identical sample budgets remain
 necessary; sleep-based results alone cannot establish CPU efficiency.
 
-The consolidated suite below adds per-batch traces through insertion, claim,
-evaluation, submission, feedback and merge, plus controlled stragglers and a slow
-worker. Network fault injection and complete before/after-codec byte accounting
-remain separate work. Host-monotonic trace times can be compared within these
-single-host trials; do not subtract unsynchronized clocks across remote workers.
-
-## Consolidated fixed-work comparison
-
-`consolidated` combines the real-integrand replays, synthetic protocol controls,
-and automatic-selector tests. It runs inference and declared feedback windows
-without sampler adaptation. Native unit cases retain their deterministic sampler;
-real integrands and changing-cost cases use `fixed_sampler.py`, which can repeat
-a frozen stream and restore partial draws without changing point order or weights.
-
-Prepare fixtures with `prepare_consolidated --help`. Supply an existing NLO
-capture, a gg → HHH run card, the `capture_replay` executable and the process SDK's
-Python interpreter. NLO uses `SummedFunctionMap`; the generated libraries must
-already exist. The capture example accepts `--uniform` and `--components` for
-untrained proposals. Prepare from an unrestricted shell or pass 22 physical CPUs
-explicitly. The fixture manifest hashes states, streams and external scripts.
-
-Build each desired revision with identical release/features/compiler settings.
-`freeze_versions ROOT --version NAME REPOSITORY RELEASE_DIRECTORY` copies the
-executable, client, process evaluator, migrations and source archive;
-`RELEASE_DIRECTORY` is the Cargo profile directory holding `gammaboard`, `gb` and
-`examples/synthetic_evaluator` (e.g. `target/release`). Repeat
-`--version` for `main`, `regular` and `automatic` (`regular` is just the name of the
-frozen pre-selector build). It rejects dirty tracked sources
-and executable revision mismatches. Set `GAMMABOARD_GIT_REVISION` to the verified
-source commit when building detached worktrees if their Git metadata is not
-observed by Cargo's build-script cache.
-
-```sh
-python -m benchmarks.synthetic.consolidated OUTPUT --plan-only
-python -m benchmarks.synthetic.consolidated OUTPUT --name comparison --repeats 3
-```
-
-`--group core|regression|selector` and `--filter TEXT` select subsets. `--smoke`
-swaps in six short cases (NLO full, gg → HHH, Symbolica, transition, partial draw,
-binary process evaluator) to try the frozen versions and fixtures before a full
-cohort; it still needs the prepared fixtures. Use a fresh cohort name when inputs
-change. Three repetitions rotate version positions for each case. Forced-policy
-controls use
-`--arms automatic:uniform,automatic:guided,automatic` on a selected subset; the part
-after the colon goes into the cards as `training_scheduling` (`auto`, `uniform` or
-`guided`), and only the `automatic` build takes one.
-`--sample-multiplier N` extends the fixed sample budget for longer controls while
-preserving windows, packet caps, seeds and inputs; give these a separate cohort name.
-
-After a complete cohort, validate and summarize its saved measurements without
-running the workloads again:
-
-```sh
-python -m benchmarks.synthetic.analyze OUTPUT/comparison
-python -m benchmarks.synthetic.report_tables OUTPUT
-```
-
-`analyze --partial` reports incomplete work explicitly; use the default for a final
-comparison. `report_tables` expects the complete primary `comparison` cohort and
-also includes any saved `forced-*` and known longer controls. For a filtered cohort,
-use its own `report.md` and `analysis.json`. The helpers are tracked modules; they
-no longer need scripts copied from an old artifacts directory.
-
-Every trial owns a fresh private instance. Results include task and true training
-window timing, packet traces, policy decisions and worker/process-tree CPU with
-coverage. Partial draws are grouped into complete training windows. Validation
-checks exact counts, component moments, normal/underflow/overflow histogram
-moments, mitigation counters, frozen references and feedback completion. Repeated
-input streams are a protocol fixture, not independent samples for convergence
-studies. Actual adaptive Havana/neural training is outside this suite.
-
-## Earlier full-pipeline matrix
-
-Use the consolidated suite above for new scheduling comparisons. These older
-entry points remain available to reproduce the preceding reports.
-
-```bash
-cargo build --locked --release --workspace --bins --example synthetic_evaluator
-python -m benchmarks.synthetic.suite \
-  --binary target/release/gammaboard \
-  --worker target/release/examples/synthetic_evaluator \
-  --output /absolute/path/to/new-results
-```
-
-`--binary` is the service executable and needs `gb` in the same directory; any
-profile works. The suite uses 11 physical cores: two for database/service work, one
-sampler and 8 evaluators. It runs 52 cases twice, reversing case order for the
-second pass.
-Each trial has a fresh private PostgreSQL instance and records cleanup. `--pilot
---repetitions 1` checks three shorter cases before the full matrix. The default
-port offset is 450; use `--port-offset` if ports 4450/5850 are occupied.
-
-The main matrix crosses 0/100/1000 µs evaluation delay, values/sparse/dense output,
-and inference/training windows of 1000/5000/20000. Additional cases isolate
-subprocess transport, payload entropy, and 10/100 ms sampler updates.
-All evaluator batching is automatic, with explicit memory-conscious caps recorded
-in the report. The synthetic sampler isolates protocol overhead; these are not
-Havana or neural-model training measurements. Raw results, telemetry, source and
-binary hashes, Markdown/HTML summaries and CSV are saved under the output folder.
-
-### Paired main/current measurements
-
-`python -m benchmarks.synthetic.paired --help` runs identical automatic-batching
-cases against two committed builds, alternating branch order on fixed physical
-CPUs. It saves binaries, source archives, migrations, hashes, per-trial load and
-scientific checks. Both branches use a 2-second progress/observable publication
-interval. The extended cases add larger layouts, fixed CPU work, worker-count
-and packet-cap controls, and trace overhead controls.
+## Per-sample cost and pipeline traces
 
 `sample_cost = { slow_fraction = 0.02, slow_seconds = 0.005, seed = 17 }`
 adds a deterministic delay to selected sample coordinates. Unlike batch-level
 `timing` jitter, its total requested work is invariant under packet splitting.
 
 Set `GAMMABOARD_PIPELINE_TRACE_DIR` only for instrumented trials. Per-process
-JSONL files record monotonic host-clock spans and task/batch IDs; `generate` and
+JSONL files record monotonic host-clock spans and task/batch IDs through
+insertion, claim, evaluation, submission, feedback and merge; `generate` and
 `feedback` IDs denote sample offsets. Files flush every 100 ms. The bounded
 writer never waits for disk on a worker thread; dropped events are reported.
-A forcibly killed process can lose its unflushed tail. Compare trace-on/off
-controls and reject incomplete traces before attributing small delays.
+A forcibly killed process can lose its unflushed tail. Host-monotonic trace times
+can be compared within single-host trials; do not subtract unsynchronized clocks
+across remote workers. [`trace_report.py`](trace_report.py) summarises a traced
+trial.
 
-After a paired run, `trace_report OUTPUT` validates instrumented timelines,
-`verify OUTPUT` compares scientific moments and checks cleanup, and `plots OUTPUT`
-creates static training/inference figures (NumPy/Matplotlib required). These are
-modules under `benchmarks.synthetic`.
-
-Every trial also samples its own workers' process-tree CPU use from `/proc`
+Every harness trial also samples its own workers' process-tree CPU use from `/proc`
 (`process-usage.jsonl`, summarised as `process_cpu` in `measurement.json`). Process
 CPU includes work on asynchronous codec threads that the dashboard's compute timer
 may not count.
 
-`report_data OUTPUT` writes paired-only CSV and compact Markdown tables.
-`verify OUTPUT --allow-incomplete` checks finished trials while explicitly reporting
-missing planned runs. Final verification requires the whole planned cohort.
+## Removed studies
 
-The `capture_replay` Rust example captures a pooled Havana stream for an evaluator
-with `real`/`imag` components. `replay_suite --help` describes the fixed-input NLO
-comparison; `--workers`, `--windows`, `--name` and `--trace` select a separate
-cohort. The runner freezes the replay script and checks the input hash. Vector
-output keeps its default two moments; full output keeps four. Shared moments are
-compared across modes and the real sum is checked against the capture.
+The 52-case full-pipeline matrix, the paired main/current runs, the consolidated
+three-version comparison and the captured-NLO replay needed frozen builds and
+fixtures that are not in the repository. Their drivers and reports are removed
+(git history up to `f553f6bd`); [`suite.py`](suite.py),
+[`consolidated.py`](consolidated.py) and [`verify.py`](verify.py) keep only what
+the smoke test runs.

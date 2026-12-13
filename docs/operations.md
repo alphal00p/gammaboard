@@ -59,7 +59,7 @@ worker identity, skip ineligible rows and report individual failures. Stale rows
 cannot modify replacement processes or pending launches. Registration consumes the
 restoration marker. Launch reservations are tracked per worker.
 
-Auto-assignment accounts for pending launches. Assigning a fresh sampler can release
+Assigning a fresh sampler can release
 an expired sampler reservation with no pending launch, including its restoration
 intent. Live workers and queued launches retain their slots.
 

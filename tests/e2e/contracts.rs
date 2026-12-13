@@ -446,7 +446,7 @@ async fn worker_resume_is_durable_backend_neutral_and_consumed_once() -> anyhow:
     let store = gammaboard::PgStore::new(pool.clone());
     let group = serde_json::json!({"count":2,"name_prefix":"resume","max_start_failures":7,"config":{"partition":"gpu","cpus":4,"gres":"gpu:a100:1"}});
     let id = store
-        .reserve_worker_launch_with_args("external", vec![group], json!({"partition":"epyc2"}))
+        .reserve_worker_launch("external", vec![group], json!({"partition":"epyc2"}))
         .await?;
     let config = temp_config(
         r#"
@@ -855,10 +855,31 @@ async fn worker_pool_operations_resolve_children_and_preserve_operator_intent() 
         assert!(members.iter().all(|n| n.pool_run_id == Some(root)));
         nodes::unassign_node(&store, "e1").await?;
         nodes::assign_node(&store, "e2", outside, WorkerRole::Evaluator).await?;
-        let resumed = nodes::auto_assign_run(&store, grandchild, Some(0)).await?;
-        assert_eq!(resumed.run_id, root);
-        assert_eq!(resumed.resumed_nodes, 3);
-        assert!(resumed.sampler_already_assigned);
+        // Starting a descendant addresses the owning pool. Three paused samplers
+        // need three evaluators: two idle workers are not a complete group.
+        let blocked = store.try_start_run(grandchild, None).await?;
+        assert_eq!(blocked["run_id"], root, "{blocked}");
+        assert_eq!(blocked["start"]["state"], "blocked", "{blocked}");
+        assert!(store.list_desired_assignments(None).await?.len() == 1);
+        store
+            .announce_node("spare", "spare", &Default::default())
+            .await?;
+        sqlx::query("UPDATE nodes SET lease_expires_at=now()+interval '5 minutes'")
+            .execute(&harness.pool)
+            .await?;
+        // With a third one the paused members resume and the idle workers join
+        // as evaluators; release those again.
+        let resumed = store.try_start_run(grandchild, None).await?;
+        assert_eq!(resumed["run_id"], root, "{resumed}");
+        assert_eq!(resumed["start"]["state"], "started", "{resumed}");
+        assert_eq!(resumed["start"]["assignments"].as_array().unwrap().len(), 3);
+        for name in ["s1", "s2", "s3"] {
+            assert!(store.get_desired_assignment(name).await?.is_some());
+        }
+        for name in ["e1", "idle", "spare"] {
+            nodes::unassign_node(&store, name).await?;
+        }
+        nodes::stop_node(&store, "spare").await?;
         apply_controller_assignment_plan(&store, ControllerAssignmentPlan::new(root, vec![left]))
             .await?;
         assert!(store.get_desired_assignment("e1").await?.is_none());
@@ -910,7 +931,6 @@ async fn worker_pool_operations_resolve_children_and_preserve_operator_intent() 
         // Explicit removal also releases paused members, not just placements.
         store.clear_desired_assignments_for_run(root).await?;
         assert!(store.get_registered_workers(Some(root)).await?.is_empty());
-        assert_eq!(store.resume_worker_pool(root).await?, 0);
         harness.cleanup().await?;
     }
     Ok(())

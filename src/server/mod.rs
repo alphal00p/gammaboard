@@ -219,43 +219,6 @@ impl ServerConfig {
     pub fn bind_addr(&self) -> SocketAddr {
         SocketAddr::new(self.api_host, self.api_port)
     }
-
-    pub fn security_warnings(&self) -> Vec<String> {
-        let remotely_accessible = !self.api_host.is_loopback();
-        if !remotely_accessible {
-            return Vec::new();
-        }
-
-        let mut warnings = Vec::new();
-        if self.auth.is_none() {
-            warnings.push(
-                "dashboard authentication is disabled on a non-loopback deployment; anyone who can reach the dashboard can perform administrative actions"
-                    .to_string(),
-            );
-        } else if !self.secure_cookie {
-            warnings.push(
-                "dashboard authentication uses a non-secure session cookie on a non-loopback deployment; use HTTPS and set secure_cookie = true to protect the cookie in transit"
-                    .to_string(),
-            );
-        }
-        if let Some(auth) = &self.auth {
-            if auth.session_secret.len() < 32 {
-                warnings.push(
-                    "auth.session_secret is shorter than 32 bytes; use a high-entropy secret kept outside version control"
-                        .to_string(),
-                );
-            }
-            if auth.session_secret.contains("replace-me")
-                || auth.session_secret.contains("placeholder")
-            {
-                warnings.push(
-                    "auth.session_secret appears to be a placeholder; configured authentication can be forged until it is replaced"
-                        .to_string(),
-                );
-            }
-        }
-        warnings
-    }
 }
 
 fn normalize_templates_dir(path: &str) -> anyhow::Result<PathBuf> {
@@ -1651,51 +1614,6 @@ mod tests {
             TemplateKind::Nodes
         );
         assert!(serde_json::from_str::<TemplateKind>(r#""other""#).is_err());
-    }
-
-    #[test]
-    fn security_warnings_keep_passwordless_loopback_deployments_quiet() {
-        let mut config: ServerConfig =
-            toml::from_str(DEFAULT_SERVER_CONFIG_TOML).expect("default server config");
-        config.server_config_path = PathBuf::new();
-        assert!(config.security_warnings().is_empty());
-    }
-
-    #[test]
-    fn security_warnings_report_insecure_remote_deployments() {
-        let mut config: ServerConfig =
-            toml::from_str(DEFAULT_SERVER_CONFIG_TOML).expect("default server config");
-        config.server_config_path = PathBuf::new();
-        config.api_host = "0.0.0.0".parse().unwrap();
-
-        let warnings = config.security_warnings();
-        assert!(
-            warnings
-                .iter()
-                .any(|warning| warning.contains("authentication is disabled"))
-        );
-
-        config.auth = Some(ServerAuthConfig {
-            admin_password_hash: "public-development-placeholder".to_string(),
-            session_secret: "public-development-placeholder".to_string(),
-            session_version: "1".to_string(),
-        });
-        let warnings = config.security_warnings();
-        assert!(
-            warnings
-                .iter()
-                .any(|warning| warning.contains("non-secure session cookie"))
-        );
-        assert!(
-            warnings
-                .iter()
-                .any(|warning| warning.contains("shorter than 32 bytes"))
-        );
-        assert!(
-            warnings
-                .iter()
-                .any(|warning| warning.contains("appears to be a placeholder"))
-        );
     }
 
     #[test]

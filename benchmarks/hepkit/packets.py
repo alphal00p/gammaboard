@@ -3,7 +3,6 @@ import csv
 from datetime import datetime
 import json
 from pathlib import Path
-import statistics
 
 
 def quantile(values,p):
