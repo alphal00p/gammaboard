@@ -461,6 +461,35 @@ external artifacts required by saved stages and backups, even after receiving a
 commit notification. The [recovery contract](execution-model.md#tasks-checkpoints-and-failures)
 defines ordering, replay, notification retries and artifact responsibilities.
 
+## Arithmetic preflight
+
+Before registering, each `gammaboard node run` process checks binary64
+division, square root, multiplication and fused multiply-add. It repeats
+operations that have produced silent errors on a cluster worker. It also
+checks thousands of exact identities against integer calculations. The
+checks use normal operands and assume round-to-nearest arithmetic.
+
+On the first mismatch the process exits before it connects to the database.
+The error identifies the worker, operation, operands and expected and actual
+results as raw bits. The check runs once and adds no work per sample.
+
+If a worker fails this check, exclude the affected placement from new work
+and report it to the cluster operator. Check earlier results separately.
+In a [hybrid Slurm allocation](hybrid-slurm.md) a failed worker can end
+the allocation.
+
+A pass covers only the operations and CPU used during startup. Threads and
+child processes may run on other CPUs later. Vector instructions, GPUs,
+intermittent faults and prior evaluations require separate checks.
+
+The module needs only the Rust standard library. To test a specific allocated
+slot, run the following under the same CPU affinity as the worker.
+
+```sh
+rustc --edition 2024 -O --test src/cli/node/binary64_preflight.rs -o binary64-check
+./binary64-check --exact tests::native_arithmetic_passes --test-threads=1
+```
+
 ## Troubleshooting
 
 | Symptom | Check |
@@ -470,6 +499,7 @@ defines ordering, replay, notification retries and artifact responsibilities.
 | No workers start | Launch-request errors, capacity, and external launcher availability |
 | Run stops progressing | Task errors, worker leases, oldest unfinished batch, and database latency |
 | Worker/task failure | Dashboard Logs, then local worker or Slurm stderr |
+| Worker exits with `binary64 arithmetic preflight failed` | Exclude the affected host and follow the [arithmetic preflight](#arithmetic-preflight) instructions |
 | Growing database | Performance-history volume, payload size, and retention needs |
 
 Use `gb logs --service server`, `gb logs --service db`, or `gb logs --worker NAME`.

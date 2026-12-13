@@ -119,6 +119,9 @@
   is lost by checking the matching final receipt and owned jobs.
 - When a batch fails quickly, another active evaluator gets first chance at
   the retry. This limits repeated failures on a single worker.
+- Workers check binary64 arithmetic before registering. A failing worker
+  exits with the operation and the expected and observed bits. See the
+  [arithmetic preflight](docs/operations.md#arithmetic-preflight) for limits.
 - Performance telemetry is stored as additive series. Each report is one statement
   that adds the change since the worker's previous report to 2-second bins covering
   the task's last five minutes, to all-time bins (at most 600 per role, coarsened by
