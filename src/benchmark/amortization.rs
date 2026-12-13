@@ -139,7 +139,9 @@ pub fn measure(config: Config) -> Result<Value> {
             while let Some((result, seconds)) = pending.remove(&retired) {
                 accumulator.merge(result.accumulator)?;
                 if let Some(values) = result.feedback {
-                    feedback.append(&values)?;
+                    feedback
+                        .append(&values)
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
                 }
                 retired += 1;
                 evaluate_seconds += seconds;

@@ -3,10 +3,10 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::Domain;
 use crate::core::EngineError;
-use crate::evaluation::{Batch, Point};
+use crate::evaluation::Batch;
 use crate::resources::primary_resource_root;
+use gammaboard_process::batch::{BatchCodec, JsonBatch, Weights};
 use serde_json::Value;
 
 /// Shared launch configuration for all process-backed roles.
@@ -39,188 +39,28 @@ pub(crate) fn default_process_args() -> Value {
     Value::Object(serde_json::Map::new())
 }
 
+/// A batch request in the JSON representation.
+#[derive(serde::Serialize)]
+pub(crate) struct BatchParams {
+    pub(crate) nr_samples: usize,
+    #[serde(flatten)]
+    pub(crate) batch: JsonBatch,
+}
+
+/// Decode and validate a worker's JSON batch of `nr_samples` weighted samples.
 pub(crate) fn decode_process_batch(
-    response: &Value,
+    response: Value,
     nr_samples: usize,
-    domain: &Domain,
+    codec: &BatchCodec,
     adapter: &str,
 ) -> Result<Batch, EngineError> {
-    let xs_discrete = response
-        .get("xs_discrete_row_major")
-        .and_then(Value::as_array)
-        .ok_or_else(|| {
-            EngineError::engine(format!(
-                "process {adapter} response missing 'xs_discrete_row_major' array"
-            ))
-        })?;
-    let xs_discrete_offsets = parse_process_offsets(
-        response,
-        "xs_discrete_offsets",
-        nr_samples,
-        domain.fixed_discrete_depth().unwrap_or(0),
-        xs_discrete.len(),
-        adapter,
-    )?;
-    let xs_continuous = response
-        .get("xs_continuous_row_major")
-        .and_then(Value::as_array)
-        .ok_or_else(|| {
-            EngineError::engine(format!(
-                "process {adapter} response missing 'xs_continuous_row_major' array"
-            ))
-        })?;
-    let xs_continuous_offsets = parse_process_offsets(
-        response,
-        "xs_continuous_offsets",
-        nr_samples,
-        domain.fixed_continuous_dims().unwrap_or(0),
-        xs_continuous.len(),
-        adapter,
-    )?;
-    let xs_discrete_row_major = xs_discrete
-        .iter()
-        .enumerate()
-        .map(|(index, value)| {
-            value.as_i64().ok_or_else(|| {
-                EngineError::engine(format!(
-                    "process {adapter} returned non-i64 value at xs_discrete_row_major[{index}]"
-                ))
-            })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let xs_continuous_row_major = xs_continuous
-        .iter()
-        .enumerate()
-        .map(|(index, value)| {
-            let value = value.as_f64().ok_or_else(|| {
-                EngineError::engine(format!(
-                    "process {adapter} returned non-f64 value at xs_continuous_row_major[{index}]"
-                ))
-            })?;
-            if !value.is_finite() {
-                return Err(EngineError::engine(format!(
-                    "process {adapter} returned non-finite value at xs_continuous_row_major[{index}]"
-                )));
-            }
-            Ok(value)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let weights = response
-        .get("weights")
-        .and_then(Value::as_array)
-        .ok_or_else(|| {
-            EngineError::engine(format!(
-                "process {adapter} response missing 'weights' array"
-            ))
-        })?;
-    if weights.len() != nr_samples {
-        return Err(EngineError::engine(format!(
-            "process {adapter} weights size mismatch: expected {} values, got {}",
-            nr_samples,
-            weights.len()
-        )));
-    }
-    let weights = weights
-        .iter()
-        .enumerate()
-        .map(|(index, value)| {
-            let weight = value.as_f64().ok_or_else(|| {
-                EngineError::engine(format!(
-                    "process {adapter} returned non-f64 value at weights[{index}]"
-                ))
-            })?;
-            if !weight.is_finite() || weight <= 0.0 {
-                return Err(EngineError::engine(format!(
-                    "process {adapter} returned non-positive or non-finite value at weights[{index}]"
-                )));
-            }
-            Ok(weight)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-
-    let mut points = Vec::with_capacity(nr_samples);
-    for sample_idx in 0..nr_samples {
-        let discrete_start = xs_discrete_offsets[sample_idx];
-        let discrete_end = xs_discrete_offsets[sample_idx + 1];
-        let continuous_start = xs_continuous_offsets[sample_idx];
-        let continuous_end = xs_continuous_offsets[sample_idx + 1];
-        points.push(Point::new(
-            xs_continuous_row_major[continuous_start..continuous_end].to_vec(),
-            xs_discrete_row_major[discrete_start..discrete_end].to_vec(),
-            weights[sample_idx],
-        ));
-    }
-    Ok(Batch::new(points))
-}
-
-pub(crate) fn expect_process_ack(response: Value, adapter: &str) -> Result<(), String> {
-    if response.get("ok").and_then(Value::as_bool).unwrap_or(false) {
-        return Ok(());
-    }
-    Err(format!(
-        "process {adapter} initialize result missing ok=true"
-    ))
-}
-
-pub(crate) fn parse_process_offsets(
-    response: &Value,
-    field: &str,
-    nr_samples: usize,
-    fixed_width: usize,
-    values_len: usize,
-    adapter: &str,
-) -> Result<Vec<usize>, EngineError> {
-    let Some(raw) = response.get(field) else {
-        let expected_len = nr_samples.saturating_mul(fixed_width);
-        if values_len != expected_len {
-            return Err(EngineError::engine(format!(
-                "process {adapter} response missing '{field}' for ragged output with {values_len} values; fixed-width fallback expected {expected_len}"
-            )));
-        }
-        return Ok((0..=nr_samples).map(|index| index * fixed_width).collect());
-    };
-    let offsets = raw.as_array().ok_or_else(|| {
-        EngineError::engine(format!(
-            "process {adapter} response field '{field}' must be an array"
-        ))
-    })?;
-    if offsets.len() != nr_samples + 1 {
-        return Err(EngineError::engine(format!(
-            "process {adapter} response field '{field}' must contain nr_samples + 1 offsets"
-        )));
-    }
-    let mut parsed = Vec::with_capacity(offsets.len());
-    let mut previous = 0;
-    for (index, value) in offsets.iter().enumerate() {
-        let offset = value.as_u64().ok_or_else(|| {
-            EngineError::engine(format!(
-                "process {adapter} response field '{field}[{index}]' must be a non-negative integer"
-            ))
-        })? as usize;
-        if index == 0 && offset != 0 {
-            return Err(EngineError::engine(format!(
-                "process {adapter} response field '{field}' must start at 0"
-            )));
-        }
-        if offset < previous {
-            return Err(EngineError::engine(format!(
-                "process {adapter} response field '{field}' must be non-decreasing"
-            )));
-        }
-        if offset > values_len {
-            return Err(EngineError::engine(format!(
-                "process {adapter} response field '{field}[{index}]' exceeds row-major value length {values_len}"
-            )));
-        }
-        previous = offset;
-        parsed.push(offset);
-    }
-    if parsed.last().copied() != Some(values_len) {
-        return Err(EngineError::engine(format!(
-            "process {adapter} response field '{field}' must end at row-major value length {values_len}"
-        )));
-    }
-    Ok(parsed)
+    let invalid =
+        |error: String| EngineError::engine(format!("invalid process {adapter} batch: {error}"));
+    let batch: JsonBatch = serde_json::from_value(response).map_err(|e| invalid(e.to_string()))?;
+    let batch = codec
+        .decode_json(nr_samples, batch, Weights::Sampling)
+        .map_err(|e| invalid(e.into()))?;
+    Ok(Batch::from(&batch))
 }
 
 pub(crate) fn build_process_worker_command(

@@ -11,15 +11,49 @@ use crate::{ensure, Domain, Error, Result};
 pub const EVALUATION_PROTOCOL: &str = "gammaboard-evaluation-v4";
 
 /// How GammaBoard forms a scalar training value from an evaluator's components.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScalarProjection {
+    #[default]
     Real,
     Imag,
     Abs,
     AbsSq,
     /// A named real component.
     Component(String),
+}
+
+impl ScalarProjection {
+    /// Projection of a complex value; a named component is supplied by the
+    /// evaluator instead.
+    pub fn project(&self, re: f64, im: f64) -> Option<f64> {
+        match self {
+            Self::Real => Some(re),
+            Self::Imag => Some(im),
+            Self::Abs => Some(re.hypot(im)),
+            Self::AbsSq => Some(re * re + im * im),
+            Self::Component(_) => None,
+        }
+    }
+
+    /// The projection's name as it appears in configuration, or the component.
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Real => "real",
+            Self::Imag => "imag",
+            Self::Abs => "abs",
+            Self::AbsSq => "abs_sq",
+            Self::Component(name) => name,
+        }
+    }
+
+    /// The component carrying the training value, beyond `real` and `imag`.
+    pub fn component(&self) -> Option<&str> {
+        match self {
+            Self::Component(name) => Some(name),
+            _ => None,
+        }
+    }
 }
 
 /// The channels an evaluator can provide.
@@ -56,6 +90,25 @@ impl EvaluatorDescriptor {
             diagnostics: false,
             scalar_projection: None,
             observable_schema: None,
+        }
+    }
+
+    /// A `real`/`imag` descriptor with a training projection.
+    pub fn complex(domain: Domain, projection: ScalarProjection) -> Self {
+        Self {
+            scalar_projection: Some(projection),
+            ..Self::values(domain, ["real", "imag"])
+        }
+    }
+
+    /// A request for `components`; with `observables`, also every other
+    /// channel this evaluator provides.
+    pub fn request(&self, components: Vec<String>, observables: bool) -> EvaluationRequest {
+        EvaluationRequest {
+            components,
+            observables,
+            details: observables && self.details,
+            diagnostics: observables && self.diagnostics,
         }
     }
 
@@ -122,7 +175,9 @@ impl EvaluationRequest {
                     .components
                     .iter()
                     .all(|name| descriptor.components.contains(name)),
-            "unsupported evaluation components"
+            "unsupported evaluation components: requested {:?}, the evaluator provides {:?}",
+            self.components,
+            descriptor.components
         );
         for (name, requested, available) in [
             ("observables", self.observables, descriptor.observables),
@@ -223,7 +278,30 @@ impl SampleDiagnostics {
         )
     }
 
-    fn validate(&self) -> Result<()> {
+    /// The inverse of [`SampleDiagnostics::fields`].
+    pub fn from_fields(counts: [i64; 9], times: [f64; 5], optional: [Option<f64>; 2]) -> Self {
+        Self {
+            count_total: counts[0],
+            count_double_precision: counts[1],
+            count_quad_precision: counts[2],
+            count_arb_precision: counts[3],
+            count_nan: counts[4],
+            count_nan_or_unstable: counts[5],
+            count_loop_momenta_escalated: counts[6],
+            total_generated_events: counts[7],
+            total_accepted_events: counts[8],
+            total_eval_time_ms: times[0],
+            total_integrand_eval_time_ms: times[1],
+            total_evaluator_eval_time_ms: times[2],
+            total_parameterization_time_ms: times[3],
+            total_event_processing_time_ms: times[4],
+            total_canonical_sampling_preparation_time_ms: optional[0],
+            total_canonical_physical_preparation_time_ms: optional[1],
+        }
+    }
+
+    /// One sample, nonnegative counters, finite nonnegative timings.
+    pub fn validate(&self) -> Result<()> {
         let (counts, times, optional) = self.fields();
         ensure!(
             self.count_total == 1,
@@ -366,7 +444,12 @@ impl EvaluationEncoder {
             );
         }
         let mut out = Vec::with_capacity(batch.values.len() * 8);
-        for index in 0..nr_samples {
+        let channels = observables.is_some() || request.details || request.diagnostics;
+        if !channels {
+            // Values only: the block is the matrix itself.
+            crate::batch::extend_f64(&mut out, &batch.values);
+        }
+        for index in 0..if channels { nr_samples } else { 0 } {
             crate::batch::extend_f64(&mut out, &batch.values[index * width..(index + 1) * width]);
             if let Some(observables) = observables {
                 let (tag, payload) = match observables {
@@ -410,6 +493,171 @@ fn optional_f64(out: &mut Vec<u8>, value: Option<f64>) {
     out.push(u8::from(value.is_some()));
     if let Some(value) = value {
         out.extend(value.to_le_bytes());
+    }
+}
+
+/// Observable payload tag: one JSON snapshot bundle.
+pub const OBSERVABLE_SNAPSHOT: u8 = 0;
+/// Observable payload tag: one `ObservableSample::to_bytes()` contribution.
+pub const OBSERVABLE_SAMPLE: u8 = 1;
+
+/// One decoded response row. The observable payload borrows the binary block.
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResponseRow<'a> {
+    pub values: Vec<f64>,
+    /// Payload tag and bytes, when observables were requested.
+    pub observable: Option<(u8, &'a [u8])>,
+    pub details: Option<SampleDetails>,
+    pub diagnostics: Option<SampleDiagnostics>,
+}
+
+/// Decodes the binary block of an `evaluate` response row by row. Yields
+/// `nr_samples` rows, then an error if bytes remain.
+pub struct ResponseRows<'a> {
+    input: &'a [u8],
+    remaining: usize,
+    request: &'a EvaluationRequest,
+}
+
+impl<'a> ResponseRows<'a> {
+    pub fn new(binary: &'a [u8], nr_samples: usize, request: &'a EvaluationRequest) -> Self {
+        Self {
+            input: binary,
+            remaining: nr_samples,
+            request,
+        }
+    }
+
+    #[inline]
+    fn word<const N: usize>(&mut self) -> Result<[u8; N]> {
+        let (word, rest) = self
+            .input
+            .split_first_chunk::<N>()
+            .ok_or_else(|| Error::msg("truncated evaluation binary data"))?;
+        self.input = rest;
+        Ok(*word)
+    }
+
+    #[inline]
+    fn float(&mut self) -> Result<f64> {
+        let value = f64::from_le_bytes(self.word()?);
+        ensure!(value.is_finite(), "non-finite evaluation binary value");
+        Ok(value)
+    }
+
+    #[inline]
+    fn optional_float(&mut self) -> Result<Option<f64>> {
+        match self.word::<1>()?[0] {
+            0 => Ok(None),
+            1 => self.float().map(Some),
+            _ => Err(Error::msg("invalid optional value tag")),
+        }
+    }
+
+    #[inline]
+    fn counter(&mut self) -> Result<i64> {
+        let value = i64::from_le_bytes(self.word()?);
+        ensure!(value >= 0, "negative diagnostic counter");
+        Ok(value)
+    }
+
+    /// The requested components of the next row. This and the three readers
+    /// below read one row in wire order; [`Iterator::next`] composes them. A
+    /// host that fills its own sample type calls them directly, so a row's
+    /// optional channels are written in place rather than moved through
+    /// [`ResponseRow`]: call only the readers the request selects, then
+    /// [`finish`](Self::finish) after the last row.
+    #[inline]
+    pub fn read_values(&mut self) -> Result<Vec<f64>> {
+        let mut values = Vec::with_capacity(self.request.components.len());
+        for _ in 0..self.request.components.len() {
+            values.push(self.float()?);
+        }
+        Ok(values)
+    }
+
+    /// The observable frame of the row: its tag and borrowed payload.
+    #[inline]
+    pub fn read_observable(&mut self) -> Result<(u8, &'a [u8])> {
+        let tag = self.word::<1>()?[0];
+        let size = u32::from_le_bytes(self.word()?) as usize;
+        let (payload, rest) = self
+            .input
+            .split_at_checked(size)
+            .ok_or_else(|| Error::msg("truncated observable frame"))?;
+        self.input = rest;
+        Ok((tag, payload))
+    }
+
+    #[inline]
+    pub fn read_details(&mut self) -> Result<SampleDetails> {
+        Ok(SampleDetails {
+            integrand_value_re: self.float()?,
+            integrand_value_im: self.float()?,
+            parameterization_jacobian: self.optional_float()?,
+        })
+    }
+
+    #[inline]
+    pub fn read_diagnostics(&mut self) -> Result<SampleDiagnostics> {
+        let mut counts = [0; 9];
+        for count in &mut counts {
+            *count = self.counter()?;
+        }
+        let mut times = [0.0; 5];
+        for time in &mut times {
+            *time = self.float()?;
+        }
+        let optional = [self.optional_float()?, self.optional_float()?];
+        let diagnostics = SampleDiagnostics::from_fields(counts, times, optional);
+        diagnostics.validate()?;
+        Ok(diagnostics)
+    }
+
+    /// Fails if bytes remain after the last row.
+    pub fn finish(self) -> Result<()> {
+        ensure!(self.input.is_empty(), "trailing evaluation binary data");
+        Ok(())
+    }
+
+    fn row(&mut self) -> Result<ResponseRow<'a>> {
+        Ok(ResponseRow {
+            values: self.read_values()?,
+            observable: match self.request.observables {
+                true => Some(self.read_observable()?),
+                false => None,
+            },
+            details: match self.request.details {
+                true => Some(self.read_details()?),
+                false => None,
+            },
+            diagnostics: match self.request.diagnostics {
+                true => Some(self.read_diagnostics()?),
+                false => None,
+            },
+        })
+    }
+}
+
+impl<'a> Iterator for ResponseRows<'a> {
+    type Item = Result<ResponseRow<'a>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 {
+            if self.input.is_empty() {
+                return None;
+            }
+            self.input = &[];
+            return Some(Err(Error::msg("trailing evaluation binary data")));
+        }
+        self.remaining -= 1;
+        let row = self.row();
+        if row.is_err() {
+            self.remaining = 0;
+            self.input = &[];
+        }
+        Some(row)
     }
 }
 

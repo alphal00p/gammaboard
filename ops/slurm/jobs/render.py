@@ -79,8 +79,10 @@ if family == "gammaboard":
     (build / "provider-smoke.def").write_text(expand(
         (recipe / "jobs/provider-smoke.def").read_text(),
         {
+            "BUILDER_IMAGE": prepared["builder"]["path"],
             "RUNTIME_IMAGE": prepared["runtime"]["path"],
-            "PROVIDER_SDK": json.dumps(str(source / "process_api/python/src")),
+            # The Python SDK and the Rust SDK it compiles.
+            "PROVIDER_SDK": json.dumps(str(source / "process_api")),
             "PROVIDER_DEMO": json.dumps(str(source / "process_api/examples/python_sampler/src/demo_sampler.py")),
             "PROVIDER_RUNNER": json.dumps(str(recipe / "jobs/provider-smoke.py")),
         },

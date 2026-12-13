@@ -3616,10 +3616,7 @@ async fn claim_reconciliation_preserves_slow_work_and_releases_only_untracked_cl
 struct CountingEvaluator(std::sync::Arc<std::sync::atomic::AtomicUsize>);
 impl gammaboard::evaluation::Evaluator for CountingEvaluator {
     fn descriptor(&self) -> gammaboard::EvaluatorDescriptor {
-        gammaboard::EvaluatorDescriptor::values(
-            gammaboard::Domain::continuous(1),
-            vec!["value".into()],
-        )
+        gammaboard::EvaluatorDescriptor::values(gammaboard::Domain::continuous(1), ["value"])
     }
     fn evaluate(
         &mut self,

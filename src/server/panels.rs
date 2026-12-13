@@ -51,8 +51,6 @@ pub struct PanelSpec {
     pub width: PanelWidth,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state: Option<PanelStateSpec>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub actions: Vec<PanelActionSpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -72,26 +70,11 @@ pub struct PanelStateOption {
     pub label: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PanelActionSpec {
-    pub action_id: String,
-    pub label: String,
-    pub kind: PanelActionKind,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PanelActionKind {
-    Invoke,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PanelRequest {
     pub cursor: Option<String>,
     #[serde(default = "default_panel_state")]
     pub panel_state: JsonValue,
-    #[serde(default)]
-    pub panel_actions: Vec<PanelActionInvocation>,
 }
 
 fn default_panel_state() -> JsonValue {
@@ -100,14 +83,6 @@ fn default_panel_state() -> JsonValue {
 
 fn default_panel_width() -> PanelWidth {
     PanelWidth::Half
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PanelActionInvocation {
-    pub panel_id: String,
-    pub action_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub payload: Option<JsonValue>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -366,7 +341,6 @@ pub(crate) fn panel_spec(
         history,
         width: PanelWidth::Half,
         state: None,
-        actions: Vec::new(),
     }
 }
 

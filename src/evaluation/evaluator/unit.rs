@@ -236,9 +236,9 @@ impl UnitEvaluatorParams {
 
 fn descriptor(domain: Domain, observables: bool) -> crate::EvaluatorDescriptor {
     let components = if observables {
-        vec!["value".into(), "real".into(), "imag".into()]
+        vec!["value", "real", "imag"]
     } else {
-        vec!["value".into()]
+        vec!["value"]
     };
     let mut descriptor = crate::EvaluatorDescriptor::values(domain, components);
     descriptor.observables = observables;
@@ -281,7 +281,9 @@ impl Evaluator for UnitEvaluator {
         request: &crate::EvaluationRequest,
         emit: &mut dyn FnMut(crate::SampleOutput) -> Result<(), EngineError>,
     ) -> Result<(), EngineError> {
-        request.validate(&self.descriptor())?;
+        request
+            .validate(&self.descriptor())
+            .map_err(EngineError::invalid_input)?;
         #[cfg(feature = "symbolica")]
         if request.observables && self.observable_runtime.is_none() {
             self.observable_runtime =
@@ -464,7 +466,7 @@ mod tests {
                 ..Default::default()
             };
             let mut evaluator = UnitEvaluator::from_params(config.clone()).unwrap();
-            let values = crate::EvaluationRequest::values(vec!["value".into()]);
+            let values = crate::EvaluationRequest::values(["value"]);
             evaluator
                 .evaluate(&batch, &values, &mut |sample| {
                     assert!(sample.observables.is_none());
@@ -476,10 +478,11 @@ mod tests {
                 "values-only must not construct histograms"
             );
             assert_eq!(evaluator.observable_samples, 0);
-            let request = evaluator
-                .descriptor()
-                .plan(&AccumulatorConfig::Gammaloop)
-                .unwrap();
+            let request = crate::evaluation::contract::plan(
+                &evaluator.descriptor(),
+                &AccumulatorConfig::Gammaloop,
+            )
+            .unwrap();
             let mut all = Vec::new();
             evaluator
                 .evaluate(&batch, &request, &mut |sample| {

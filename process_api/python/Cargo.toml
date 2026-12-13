@@ -1,0 +1,24 @@
+[package]
+name = "gammaboard-process-python"
+version = "0.3.0"
+edition = "2021"
+license = "MIT"
+description = "Native half of the GammaBoard Python process SDK: the Rust SDK's codecs and validation"
+repository = "https://github.com/alphal00p/gammaboard"
+publish = false
+
+# Built by maturin as `gammaboard_process._native`; a workspace of its own so
+# that the service build never needs a Python toolchain.
+[workspace]
+
+[lib]
+name = "_native"
+path = "native/lib.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+gammaboard-process = { path = "../rust" }
+# One wheel serves every supported interpreter (requires-python >= 3.11).
+pyo3 = { version = "0.25", features = ["abi3-py311"] }
+serde = "1"
+serde_json = { version = "1", features = ["float_roundtrip"] }

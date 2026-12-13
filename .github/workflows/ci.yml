@@ -37,6 +37,11 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
+      - name: Lint the Python bindings of the process SDK
+        # A workspace of its own, so the service build needs no Python toolchain.
+        run: |
+          cargo fmt --manifest-path process_api/python/Cargo.toml --check
+          cargo clippy --locked --manifest-path process_api/python/Cargo.toml --all-targets -- -D warnings
       # The gammaloop and minimal feature sets are linted in the rust-features job.
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Check that the default build and the client stay free of optional backends
@@ -81,7 +86,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-      - run: python -m pip install ./process_api/python
+      # Editable, so the compiled module is also found by the workers that
+      # import the SDK from process_api/python/src.
+      - run: python -m pip install -e ./process_api/python
       - name: Run backend workflows and seeded recovery invariants
         env:
           GAMMABOARD_TEST_PROFILE: dev
@@ -174,18 +181,26 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # The process SDK compiles the Rust SDK into gammaboard_process._native.
+      - uses: ./.github/actions/rust-toolchain
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: process_api/python
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
           cache: pip
       - run: python -m pip install --upgrade build pytest 'tomli>=2.4,<3'
-      - run: python -m build process_api/python
+      - run: python -m build --wheel process_api/python
       - name: Install process wheel into a clean environment
         run: |
           python -m venv /tmp/gammaboard-process-wheel
           /tmp/gammaboard-process-wheel/bin/pip install process_api/python/dist/*.whl
+          cd /tmp
           /tmp/gammaboard-process-wheel/bin/python -c 'from gammaboard_process import Batch, Domain, Feedback, GenerationStatus, EvaluationBatch; from gammaboard_process.protocol import PROTOCOL; assert PROTOCOL == "gammaboard-jsonrpc-v10"'
-      - run: python -m pip install process_api/python/dist/*.whl
+      # The tests and the checkers import the SDK from the source tree; the
+      # editable install puts the compiled module there.
+      - run: python -m pip install -e process_api/python
       - run: python -m pip check
       - run: python -m pytest -q process_api/python/tests
       - name: Test repository startup wrapper
@@ -208,6 +223,47 @@ jobs:
               with open(path, "rb") as handle:
                   tomli.load(handle)
           PY
+
+  python-wheels:
+    # One abi3 wheel per platform serves every supported Python (>= 3.11).
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64 }
+          - { os: ubuntu-24.04-arm, target: aarch64 }
+          - { os: macos-latest, target: aarch64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read the pinned Rust release
+        id: rust
+        shell: bash
+        run: echo "version=$(tr -d '[:space:]' < .rust-version)" >> "$GITHUB_OUTPUT"
+      - uses: PyO3/maturin-action@v1
+        with:
+          working-directory: process_api/python
+          command: build
+          args: --release --locked --out dist
+          target: ${{ matrix.target }}
+          manylinux: auto
+          rust-toolchain: ${{ steps.rust.outputs.version }}
+      - uses: astral-sh/setup-uv@v5
+      - name: Test the wheel on the oldest and newest supported Python
+        shell: bash
+        run: |
+          for version in 3.11 3.13; do
+            uv venv --python "$version" "$RUNNER_TEMP/wheel-$version"
+            uv pip install --python "$RUNNER_TEMP/wheel-$version" pytest process_api/python/dist/*.whl
+            # Outside the checkout, so the installed wheel is what gets imported.
+            cp process_api/python/tests/test_native.py "$RUNNER_TEMP/test_native_$version.py"
+            (cd "$RUNNER_TEMP" && "wheel-$version/bin/python" -m pytest -q "test_native_$version.py")
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gammaboard-process-wheel-${{ matrix.os }}
+          path: process_api/python/dist/*.whl
+          if-no-files-found: error
 
   ubelix:
     # setup-python has the minimum supported Python 3.11.8 on 24.04, not 26.04.

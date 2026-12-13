@@ -1,6 +1,8 @@
+# The codecs and validation are the Rust SDK (../rust), compiled by maturin into
+# gammaboard_process._native. Installing from source needs a Rust toolchain.
 [build-system]
-requires = ["setuptools>=68", "wheel"]
-build-backend = "setuptools.build_meta"
+requires = ["maturin>=1.7,<2"]
+build-backend = "maturin"
 
 [project]
 name = "gammaboard-process"
@@ -12,7 +14,9 @@ license = "MIT"
 authors = [{ name = "alphaLoop" }]
 classifiers = [
   "Development Status :: 3 - Alpha",
-  "Operating System :: OS Independent",
+  "Operating System :: POSIX :: Linux",
+  "Operating System :: MacOS",
+  "Programming Language :: Rust",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
@@ -27,5 +31,7 @@ Repository = "https://github.com/alphal00p/gammaboard"
 Documentation = "https://github.com/alphal00p/gammaboard/tree/main/process_api"
 Issues = "https://github.com/alphal00p/gammaboard/issues"
 
-[tool.setuptools.packages.find]
-where = ["src"]
+[tool.maturin]
+python-source = "src"
+module-name = "gammaboard_process._native"
+features = ["pyo3/extension-module"]

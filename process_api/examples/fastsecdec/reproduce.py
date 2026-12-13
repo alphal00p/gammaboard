@@ -143,9 +143,10 @@ allow_loopback_origins = true
     # Source hashes remain authoritative even before a paper release is committed.
     relevant = [ROOT/'Cargo.toml', ROOT/'Cargo.lock', ROOT/'build.rs']
     for folder in ['src','crates/gb/src','migrations','resources/templates','process_api/python/src',
-                   'process_api/rust/src','process_api/examples/rust_gammaloop/src','process_api/examples/fastsecdec/src']:
-        relevant.extend(p for p in (ROOT/folder).rglob('*') if p.is_file() and '__pycache__' not in p.parts)
-    relevant.extend([PACKAGE/'Cargo.toml', PACKAGE/'Cargo.lock', PACKAGE/'reproduce.py', PACKAGE/'run.toml.in',
+                   'process_api/python/native','process_api/rust/src','process_api/examples/rust_gammaloop/src','process_api/examples/fastsecdec/src']:
+        relevant.extend(p for p in (ROOT/folder).rglob('*') if p.is_file() and '__pycache__' not in p.parts and p.suffix != '.so')
+    relevant.extend([ROOT/'process_api/python/Cargo.toml', ROOT/'process_api/python/Cargo.lock',
+                     PACKAGE/'Cargo.toml', PACKAGE/'Cargo.lock', PACKAGE/'reproduce.py', PACKAGE/'run.toml.in',
                      ROOT/'process_api/check_evaluator.py', ROOT/'process_api/check_common.py'])
     manifest['source_sha256'] = {str(p.relative_to(ROOT)): digest(p) for p in sorted(set(relevant))}
     write_json(out/'provenance.json', manifest)

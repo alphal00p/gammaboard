@@ -1090,7 +1090,7 @@ async fn later_results_decode_before_a_hole_but_do_not_advance_the_cursor() {
         task_id: 1,
         batch_size: 1,
         requires_training_values: true,
-        feedback: Some(crate::sampling::Feedback::new(vec![id as f64])),
+        feedback: Some(crate::sampling::Feedback::from(vec![id as f64])),
         accumulator: AccumulatorPayload::Decoded(Box::new(crate::AccumulatorState::Empty(
             Default::default(),
         ))),

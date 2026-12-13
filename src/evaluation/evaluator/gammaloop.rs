@@ -96,7 +96,9 @@ impl Evaluator for GammaLoopEvaluator {
         request: &crate::EvaluationRequest,
         emit: &mut dyn FnMut(crate::SampleOutput) -> Result<(), EngineError>,
     ) -> Result<(), EngineError> {
-        request.validate(&self.descriptor)?;
+        request
+            .validate(&self.descriptor)
+            .map_err(EngineError::invalid_input)?;
         let points = batch.points().iter().map(|point| Row {
             discrete: &point.discrete,
             continuous: &point.continuous,
@@ -117,8 +119,7 @@ impl Evaluator for GammaLoopEvaluator {
                     });
                 }
                 if request.diagnostics {
-                    sample.diagnostics =
-                        Some(gammaboard_gammaloop::diagnostics(point.result).into());
+                    sample.diagnostics = Some(gammaboard_gammaloop::diagnostics(point.result));
                 }
                 if let Some((definition, contribution)) = point.observable {
                     sample.observable_sample =

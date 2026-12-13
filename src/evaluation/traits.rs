@@ -70,7 +70,7 @@ impl EvalBatchOptions<'_> {
     ) -> Result<Option<crate::sampling::Feedback>, EngineError> {
         unmasked_values
             .map(|values| {
-                let mut feedback = crate::sampling::Feedback::new(values);
+                let mut feedback = crate::sampling::Feedback::from(values);
                 if let Some((plan, labels)) = self.stratification {
                     if width == 0
                         || raw.len() != labels.len() * width
@@ -89,7 +89,7 @@ impl EvalBatchOptions<'_> {
                             .collect::<Result<_, _>>()?,
                     });
                 }
-                feedback.validate()?;
+                feedback.validate().map_err(EngineError::eval)?;
                 Ok(feedback)
             })
             .transpose()

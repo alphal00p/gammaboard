@@ -253,7 +253,7 @@ impl GenerationBuffer {
                 "training result crosses a generation boundary",
             ));
         }
-        group.feedback.append(values)?;
+        group.feedback.append(values).map_err(EngineError::eval)?;
         if group.feedback.len() == group.samples {
             let feedback = self.training_groups.pop_front().unwrap().feedback;
             if self.training_groups.is_empty() {

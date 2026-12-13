@@ -36,4 +36,6 @@ CARGO_TARGET_DIR="$package/target/service" CARGO_BUILD_BUILD_DIR="$package/targe
   cargo build --manifest-path "$root/Cargo.toml" --locked --release --workspace --bins --no-default-features
 if [[ ! -x "$package/.venv/bin/python" ]]; then python3 -m venv "$package/.venv"; fi
 "$package/.venv/bin/python" -m pip install --disable-pip-version-check -r "$package/requirements.txt"
+# The checker imports the Python SDK from this checkout; -e builds its Rust module there.
+"$package/.venv/bin/python" -m pip install --disable-pip-version-check -e "$root/process_api/python"
 exec "$package/.venv/bin/python" "$package/reproduce.py" --output "$output" "${forward[@]}"

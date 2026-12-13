@@ -247,12 +247,12 @@ export const fetchRunTasks = async (runId, signal) => {
 
 export const fetchRunTaskPanels = async (
   runId, taskId,
-  { limit = 256, cursor = null, panelState = {}, panelActions = [], section, phase, revision } = {}, signal,
+  { limit = 256, cursor = null, panelState = {}, section, phase, revision } = {}, signal,
 ) => {
   const path = `/runs/${runId}/tasks/${taskId}/output`;
-  const payload = { limit, cursor, section, phase, panel_state: panelState, panel_actions: panelActions, revision };
+  const payload = { limit, cursor, section, phase, panel_state: panelState, revision };
   const read = (requestSignal) => apiPost(path, payload, "Failed to fetch task panels", requestSignal);
-  return panelActions.length ? read(signal) : requestResource(`POST:${path}:${JSON.stringify(payload)}`, read, signal);
+  return requestResource(`POST:${path}:${JSON.stringify(payload)}`, read, signal);
 };
 
 export const fetchTemplateList = async (kind, signal) => {

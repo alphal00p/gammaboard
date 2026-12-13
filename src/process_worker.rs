@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, ErrorKind, Read, Write};
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
 use std::process::{Child, ChildStdin, ChildStdout};
@@ -8,11 +8,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-pub(crate) use gammaboard_process::wire::PROTOCOL as PROCESS_PROTOCOL;
-use gammaboard_process::wire::{
-    JSON_RPC_VERSION, LOG_SENTINEL as WORKER_LOG_SENTINEL, MAX_BINARY_FRAME_BYTES,
-    MAX_HEADER_LINE_BYTES as MAX_FRAME_HEADER_LINE_BYTES, MAX_JSON_FRAME_BYTES,
-};
+use gammaboard_process::client::{self, Reply};
+use gammaboard_process::wire::LOG_SENTINEL as WORKER_LOG_SENTINEL;
 const MAX_STDOUT_LOG_BYTES_BEFORE_FRAME: usize = 64 * 1024;
 const MAX_STDERR_TAIL_LINES: usize = 40;
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
@@ -110,7 +107,11 @@ impl ProcessWorker {
         }
     }
 
-    pub(crate) fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
+    pub(crate) fn request(
+        &mut self,
+        method: &str,
+        params: impl serde::Serialize,
+    ) -> Result<Value, String> {
         let (result, _binary) = self.request_with_binary(method, params, &[])?;
         Ok(result)
     }
@@ -120,7 +121,7 @@ impl ProcessWorker {
     pub(crate) fn request_with_binary(
         &mut self,
         method: &str,
-        params: Value,
+        params: impl serde::Serialize,
         binary: &[u8],
     ) -> Result<(Value, Vec<u8>), String> {
         self.request_typed_with_binary(method, params, binary)
@@ -131,7 +132,7 @@ impl ProcessWorker {
     pub(crate) fn request_typed_with_binary<T: serde::de::DeserializeOwned>(
         &mut self,
         method: &str,
-        params: Value,
+        params: impl serde::Serialize,
         binary: &[u8],
     ) -> Result<(T, Vec<u8>), String> {
         let _activity = crate::runners::activity::PhaseGuard::enter(
@@ -144,12 +145,8 @@ impl ProcessWorker {
         );
         let outcome = (|| {
             let id = self.allocate_request_id();
-            let request = serde_json::json!({
-                "jsonrpc": JSON_RPC_VERSION,
-                "id": id,
-                "method": method,
-                "params": params,
-            });
+            let request = client::request(id, method, &params)
+                .map_err(|error| format!("failed to serialize {} request: {error}", self.label))?;
             self.write_frame(&request, binary)?;
             let deadline = Instant::now() + self.request_timeout;
             self.read_response(id, deadline)
@@ -163,15 +160,13 @@ impl ProcessWorker {
         })
     }
 
-    fn write_frame(&mut self, value: &Value, binary: &[u8]) -> Result<(), String> {
-        let label = self.label.clone();
+    fn write_frame(&mut self, payload: &[u8], binary: &[u8]) -> Result<(), String> {
+        let label = &self.label;
         let stdin = self
             .stdin
             .as_mut()
             .ok_or_else(|| format!("{label} worker stdin is closed"))?;
-        let payload = serde_json::to_vec(value)
-            .map_err(|error| format!("failed to serialize {label} request: {error}"))?;
-        gammaboard_process::wire::write_frame(stdin, &payload, binary)
+        gammaboard_process::wire::write_frame(stdin, payload, binary)
             .map_err(|error| format!("failed writing {label} request frame: {error}"))
     }
 
@@ -181,235 +176,66 @@ impl ProcessWorker {
         deadline: Instant,
     ) -> Result<(T, Vec<u8>), String> {
         loop {
-            let Some((content_len, binary_len)) = self.read_frame_header(deadline)? else {
-                return Err(self.worker_terminated_message(&format!(
-                    "{} worker terminated before responding",
-                    self.label
-                )));
-            };
-            let payload = self.read_frame_bytes(content_len, "frame payload", deadline)?;
-            let binary = self.read_frame_bytes(binary_len, "binary payload", deadline)?;
-            let raw: std::collections::BTreeMap<String, &serde_json::value::RawValue> =
-                serde_json::from_slice(&payload).map_err(|error| {
-                    format!(
-                        "failed to parse {} response frame as JSON: {error}; payload='{}'",
-                        self.label,
-                        bounded_diagnostic(&String::from_utf8_lossy(&payload), 1024)
-                    )
-                })?;
-            // Only the small envelope/progress fields need dynamic JSON. RawValue
-            // borrows the result bytes, preserving null vs absent and RPC checks.
-            let mut header = serde_json::Map::new();
-            for key in ["jsonrpc", "id", "method", "params"] {
-                if let Some(value) = raw.get(key) {
-                    header.insert(
-                        key.into(),
-                        serde_json::from_str(value.get())
-                            .map_err(|e| format!("invalid response {key}: {e}"))?,
-                    );
+            let (payload, binary) = self.read_frame(deadline)?;
+            let reply = client::parse_reply(&payload, expected_id).map_err(|error| {
+                format!(
+                    "failed to parse {} response frame: {error}; payload='{}'",
+                    self.label,
+                    bounded_diagnostic(&String::from_utf8_lossy(&payload), 1024)
+                )
+            })?;
+            match reply {
+                Reply::Progress(phase) => {
+                    crate::runners::activity::report_progress(self.activity.as_ref(), &phase)?;
+                }
+                Reply::Error(message) => return Err(message),
+                Reply::Result(result) => {
+                    let result = serde_json::from_str(result.get())
+                        .map_err(|e| format!("failed to decode {} result: {e}", self.label))?;
+                    return Ok((result, binary));
                 }
             }
-            for key in ["result", "error"] {
-                if raw.contains_key(key) {
-                    header.insert(key.into(), Value::Null);
-                }
-            }
-            let response = Value::Object(header);
-            if response.get("id").is_none()
-                && response.get("method").and_then(Value::as_str) == Some("progress")
-            {
-                let phase = response["params"]["activity"]
-                    .as_str()
-                    .ok_or("progress notification requires params.activity")?;
-                crate::runners::activity::report_progress(self.activity.as_ref(), phase)?;
-                continue;
-            }
-            validate_response_envelope(&self.label, &response, expected_id)?;
-            if let Some(error) = raw.get("error") {
-                return Err(format_json_rpc_error(
-                    &serde_json::from_str(error.get())
-                        .map_err(|e| format!("invalid error response: {e}"))?,
-                ));
-            }
-            let result = serde_json::from_str(raw["result"].get())
-                .map_err(|e| format!("failed to decode {} result: {e}", self.label))?;
-            return Ok((result, binary));
         }
     }
 
-    /// Reads a frame header block, returning `(content_length, binary_length)`.
-    /// `Binary-Length` is optional (absent means 0).
-    fn read_frame_header(&mut self, deadline: Instant) -> Result<Option<(usize, usize)>, String> {
-        loop {
-            let Some(line) = self.read_header_line("frame header", deadline)? else {
-                return Ok(None);
-            };
-            let trimmed = line.trim_end_matches(['\r', '\n']);
-            if trimmed.is_empty() {
-                continue;
-            }
-            let Some((name, value)) = trimmed.split_once(':') else {
-                self.log_stdout_text(trimmed)?;
-                continue;
-            };
-            if !name.eq_ignore_ascii_case("Content-Length") {
-                self.log_stdout_text(trimmed)?;
-                continue;
-            }
-            let content_len = self.parse_header_len("Content-Length", value)?;
-            let mut binary_len = 0usize;
-            loop {
-                let Some(header_line) =
-                    self.read_header_line("frame header continuation", deadline)?
-                else {
-                    return Err(self.worker_terminated_message(&format!(
-                        "{} worker terminated inside frame header",
-                        self.label
-                    )));
-                };
-                let trimmed = header_line.trim_end_matches(['\r', '\n']);
-                if trimmed.is_empty() {
-                    break;
-                }
-                if let Some((name, value)) = trimmed.split_once(':')
-                    && name.eq_ignore_ascii_case("Binary-Length")
-                {
-                    binary_len = self.parse_header_len("Binary-Length", value)?;
-                }
-            }
-            return Ok(Some((content_len, binary_len)));
-        }
-    }
-
-    fn parse_header_len(&self, header: &str, value: &str) -> Result<usize, String> {
-        let parsed = value.trim().parse::<usize>().map_err(|error| {
-            format!(
-                "invalid {} {header} header value {:?}: {error}",
-                self.label,
-                value.trim()
-            )
-        })?;
-        let limit = if header == "Content-Length" {
-            MAX_JSON_FRAME_BYTES
-        } else {
-            MAX_BINARY_FRAME_BYTES
-        };
-        if parsed > limit {
-            return Err(format!(
-                "{} {header}={parsed} exceeds protocol limit of {limit} bytes",
-                self.label
-            ));
-        }
-        Ok(parsed)
-    }
-
-    fn read_header_line(
-        &mut self,
-        context: &str,
-        deadline: Instant,
-    ) -> Result<Option<String>, String> {
-        let mut bytes = Vec::with_capacity(MAX_FRAME_HEADER_LINE_BYTES.min(256));
-        loop {
-            self.wait_for_stdout(deadline)?;
-            let available = self
-                .stdout
-                .fill_buf()
-                .map_err(|error| format!("failed reading {} {context}: {error}", self.label))?;
-            if available.is_empty() {
-                return if bytes.is_empty() {
-                    Ok(None)
-                } else {
-                    Err(self.worker_terminated_message(&format!(
-                        "{} worker terminated inside {context}",
-                        self.label
-                    )))
-                };
-            }
-            let remaining = MAX_FRAME_HEADER_LINE_BYTES.saturating_sub(bytes.len());
-            let newline = available.iter().position(|byte| *byte == b'\n');
-            let take = newline.map_or(available.len().min(remaining), |index| index + 1);
-            if take > remaining {
-                return Err(format!(
-                    "{} {context} exceeds protocol limit of {} bytes",
-                    self.label, MAX_FRAME_HEADER_LINE_BYTES
-                ));
-            }
-            bytes.extend_from_slice(&available[..take]);
-            self.stdout.consume(take);
-            if newline.is_some() {
-                break;
-            }
-        }
-        String::from_utf8(bytes)
-            .map(Some)
-            .map_err(|error| format!("{} {context} is not valid UTF-8: {error}", self.label))
-    }
-
-    fn read_frame_bytes(
-        &mut self,
-        len: usize,
-        context: &str,
-        deadline: Instant,
-    ) -> Result<Vec<u8>, String> {
-        let mut bytes = vec![0_u8; len];
-        let mut offset = 0;
-        while offset < len {
-            self.wait_for_stdout(deadline)?;
-            let available = self
-                .stdout
-                .fill_buf()
-                .map_err(|error| format!("failed reading {} {context}: {error}", self.label))?;
-            if available.is_empty() {
-                return Err(self.worker_terminated_message(&format!(
-                    "{} worker terminated inside {context}",
-                    self.label
+    /// One frame from the worker, read with the SDK's framing under `deadline`.
+    /// Text the worker prints to stdout between frames is logged, up to a limit.
+    fn read_frame(&mut self, deadline: Instant) -> Result<(Vec<u8>, Vec<u8>), String> {
+        let label = &self.label;
+        let logged = &mut self.stdout_log_bytes_before_frame;
+        let mut on_text = |line: &str| {
+            *logged = logged.saturating_add(line.len()).saturating_add(1);
+            if *logged > MAX_STDOUT_LOG_BYTES_BEFORE_FRAME {
+                return Err(std::io::Error::other(format!(
+                    "worker wrote more than {MAX_STDOUT_LOG_BYTES_BEFORE_FRAME} bytes of non-protocol stdout before a frame; write logs to stderr"
                 )));
             }
-            let count = available.len().min(len - offset);
-            bytes[offset..offset + count].copy_from_slice(&available[..count]);
-            self.stdout.consume(count);
-            offset += count;
-        }
-        Ok(bytes)
-    }
-
-    fn wait_for_stdout(&mut self, deadline: Instant) -> Result<(), String> {
-        if !self.stdout.buffer().is_empty() {
-            return Ok(());
-        }
-        #[cfg(unix)]
-        {
-            loop {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Err(self.request_timeout_message());
-                }
-                let timeout_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
-                let mut descriptor = libc::pollfd {
-                    fd: self.stdout.get_ref().as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                // `descriptor` points to a valid ChildStdout file descriptor for this call.
-                let result = unsafe { libc::poll(&mut descriptor, 1, timeout_ms) };
-                if result > 0 {
-                    return Ok(());
-                }
-                if result == 0 {
-                    return Err(self.request_timeout_message());
-                }
-                if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-                    return Err(self.worker_terminated_message(&format!(
-                        "failed waiting for {} worker response",
-                        self.label
-                    )));
-                }
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = deadline;
+            eprintln!("[{label} stdout] {line}");
             Ok(())
+        };
+        let mut reader = DeadlineReader {
+            inner: &mut self.stdout,
+            deadline,
+        };
+        let frame = gammaboard_process::wire::read_frame_with(&mut reader, &mut on_text);
+        match frame {
+            Ok(Some(frame)) => Ok(frame),
+            Ok(None) => Err(self.worker_terminated_message(&format!(
+                "{} worker terminated before responding",
+                self.label
+            ))),
+            Err(error) => Err(match error.kind() {
+                ErrorKind::TimedOut => self.request_timeout_message(),
+                ErrorKind::UnexpectedEof => self.worker_terminated_message(&format!(
+                    "{} worker terminated inside a frame",
+                    self.label
+                )),
+                ErrorKind::BrokenPipe => self.worker_terminated_message(&format!(
+                    "failed waiting for {} worker response",
+                    self.label
+                )),
+                _ => format!("{} {error}", self.label),
+            }),
         }
     }
 
@@ -431,21 +257,6 @@ impl ProcessWorker {
             message.push_str(&stderr_tail);
         }
         message
-    }
-
-    fn log_stdout_text(&mut self, line: &str) -> Result<(), String> {
-        self.stdout_log_bytes_before_frame = self
-            .stdout_log_bytes_before_frame
-            .saturating_add(line.len())
-            .saturating_add(1);
-        if self.stdout_log_bytes_before_frame > MAX_STDOUT_LOG_BYTES_BEFORE_FRAME {
-            return Err(format!(
-                "{} worker wrote more than {} bytes of non-protocol stdout before a frame; write logs to stderr",
-                self.label, MAX_STDOUT_LOG_BYTES_BEFORE_FRAME
-            ));
-        }
-        eprintln!("[{} stdout] {}", self.label, line);
-        Ok(())
     }
 
     fn allocate_request_id(&mut self) -> u64 {
@@ -540,72 +351,70 @@ impl Drop for ProcessWorker {
     }
 }
 
-fn format_json_rpc_error(error: &Value) -> String {
-    if let Some(message) = error.get("message").and_then(Value::as_str) {
-        if let Some(data) = error.get("data")
-            && let Some(traceback) = data.get("traceback").and_then(Value::as_str)
-            && !traceback.is_empty()
-        {
-            return format!("process worker error: {message}\n{traceback}");
+/// The worker's stdout with the request deadline applied to every wait for data.
+/// A deadline that passes surfaces as `TimedOut`, a failed wait as `BrokenPipe`.
+struct DeadlineReader<'a> {
+    inner: &'a mut BufReader<ChildStdout>,
+    deadline: Instant,
+}
+
+impl DeadlineReader<'_> {
+    fn wait(&self) -> std::io::Result<()> {
+        if !self.inner.buffer().is_empty() {
+            return Ok(());
         }
-        return format!("process worker error: {message}");
+        #[cfg(unix)]
+        loop {
+            let remaining = self.deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(ErrorKind::TimedOut.into());
+            }
+            let timeout_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
+            let mut descriptor = libc::pollfd {
+                fd: self.inner.get_ref().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // `descriptor` points to a valid ChildStdout file descriptor for this call.
+            let result = unsafe { libc::poll(&mut descriptor, 1, timeout_ms) };
+            if result > 0 {
+                return Ok(());
+            }
+            if result == 0 {
+                return Err(ErrorKind::TimedOut.into());
+            }
+            if std::io::Error::last_os_error().kind() != ErrorKind::Interrupted {
+                return Err(ErrorKind::BrokenPipe.into());
+            }
+        }
+        #[cfg(not(unix))]
+        Ok(())
     }
-    format!("process worker error: {error}")
 }
 
-/// Read `count` little-endian `f64`s from `bytes` starting at `byte_offset`,
-/// returning the values and the next byte offset.
-pub(crate) fn read_le_f64(
-    bytes: &[u8],
-    byte_offset: usize,
-    count: usize,
-) -> Result<(Vec<f64>, usize), String> {
-    let end = checked_binary_end(byte_offset, count)?;
-    let slice = bytes.get(byte_offset..end).ok_or_else(|| {
-        format!(
-            "binary block too short: need {end} bytes, have {}",
-            bytes.len()
-        )
-    })?;
-    let values = slice
-        .as_chunks::<8>()
-        .0
-        .iter()
-        .map(|chunk| f64::from_le_bytes(*chunk))
-        .collect();
-    Ok((values, end))
+impl Read for DeadlineReader<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        // Always through the small buffer, never straight from the pipe into
+        // `buffer`: draining the whole pipe at once leaves the worker and this
+        // reader taking turns, with a wake-up per pipe-full, where short reads
+        // let both run at the same time. Measured on large generations.
+        let available = self.fill_buf()?;
+        let count = available.len().min(buffer.len());
+        buffer[..count].copy_from_slice(&available[..count]);
+        self.consume(count);
+        Ok(count)
+    }
 }
 
-/// Read `count` little-endian `i64`s from `bytes` starting at `byte_offset`,
-/// returning the values and the next byte offset.
-pub(crate) fn read_le_i64(
-    bytes: &[u8],
-    byte_offset: usize,
-    count: usize,
-) -> Result<(Vec<i64>, usize), String> {
-    let end = checked_binary_end(byte_offset, count)?;
-    let slice = bytes.get(byte_offset..end).ok_or_else(|| {
-        format!(
-            "binary block too short: need {end} bytes, have {}",
-            bytes.len()
-        )
-    })?;
-    let values = slice
-        .as_chunks::<8>()
-        .0
-        .iter()
-        .map(|chunk| i64::from_le_bytes(*chunk))
-        .collect();
-    Ok((values, end))
-}
+impl BufRead for DeadlineReader<'_> {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        self.wait()?;
+        self.inner.fill_buf()
+    }
 
-fn checked_binary_end(byte_offset: usize, count: usize) -> Result<usize, String> {
-    let byte_len = count
-        .checked_mul(8)
-        .ok_or_else(|| "binary element count is too large".to_string())?;
-    byte_offset
-        .checked_add(byte_len)
-        .ok_or_else(|| "binary byte offset is too large".to_string())
+    fn consume(&mut self, amount: usize) {
+        self.inner.consume(amount);
+    }
 }
 
 #[cfg(test)]
@@ -793,48 +602,9 @@ fn emit_worker_stderr_line(label: &str, line: &str) -> String {
     }
 }
 
-fn validate_response_envelope(
-    label: &str,
-    response: &Value,
-    expected_id: u64,
-) -> Result<(), String> {
-    if !response.is_object() {
-        return Err(format!(
-            "{label} response frame must be a JSON object, got {response}"
-        ));
-    }
-    let jsonrpc = response
-        .get("jsonrpc")
-        .and_then(Value::as_str)
-        .ok_or_else(|| format!("{label} response missing string 'jsonrpc'"))?;
-    if jsonrpc != JSON_RPC_VERSION {
-        return Err(format!(
-            "{label} response uses unsupported jsonrpc version: expected {JSON_RPC_VERSION:?}, got {jsonrpc:?}",
-        ));
-    }
-    let actual_id = response
-        .get("id")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| format!("{label} response missing numeric 'id'"))?;
-    if actual_id != expected_id {
-        return Err(format!(
-            "{label} worker returned mismatched response id: expected {expected_id}, got {actual_id}",
-        ));
-    }
-    if response.get("result").is_some() == response.get("error").is_some() {
-        return Err(format!(
-            "{label} response must contain exactly one of 'result' or 'error'",
-        ));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{
-        JSON_RPC_VERSION, ProcessWorker, emit_worker_stderr_line, format_json_rpc_error,
-        pipe_process_stderr, read_le_f64, read_le_i64, validate_response_envelope,
-    };
+    use super::{ProcessWorker, emit_worker_stderr_line, pipe_process_stderr};
     use serde_json::json;
     #[cfg(unix)]
     use std::os::unix::process::CommandExt;
@@ -859,118 +629,6 @@ mod tests {
             emit_worker_stderr_line("sampler", "Traceback (most recent call last):"),
             "[sampler stderr] Traceback (most recent call last):"
         );
-    }
-
-    #[test]
-    fn json_rpc_error_prefers_traceback_data() {
-        let error = json!({
-            "code": -32000,
-            "message": "ValueError: bad input",
-            "data": { "traceback": "Traceback line" },
-        });
-
-        assert_eq!(
-            format_json_rpc_error(&error),
-            "process worker error: ValueError: bad input\nTraceback line"
-        );
-    }
-
-    #[test]
-    fn protocol_version_constant_matches_json_rpc_2() {
-        assert_eq!(JSON_RPC_VERSION, "2.0");
-    }
-
-    #[test]
-    fn validates_json_rpc_response_envelope() {
-        validate_response_envelope(
-            "test worker",
-            &json!({"jsonrpc": "2.0", "id": 3, "result": {"ok": true}}),
-            3,
-        )
-        .expect("valid response should pass");
-
-        assert!(
-            validate_response_envelope(
-                "test worker",
-                &json!({"jsonrpc": "2.0", "id": 3, "result": {}, "error": {}}),
-                3,
-            )
-            .expect_err("result+error should fail")
-            .contains("exactly one")
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn typed_results_preserve_null_errors_and_envelope_validation() {
-        #[derive(serde::Deserialize)]
-        struct Data {
-            numbers: Vec<u64>,
-        }
-        for (payload, expected) in [
-            (
-                json!({"jsonrpc":"2.0","id":1,"result":{"numbers":[1,2,3]}}),
-                "typed",
-            ),
-            (json!({"jsonrpc":"2.0","id":1,"result":null}), "null"),
-            (
-                json!({"jsonrpc":"2.0","id":1,"error":{"message":"fixture failure"}}),
-                "fixture failure",
-            ),
-            (
-                json!({"jsonrpc":"2.0","id":1,"result":{},"error":{}}),
-                "exactly one",
-            ),
-        ] {
-            let payload = payload.to_string();
-            let script = format!(
-                "printf 'Content-Length: {}\\r\\n\\r\\n{}'; cat >/dev/null",
-                payload.len(),
-                payload
-            );
-            let (mut worker, _) = test_worker(
-                &script,
-                Duration::from_millis(20),
-                Duration::from_millis(20),
-            );
-            if expected == "typed" {
-                let (value, _): (Data, _) = worker
-                    .request_typed_with_binary("test", json!({}), &[])
-                    .unwrap();
-                assert_eq!(value.numbers, [1, 2, 3]);
-            } else if expected == "null" {
-                assert!(worker.request("test", json!({})).unwrap().is_null());
-            } else {
-                assert!(
-                    worker
-                        .request("test", json!({}))
-                        .unwrap_err()
-                        .contains(expected)
-                );
-            }
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn progress_notifications_are_consumed_before_the_response() {
-        let progress =
-            json!({"jsonrpc":"2.0","method":"progress","params":{"activity":"updating sampler"}})
-                .to_string();
-        let response = json!({"jsonrpc":"2.0","id":1,"result":{"ok":true}}).to_string();
-        let script = format!(
-            "printf 'Content-Length: {}\\r\\n\\r\\n{}Content-Length: {}\\r\\n\\r\\n{}'; cat >/dev/null",
-            progress.len(),
-            progress,
-            response.len(),
-            response
-        );
-        let (mut worker, _) = test_worker(
-            &script,
-            Duration::from_millis(20),
-            Duration::from_millis(20),
-        );
-        assert_eq!(worker.request("sample", json!({})).unwrap()["ok"], true);
     }
 
     #[test]
@@ -1029,20 +687,6 @@ mod tests {
         let error = worker.request("sample", json!({})).unwrap_err();
         assert!(error.contains("operation=sample"));
         assert!(error.contains("parse"));
-    }
-
-    #[test]
-    fn binary_decoders_reject_overflowing_layouts() {
-        assert!(
-            read_le_f64(&[], usize::MAX, 1)
-                .expect_err("overflow must fail")
-                .contains("offset")
-        );
-        assert!(
-            read_le_i64(&[], 0, usize::MAX)
-                .expect_err("overflow must fail")
-                .contains("count")
-        );
     }
 
     #[cfg(unix)]

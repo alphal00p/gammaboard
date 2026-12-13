@@ -292,7 +292,7 @@ async fn feedback_starts_next_draw_before_decode_but_checkpoint_joins_the_merge(
         task_id: 1,
         batch_size: 2,
         requires_training_values: true,
-        feedback: Some(crate::sampling::Feedback::new(vec![1.0, 2.0])),
+        feedback: Some(crate::sampling::Feedback::from(vec![1.0, 2.0])),
         completed_at: None,
         total_eval_time_ms: Some(2.0),
         worker_uuid: None,
@@ -385,7 +385,7 @@ async fn decoding_failure_after_feedback_cannot_publish_a_checkpoint() {
         task_id: 1,
         batch_size: 2,
         requires_training_values: true,
-        feedback: Some(crate::sampling::Feedback::new(vec![1.0, 2.0])),
+        feedback: Some(crate::sampling::Feedback::from(vec![1.0, 2.0])),
         completed_at: None,
         total_eval_time_ms: None,
         worker_uuid: None,
@@ -509,7 +509,7 @@ async fn training_draws_survive_soft_queue_overshoot() {
         let result = runner
             .runtime_state
             .generation
-            .accept_feedback(&crate::sampling::Feedback::new((vec![1.0; 500]).to_vec()))
+            .accept_feedback(&crate::sampling::Feedback::from((vec![1.0; 500]).to_vec()))
             .unwrap();
         if batch == 39 {
             let values = result.unwrap();
@@ -542,7 +542,7 @@ async fn generation_preserves_initial_probe_and_checkpointed_remainder() {
         runner
             .runtime_state
             .generation
-            .accept_feedback(&crate::sampling::Feedback::new(([1.0; 16]).to_vec()))
+            .accept_feedback(&crate::sampling::Feedback::from(([1.0; 16]).to_vec()))
             .unwrap()
             .is_none()
     );
@@ -708,7 +708,7 @@ async fn live_generation_limit_preserves_buffered_draw_and_feedback_boundaries()
         let values = runner
             .runtime_state
             .generation
-            .accept_feedback(&crate::sampling::Feedback::new((vec![1.0; size]).to_vec()))
+            .accept_feedback(&crate::sampling::Feedback::from((vec![1.0; size]).to_vec()))
             .unwrap()
             .unwrap();
         assert_eq!(values.len(), size);

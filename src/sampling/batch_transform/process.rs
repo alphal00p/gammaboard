@@ -3,10 +3,10 @@ use serde_json::Value;
 use crate::Domain;
 use crate::core::EngineError;
 use crate::evaluation::{Batch, BatchTransform};
-use crate::process_runtime::{
-    build_process_worker_command, decode_process_batch, expect_process_ack,
-};
-use crate::process_worker::{PROCESS_PROTOCOL, ProcessWorker};
+use crate::process_runtime::{BatchParams, build_process_worker_command, decode_process_batch};
+use crate::process_worker::ProcessWorker;
+use gammaboard_process::batch::{BatchCodec, JsonBatch, Layout};
+use gammaboard_process::client;
 
 use crate::ProcessConfig;
 
@@ -31,7 +31,7 @@ impl BatchTransform for ProcessBatchTransform {
 
 struct ProcessBatchTransformWorker {
     process: ProcessWorker,
-    domain: Domain,
+    codec: BatchCodec,
 }
 
 impl ProcessBatchTransformWorker {
@@ -46,7 +46,8 @@ impl ProcessBatchTransformWorker {
             "process batch transform",
             params.shutdown_grace_seconds,
         )?;
-        let mut worker = Self { process, domain };
+        let codec = BatchCodec::new(domain).map_err(EngineError::build)?;
+        let mut worker = Self { process, codec };
         worker.send_init(params.args.clone())?;
         Ok(worker)
     }
@@ -56,67 +57,47 @@ impl ProcessBatchTransformWorker {
             .process
             .request(
                 "initialize",
-                serde_json::json!({
-                    "protocol": PROCESS_PROTOCOL,
-                    "role": "batch_transform",
-                    "domain": self.domain,
-                    "args": args,
-                }),
+                client::initialize("batch_transform", Some(self.codec.domain()), &args),
             )
             .map_err(EngineError::build)?;
-        expect_process_ack(response, "batch transform").map_err(EngineError::build)
+        client::expect_ack(&response).map_err(EngineError::build)
     }
 
     fn transform_batch(&mut self, batch: &Batch) -> Result<Batch, EngineError> {
-        let inputs = row_major_batch(batch);
         let response = self
             .process
             .request(
                 "transform_batch",
-                serde_json::json!({
-                    "nr_samples": batch.len(),
-                    "xs_discrete_row_major": inputs.xs_discrete_row_major,
-                    "xs_discrete_offsets": inputs.xs_discrete_offsets,
-                    "xs_continuous_row_major": inputs.xs_continuous_row_major,
-                    "xs_continuous_offsets": inputs.xs_continuous_offsets,
-                    "weights": inputs.weights,
-                }),
+                BatchParams {
+                    nr_samples: batch.len(),
+                    batch: row_major_batch(batch),
+                },
             )
             .map_err(EngineError::engine)?;
-        decode_process_batch(&response, batch.len(), &self.domain, "batch transform")
+        decode_process_batch(response, batch.len(), &self.codec, "batch transform")
     }
 }
 
-struct RowMajorBatch {
-    xs_discrete_row_major: Vec<i64>,
-    xs_discrete_offsets: Vec<usize>,
-    xs_continuous_row_major: Vec<f64>,
-    xs_continuous_offsets: Vec<usize>,
-    weights: Vec<f64>,
-}
-
-fn row_major_batch(batch: &Batch) -> RowMajorBatch {
-    let mut xs_discrete_row_major = Vec::new();
-    let mut xs_discrete_offsets = Vec::with_capacity(batch.len() + 1);
-    let mut xs_continuous_row_major = Vec::new();
-    let mut xs_continuous_offsets = Vec::with_capacity(batch.len() + 1);
+/// The batch in the JSON representation, with explicit offsets and weights.
+fn row_major_batch(batch: &Batch) -> JsonBatch {
+    let mut json = JsonBatch::default();
+    let (mut discrete_offsets, mut continuous_offsets) = (vec![0], vec![0]);
     let mut weights = Vec::with_capacity(batch.len());
-    xs_discrete_offsets.push(0);
-    xs_continuous_offsets.push(0);
     for point in batch.points() {
-        xs_discrete_row_major.extend_from_slice(&point.discrete);
-        xs_discrete_offsets.push(xs_discrete_row_major.len());
-        xs_continuous_row_major.extend_from_slice(&point.continuous);
-        xs_continuous_offsets.push(xs_continuous_row_major.len());
+        json.xs_discrete_row_major
+            .extend_from_slice(&point.discrete);
+        discrete_offsets.push(json.xs_discrete_row_major.len());
+        json.xs_continuous_row_major
+            .extend_from_slice(&point.continuous);
+        continuous_offsets.push(json.xs_continuous_row_major.len());
         weights.push(point.total_weight());
     }
-    RowMajorBatch {
-        xs_discrete_row_major,
-        xs_discrete_offsets,
-        xs_continuous_row_major,
-        xs_continuous_offsets,
-        weights,
-    }
+    json.layout = Layout {
+        xs_discrete_offsets: Some(discrete_offsets),
+        xs_continuous_offsets: Some(continuous_offsets),
+    };
+    json.weights = Some(weights);
+    json
 }
 
 #[cfg(test)]

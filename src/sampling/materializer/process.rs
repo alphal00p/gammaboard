@@ -3,11 +3,11 @@ use serde_json::Value;
 use crate::Domain;
 use crate::core::EngineError;
 use crate::evaluation::{Batch, Materializer};
-use crate::process_runtime::{
-    build_process_worker_command, decode_process_batch, expect_process_ack,
-};
-use crate::process_worker::{PROCESS_PROTOCOL, ProcessWorker};
+use crate::process_runtime::{build_process_worker_command, decode_process_batch};
+use crate::process_worker::ProcessWorker;
 use crate::sampling::LatentBatch;
+use gammaboard_process::batch::BatchCodec;
+use gammaboard_process::client;
 
 use crate::ProcessConfig;
 
@@ -48,7 +48,7 @@ impl Materializer for ProcessMaterializer {
 
 struct ProcessMaterializerWorker {
     process: ProcessWorker,
-    domain: Domain,
+    codec: BatchCodec,
 }
 
 impl ProcessMaterializerWorker {
@@ -60,7 +60,8 @@ impl ProcessMaterializerWorker {
             "process materializer",
             params.shutdown_grace_seconds,
         )?;
-        let mut worker = Self { process, domain };
+        let codec = BatchCodec::new(domain).map_err(EngineError::build)?;
+        let mut worker = Self { process, codec };
         worker.send_init(params.args.clone())?;
         Ok(worker)
     }
@@ -70,15 +71,10 @@ impl ProcessMaterializerWorker {
             .process
             .request(
                 "initialize",
-                serde_json::json!({
-                    "protocol": PROCESS_PROTOCOL,
-                    "role": "materializer",
-                    "domain": self.domain,
-                    "args": args,
-                }),
+                client::initialize("materializer", Some(self.codec.domain()), &args),
             )
             .map_err(EngineError::build)?;
-        expect_process_ack(response, "materializer").map_err(EngineError::build)
+        client::expect_ack(&response).map_err(EngineError::build)
     }
 
     fn materialize_batch(&mut self, latent_batch: &LatentBatch) -> Result<Batch, EngineError> {
@@ -93,9 +89,9 @@ impl ProcessMaterializerWorker {
             )
             .map_err(EngineError::engine)?;
         decode_process_batch(
-            &response,
+            response,
             latent_batch.nr_samples,
-            &self.domain,
+            &self.codec,
             "materializer",
         )
     }

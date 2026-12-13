@@ -35,7 +35,7 @@ struct Initialize {
 struct Worker {
     evaluator: Box<dyn Evaluator>,
     codec: BatchCodec,
-    encoder: evaluation_wire::Encoder,
+    encoder: gammaboard_process::evaluation::EvaluationEncoder,
 }
 
 impl Worker {
@@ -59,11 +59,7 @@ impl Worker {
         })
     }
 
-    fn evaluate(
-        &mut self,
-        mut params: Value,
-        binary: &[u8],
-    ) -> Result<(evaluation_wire::EvaluationResponse, Vec<u8>)> {
+    fn evaluate(&mut self, mut params: Value, binary: &[u8]) -> Result<(Value, Vec<u8>)> {
         let fields = params
             .as_object_mut()
             .context("expected evaluation parameters")?;
@@ -75,11 +71,18 @@ impl Worker {
                 .decode_evaluate(serde_json::from_value(params)?, binary)
                 .map_err(anyhow::Error::msg)?,
         );
-        let mut bytes = Vec::new();
+        let mut samples = Vec::with_capacity(batch.len());
         gammaboard::evaluate_requested(self.evaluator.as_mut(), &batch, &request, &mut |sample| {
-            self.encoder.append(&sample, &request, &mut bytes)
+            samples.push(sample);
+            Ok(())
         })?;
-        Ok((self.encoder.response()?, bytes))
+        self.encoder
+            .encode(
+                &evaluation_wire::response_batch(&samples, &request)?,
+                &request,
+                samples.len(),
+            )
+            .map_err(anyhow::Error::msg)
     }
 }
 
@@ -106,7 +109,7 @@ fn serve() -> Result<()> {
                         .as_mut()
                         .context("worker not initialized")?
                         .evaluate(request.params, &request.binary)?;
-                    Ok((serde_json::to_value(result)?, bytes))
+                    Ok((result, bytes))
                 }
                 "diagnostics" => Ok((
                     json!({"diagnostics":worker.as_mut().context("worker not initialized")?.evaluator.diagnostics()}),

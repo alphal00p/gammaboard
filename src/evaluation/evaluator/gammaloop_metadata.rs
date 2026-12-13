@@ -40,7 +40,7 @@ pub(super) fn host_descriptor(
         observables: descriptor.observables,
         details: descriptor.details,
         diagnostics: descriptor.diagnostics,
-        scalar_projection: descriptor.scalar_projection.map(Into::into),
+        scalar_projection: descriptor.scalar_projection,
         observable_schema: descriptor.observable_schema,
     }
 }

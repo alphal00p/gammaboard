@@ -1,9 +1,24 @@
-"""One coordinate codec for all roles, supporting rectangular and ragged domains."""
+"""One coordinate codec for all roles, supporting rectangular and ragged domains.
+
+NumPy owns the arrays; the backend (the Rust SDK, compiled into `_native`)
+validates them in place against the domain.
+"""
+
+import json
 
 import numpy as np
 
+from . import _native as backend
 from .batches import Batch
-from .domain import Domain, RectangularDomain
+from .domain import Domain
+
+_KEYS = ("xs_discrete", "xs_continuous")
+_DTYPES = ("<i8", "<f8")
+
+
+def _borrowable(array, dtype):
+    """The array as the native validator can borrow it; a copy only if it must be."""
+    return np.require(array, dtype=dtype, requirements=["C_CONTIGUOUS", "ALIGNED"])
 
 
 class BatchCodec:
@@ -11,30 +26,37 @@ class BatchCodec:
         domain.validate()
         self.domain = domain
         self.widths = domain.fixed_widths()
+        self._codec = backend.BatchCodec(json.dumps(domain.to_dict()))
 
-    def offsets(self, params, key, n, width):
-        offsets = params.get(key)
-        if offsets is None:
-            if width is None:
-                raise ValueError(f"{key} is required for a ragged domain")
-            return np.arange(n + 1, dtype=np.int64) * width
-        if (
-            len(offsets) != n + 1
-            or any(type(v) is not int or v < 0 for v in offsets)
-            or offsets[0] != 0
-            or any(a > b for a, b in zip(offsets, offsets[1:]))
-        ):
-            raise ValueError(f"invalid {key}")
-        if width is not None and offsets != [i * width for i in range(n + 1)]:
-            raise ValueError(f"{key} must match fixed width {width}")
-        return np.asarray(offsets, dtype=np.int64)
+    def _validate(self, n, flats, weights, offsets, mode):
+        try:
+            self._codec.validate(
+                n,
+                _borrowable(flats[0], np.int64),
+                _borrowable(flats[1], np.float64),
+                None if weights is None else _borrowable(weights, np.float64),
+                *offsets,
+                mode,
+            )
+        except (TypeError, OverflowError) as error:
+            raise ValueError(f"invalid batch layout: {error}") from error
 
     @staticmethod
-    def rows(flat, offsets, width):
-        if len(flat) != offsets[-1]:
-            raise ValueError("coordinate length does not match offsets")
+    def _count(offsets, n, width, key):
+        """How many flat elements the layout announces, before it is validated."""
+        if offsets is None:
+            if width is None:
+                raise ValueError(f"{key}_offsets is required for a ragged domain")
+            return n * width
+        if not isinstance(offsets, list) or not offsets or type(offsets[-1]) is not int:
+            raise ValueError(f"invalid {key}_offsets")
+        return offsets[-1]
+
+    @staticmethod
+    def _rows(flat, offsets, n, width):
+        # Callbacks get arrays they own and may modify.
         if width is not None:
-            return np.array(flat.reshape(len(offsets) - 1, width), copy=True)
+            return np.array(flat.reshape(n, width), copy=True)
         return tuple(
             np.array(flat[a:b], copy=True) for a, b in zip(offsets, offsets[1:])
         )
@@ -43,97 +65,73 @@ class BatchCodec:
         n = params["nr_samples"]
         if type(n) is not int or n < 0:
             raise ValueError("invalid sample count")
-        do = self.offsets(params, "xs_discrete_offsets", n, self.widths[0])
-        co = self.offsets(params, "xs_continuous_offsets", n, self.widths[1])
+        offsets = [params.get(key + "_offsets") for key in _KEYS]
         if binary is not None:
-            size = (int(do[-1]) + int(co[-1]) + (n if weighted else 0)) * 8
-            if len(binary) != size:
+            counts = [
+                self._count(o, n, width, key)
+                for o, width, key in zip(offsets, self.widths, _KEYS)
+            ]
+            if min(counts) < 0 or len(binary) != (sum(counts) + (n if weighted else 0)) * 8:
                 raise ValueError("invalid evaluator input length")
-            d = np.frombuffer(binary, dtype="<i8", count=int(do[-1]))
-            c = np.frombuffer(
-                binary, dtype="<f8", count=int(co[-1]), offset=int(do[-1]) * 8
-            )
+            flats = [
+                np.frombuffer(binary, dtype="<i8", count=counts[0]),
+                np.frombuffer(binary, dtype="<f8", count=counts[1], offset=counts[0] * 8),
+            ]
             weights = (
-                np.frombuffer(
-                    binary, dtype="<f8", count=n, offset=(int(do[-1]) + int(co[-1])) * 8
-                ).copy()
+                np.frombuffer(binary, dtype="<f8", count=n, offset=sum(counts) * 8).copy()
                 if weighted
-                else np.ones(n)
+                else None
             )
         else:
-            d = np.asarray(params["xs_discrete_row_major"], dtype=np.int64)
-            c = np.asarray(params["xs_continuous_row_major"], dtype=np.float64)
+            flats = [
+                np.asarray(params[key + "_row_major"], dtype=dtype)
+                for key, dtype in zip(_KEYS, _DTYPES)
+            ]
             weights = (
-                np.asarray(params["weights"], dtype=np.float64).copy()
-                if weighted
-                else np.ones(n)
+                np.array(params["weights"], dtype=np.float64) if weighted else None
             )
-        batch = Batch(
-            self.rows(d, do, self.widths[0]), self.rows(c, co, self.widths[1]), weights
+        self._validate(n, flats, weights, offsets, "sampling" if weighted else "unit")
+        return Batch(
+            *(
+                self._rows(flat, o, n, width)
+                for flat, o, width in zip(flats, offsets, self.widths)
+            ),
+            np.ones(n) if weights is None else weights,
         )
-        self.validate(batch)
-        return batch
-
-    def validate(self, batch):
-        weights = batch.weights
-        if weights.ndim != 1 or not np.isfinite(weights).all() or (weights <= 0).any():
-            raise ValueError("sampling weights must be finite and positive")
-        n = len(weights)
-        if len(batch.xs_discrete) != n or len(batch.xs_continuous) != n:
-            raise ValueError("batch sample count mismatch")
-        if isinstance(self.domain, RectangularDomain):
-            if not np.isfinite(batch.xs_continuous).all():
-                raise ValueError("continuous inputs must be finite")
-            for axis, cardinality in enumerate(self.domain.discrete_cardinalities):
-                values = batch.xs_discrete[:, axis]
-                if ((values < 0) | (values >= cardinality)).any():
-                    raise ValueError("discrete coordinate out of bounds")
-        else:
-            for d, c in zip(batch.xs_discrete, batch.xs_continuous):
-                if not np.isfinite(c).all():
-                    raise ValueError("continuous inputs must be finite")
-                self.domain.validate_point(d, c)
 
     def encode(self, batch, n, *, binary=False):
         if not isinstance(batch, Batch):
             raise TypeError("callback must return Batch")
-        weights = np.asarray(batch.weights, dtype=np.float64)
+        weights = np.ascontiguousarray(batch.weights, dtype="<f8")
         if weights.shape != (n,):
             raise ValueError("batch sample count mismatch")
-        normalized, flats, response = [], [], {}
+        flats, offsets, response = [], [], {}
         for values, width, dtype, key in zip(
-            (batch.xs_discrete, batch.xs_continuous),
-            self.widths,
-            ("<i8", "<f8"),
-            ("xs_discrete", "xs_continuous"),
+            (batch.xs_discrete, batch.xs_continuous), self.widths, _DTYPES, _KEYS
         ):
             if width is not None:
-                rows = np.asarray(values, dtype=dtype).reshape(n, width)
-                flat = np.ascontiguousarray(rows.reshape(-1), dtype=dtype)
+                flat = np.ascontiguousarray(
+                    np.asarray(values, dtype=dtype).reshape(n, width).reshape(-1)
+                )
+                offsets.append(None)
             else:
                 if len(values) != n:
                     raise ValueError("batch row count mismatch")
                 rows = tuple(np.asarray(row, dtype=dtype) for row in values)
                 if any(row.ndim != 1 for row in rows):
                     raise ValueError("ragged coordinates must be one-dimensional rows")
-                offsets = [0]
+                row_offsets = [0]
                 for row in rows:
-                    offsets.append(offsets[-1] + len(row))
-                response[key + "_offsets"] = offsets
+                    row_offsets.append(row_offsets[-1] + len(row))
+                offsets.append(row_offsets)
+                response[key + "_offsets"] = row_offsets
                 flat = np.concatenate(rows) if rows else np.empty(0, dtype=dtype)
-            normalized.append(rows)
             flats.append(flat)
-            if not binary:
-                response[key + "_row_major"] = flat.tolist()
-        self.validate(Batch(*normalized, weights))
+        self._validate(n, flats, weights, offsets, "sampling")
         if binary:
-            response["__binary__"] = b"".join(
-                (
-                    flats[0].data,
-                    flats[1].data,
-                    np.ascontiguousarray(weights, dtype="<f8").data,
-                )
-            )
+            response["__binary__"] = b"".join((flats[0].data, flats[1].data, weights.data))
         else:
+            for key, flat in zip(_KEYS, flats):
+                response[key + "_row_major"] = flat.tolist()
             response["weights"] = weights.tolist()
         return response

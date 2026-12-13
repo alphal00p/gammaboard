@@ -245,7 +245,6 @@ export const usePanelSource = ({ enabled = true, pollMs = 5000, fetchPanels, use
   const previousRefreshKey = useRef(refreshKey);
   const cursorRef = useRef(null);
   const panelValuesRef = useRef({});
-  const pendingActionsRef = useRef([]);
   const refreshSeededPanelValuesRef = useRef(false);
   const revalidating = useRef(true);
   useEffect(() => { if (active) revalidating.current = true; }, [active, fetchPanels]);
@@ -272,13 +271,11 @@ export const usePanelSource = ({ enabled = true, pollMs = 5000, fetchPanels, use
           {
             cursor: useCursor ? cursorRef.current : null,
             panelState: panelValuesRef.current,
-            panelActions: pendingActionsRef.current,
             revision: stateRef.current.resource?.revision ?? null,
           },
           signal,
         );
         if (signal.aborted || !isResourceCurrent(revision)) return;
-        pendingActionsRef.current = [];
         const nextPollAfterMs =
           response && Object.prototype.hasOwnProperty.call(response, "poll_after_ms")
             ? response.poll_after_ms
@@ -376,7 +373,6 @@ export const usePanelSource = ({ enabled = true, pollMs = 5000, fetchPanels, use
     const restored = saved?.state ?? (retain ? stateRef.current : emptyState);
     cursorRef.current = restored.cursor;
     panelValuesRef.current = persistValues && (restored.sourceId || initialSourceId) ? { ...restored.panelValues, ...readStoredPanelValues(restored.sourceId || initialSourceId) } : restored.panelValues;
-    pendingActionsRef.current = [];
     stateRef.current = { ...restored, panelValues: panelValuesRef.current, error: null };
     refreshSeededPanelValuesRef.current = false;
     setState(stateRef.current);
@@ -412,21 +408,6 @@ export const usePanelSource = ({ enabled = true, pollMs = 5000, fetchPanels, use
     [triggerPoll],
   );
 
-  const invokePanelAction = useCallback(
-    (panelId, actionId, payload = null) => {
-      pendingActionsRef.current = [
-        ...pendingActionsRef.current,
-        {
-          panel_id: panelId,
-          action_id: actionId,
-          payload,
-        },
-      ];
-      triggerPoll();
-    },
-    [triggerPoll],
-  );
-
   const matches = source?.fetch === fetchPanels && source.discarded === revision.discarded
     && (source.key === cacheKey || retainOnCacheChange);
   const displayState = matches ? state : cached?.state ?? emptyState;
@@ -439,9 +420,8 @@ export const usePanelSource = ({ enabled = true, pollMs = 5000, fetchPanels, use
       isFetching: enabled && (!matches || isFetching),
       isRevalidating: active && Boolean(displayUpdate) && revalidating.current && (!matches || isFetching),
       setPanelValue,
-      invokePanelAction,
     }),
-    [invokePanelAction, setPanelValue, displayState, displayUpdate, source, fetchPanels, enabled, isFetching, active, matches],
+    [setPanelValue, displayState, displayUpdate, source, fetchPanels, enabled, isFetching, active, matches],
   );
 };
 

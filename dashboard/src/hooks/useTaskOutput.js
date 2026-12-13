@@ -6,9 +6,9 @@ import { readResourceCache, writeResourceCache, getResourceRevision, isResourceC
 export const useTaskOutput = ({ runId, taskId, section = "result", pollMs = 10000, panelLimit = 256, refreshKey, paused = false } = {}) => {
   const enabled = runId != null && taskId != null;
   const key = enabled ? `task:${runId}:${taskId}:${section}` : null;
-  const fetchCurrent = useCallback(async ({ panelState, panelActions, revision: resourceRevision }, signal) => {
+  const fetchCurrent = useCallback(async ({ panelState, revision: resourceRevision }, signal) => {
     const version = getResourceRevision();
-    const response = await fetchRunTaskPanels(runId, taskId, { limit: panelLimit, panelState, panelActions, revision: resourceRevision, section, phase: "current" }, signal);
+    const response = await fetchRunTaskPanels(runId, taskId, { limit: panelLimit, panelState, revision: resourceRevision, section, phase: "current" }, signal);
     if (!signal.aborted && isResourceCurrent(version) && response?.available_sections) writeResourceCache(`task-meta:${runId}:${taskId}`, response.available_sections, version);
     return response;
   },

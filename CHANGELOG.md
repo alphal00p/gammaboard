@@ -36,6 +36,34 @@
   benchmarks use the crate. The FastSecDec worker now implements the SDK's
   `Evaluator` trait and is served by `serve_evaluator`; its hand-written request
   loop and batch decoder are gone.
+- GammaBoard and the Rust SDK share one implementation of the process protocol.
+  GammaBoard now uses the SDK's `Feedback`, `StratumAssignments`,
+  `EvaluatorDescriptor`, `EvaluationRequest`, `ScalarProjection`, `SampleDetails`
+  (as `SampleEvaluation`) and `SampleDiagnostics`, its `BatchCodec` in all four
+  process adapters, its evaluation row reader, and its new `client` module
+  (request envelopes, reply parsing, `initialize`, acknowledgements) with
+  `wire::read_frame_with` for framing. Removed from GammaBoard:
+  `evaluation::wire::Encoder` (use the SDK's `EvaluationEncoder`, with
+  `wire::response_batch` to convert host samples), `EvaluatorDescriptor::plan` and
+  `EvaluationRequest::validate_sample` (now `evaluation::contract::plan` and
+  `validate_sample`), and the hand-written batch packers, offset parsers and frame
+  reader. `Feedback::new` validates; use `Feedback::from(values)` for unstratified
+  values. `TrainingProjection` in the GammaLoop worker crate is the SDK's
+  `ScalarProjection`. Behaviour changes: JSON batches returned by materializers and
+  batch transforms are now validated against the domain, and the message for an
+  unsupported component is `unsupported evaluation components: …`.
+- The Python SDK runs on the Rust SDK. `gammaboard_process._native`, built with
+  PyO3 and maturin, provides frame parsing with the protocol's size limits, batch
+  validation, the evaluation row codec and descriptor and request validation;
+  installing from source therefore needs a Rust toolchain, and a checkout that is
+  imported through `PYTHONPATH=process_api/python/src` needs
+  `python -m pip install -e ./process_api/python` first. There is no Python
+  implementation of the codecs; see the [SDK README](process_api/python/README.md#the-compiled-module).
+  `EvaluatorDescriptor.scalar_projection` accepts `{"component": name}`, incoming
+  frames over the size limits are refused, and `BatchCodec.offsets`, `rows` and
+  `validate` are gone. CI builds and tests abi3 wheels.
+- Dashboard panel actions are removed: no panel declared one. `PanelSpec.actions`,
+  the `panel_actions` request field and the dashboard's pending-action queue are gone.
 - Removed API that only tests called: `api::nodes::auto_assign_run` (the service
   starts runs through `PgStore::try_start_run`), `stop_all_nodes_gracefully`,
   `PgStore::offline_nodes` (use `worker_views`), the two-argument

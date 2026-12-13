@@ -22,7 +22,7 @@ cargo build --release --locked --workspace --bins --features gammaloop \
   --example gammaloop_transport --example prepare_gammaloop --example synthetic_evaluator
 target/release/examples/prepare_gammaloop "$PWD/results/gg_hhh"
 python3 -m venv .venv
-.venv/bin/pip install ./process_api/python matplotlib 'psycopg[binary]'
+.venv/bin/pip install -e ./process_api/python matplotlib 'psycopg[binary]'
 .venv/bin/python -m benchmarks smoke --binary target/release/gammaboard \
   --gammaloop-state "$PWD/results/gg_hhh" --output results/smoke
 taskset -c 0-127 .venv/bin/python -m benchmarks baseline --binary target/release/gammaboard \

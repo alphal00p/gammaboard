@@ -1359,7 +1359,7 @@ where
                 .into());
             }
             if let Some(values) = &batch.feedback {
-                values.validate()?;
+                values.validate().map_err(EngineError::eval)?;
                 if values.len() != batch.batch_size {
                     return Err(
                         EngineError::engine("completed feedback sample count mismatch").into(),

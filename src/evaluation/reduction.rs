@@ -11,7 +11,7 @@ pub struct SampleOutput {
     #[serde(default, rename = "details", skip_serializing_if = "Option::is_none")]
     pub evaluation: Option<super::SampleEvaluation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub diagnostics: Option<super::GammaLoopDiagnostics>,
+    pub diagnostics: Option<gammaboard_process::SampleDiagnostics>,
     #[cfg(feature = "symbolica")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observables: Option<crate::evaluation::observables::ObservableSnapshotBundle>,
@@ -54,7 +54,12 @@ pub(super) fn evaluate_batch<T: Evaluator + ?Sized>(
     let projection = evaluator.training_projection();
     let mut observable = native.then(|| super::GammaLoopAccumulatorState {
         training_projection: projection.clone(),
-        training_auxiliary: projection.uses_auxiliary_statistics().then(|| {
+        training_auxiliary: matches!(
+            projection,
+            super::ObservableTrainingProjection::AbsSq
+                | super::ObservableTrainingProjection::Component(_)
+        )
+        .then(|| {
             Box::new(super::ScalarAccumulatorState::from_config(
                 None,
                 crate::core::AccumulatorMomentConfig::MaxOrder4,
@@ -75,7 +80,7 @@ pub(super) fn evaluate_batch<T: Evaluator + ?Sized>(
     #[cfg(feature = "symbolica")]
     let mut sparse_strata: Vec<super::observables::EventProcessingRuntime> = Vec::new();
     let mut count = 0;
-    let request = evaluator.descriptor().plan(config)?;
+    let request = super::contract::plan(&evaluator.descriptor(), config)?;
     super::evaluate_requested(evaluator, batch, &request, &mut |sample| {
         let point = batch
             .points()
@@ -103,7 +108,7 @@ pub(super) fn evaluate_batch<T: Evaluator + ?Sized>(
                 // `plan` requests the training component after real and imag.
                 Some(_) => sample.values[2],
                 None => projection
-                    .project_complex(num::Complex::new(estimated[0], estimated[1]))
+                    .project(estimated[0], estimated[1])
                     .expect("complex training projection"),
             };
             if let Some(moments) = &mut training_moments {
@@ -124,7 +129,7 @@ pub(super) fn evaluate_batch<T: Evaluator + ?Sized>(
                 values.push(projected * point.total_weight());
             }
             if let Some(diagnostics) = sample.diagnostics {
-                state.diagnostics.merge_in_place(diagnostics);
+                state.diagnostics.merge_in_place(diagnostics.into());
             }
             #[cfg(feature = "symbolica")]
             {
@@ -479,7 +484,7 @@ mod tests {
                 evaluator
                     .evaluate(
                         &batch,
-                        &crate::EvaluationRequest::values(vec!["real".into(), "imag".into()]),
+                        &crate::EvaluationRequest::values(["real", "imag"]),
                         &mut |row| {
                             numeric.push(row.values[0]);
                             Ok(())

@@ -61,6 +61,8 @@ timed copy-image cp "${scratch}/image.sif" "${build_dir}/image.sif"
 if [[ "$family" == gammaboard ]]; then
     apptainer exec --cleanenv "${build_dir}/image.sif" gammaboard build-info > "${build_dir}/build-info.json"
     timed provider-image apptainer build --mksquashfs-args "${packing[*]}" \
+        --bind "${workspace}/artifacts/download-cache:/cache" \
+        --bind "${workspace}/artifacts/build-cache:/build-cache" \
         "${scratch}/provider-smoke.sif" "${build_dir}/provider-smoke.def"
     cp "${scratch}/provider-smoke.sif" "${build_dir}/provider-smoke.sif"
     # The smoke database is throwaway. On shared storage its fsyncs (initdb, schema)

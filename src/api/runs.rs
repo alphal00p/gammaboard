@@ -2203,6 +2203,10 @@ discrete_dims = 0
                 },
             }])
             .expect_err("gammaloop accumulator should fail for scalar unit evaluator");
-        assert!(error.to_string().contains("requested components"));
+        assert!(
+            error
+                .to_string()
+                .contains("unsupported evaluation components")
+        );
     }
 }

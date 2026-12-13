@@ -115,7 +115,7 @@ jobs:
         # Private deployments need the server tools from the runner's PostgreSQL install.
         run: |
           export PATH="$(ls -d /usr/lib/postgresql/*/bin | sort -V | tail -n 1):$PATH"
-          python -m pip install ./process_api/python matplotlib
+          python -m pip install -e ./process_api/python matplotlib
           cargo build --locked --features gammaloop --example gammaloop_transport
           python -m benchmarks smoke --only gammaloop_ab gammaloop_transport hepkit \
             --binary target/debug/gammaboard --gammaloop-state "$PHYSICS/gg_hhh" \

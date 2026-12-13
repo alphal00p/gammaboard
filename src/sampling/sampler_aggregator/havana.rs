@@ -875,7 +875,7 @@ mod tests {
                     );
                     if !training {
                         sampler
-                            .feedback(&crate::sampling::Feedback::new((vec![1.0; 128]).to_vec()))
+                            .feedback(&crate::sampling::Feedback::from((vec![1.0; 128]).to_vec()))
                             .unwrap();
                     }
                 }
@@ -900,7 +900,7 @@ mod tests {
             .and_then(|generated| generated.into_batch())
             .expect("produce");
         sampler
-            .feedback(&crate::sampling::Feedback::new(
+            .feedback(&crate::sampling::Feedback::from(
                 ([1.0, 2.0, 3.0, 4.0, 5.0]).to_vec(),
             ))
             .expect("ingest");
@@ -970,11 +970,13 @@ mod tests {
                 let values: Vec<_> = (0..size).map(|i| 1.0 + i as f64).collect();
                 assert!(
                     sampler
-                        .feedback(&crate::sampling::Feedback::new(values[..size - 1].to_vec()))
+                        .feedback(&crate::sampling::Feedback::from(
+                            values[..size - 1].to_vec()
+                        ))
                         .is_err()
                 );
                 sampler
-                    .feedback(&crate::sampling::Feedback::new(values.clone()))
+                    .feedback(&crate::sampling::Feedback::from(values.clone()))
                     .unwrap();
                 assert_eq!(sampler.reusable_samples.len(), size);
             }
@@ -1001,7 +1003,7 @@ mod tests {
             .and_then(|generated| generated.into_batch())
             .expect("produce training batch");
         sampler
-            .feedback(&crate::sampling::Feedback::new(
+            .feedback(&crate::sampling::Feedback::from(
                 ([1.0, 2.0, 3.0, 4.0]).to_vec(),
             ))
             .expect("ingest training batch");
@@ -1193,7 +1195,7 @@ mod tests {
             .and_then(|generated| generated.into_batch())
             .expect("produce training batch");
         sampler
-            .feedback(&crate::sampling::Feedback::new(
+            .feedback(&crate::sampling::Feedback::from(
                 ([1.0, 2.0, 3.0, 4.0]).to_vec(),
             ))
             .expect("ingest training batch");
@@ -1258,7 +1260,7 @@ mod tests {
                 .and_then(|generated| generated.into_batch())
                 .expect("produce training batch");
             training
-                .feedback(&crate::sampling::Feedback::new(([1.0; 16]).to_vec()))
+                .feedback(&crate::sampling::Feedback::from(([1.0; 16]).to_vec()))
                 .expect("ingest training weights");
 
             let training_snapshot = crate::core::SamplingConfig {

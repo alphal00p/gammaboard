@@ -449,7 +449,8 @@ def test_native_helpers_and_provider_dependencies_are_packaged_separately(tmp_pa
     assert runtime.index("sha256sum --check") < runtime.index("tar -xzf /tmp/form.tar.gz")
     assert "python3-numpy" not in runtime
     provider = (tmp_path / "board/provider-smoke.def").read_text()
-    assert "python3-numpy" in provider and "process_api/python/src" in provider
+    assert "python3-numpy" in provider and "process_api/python/Cargo.toml" in provider
+    assert "lib_native.so" in provider and "/process_api\" /src/process_api" in provider
     standalone = render_definition(ROOT, tmp_path / "loop", family="gammaloop")
     assert "--features ufo-import" in standalone
     assert "ufo_support" not in standalone

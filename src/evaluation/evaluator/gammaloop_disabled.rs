@@ -20,7 +20,7 @@ impl GammaLoopEvaluator {
 
 impl Evaluator for GammaLoopEvaluator {
     fn descriptor(&self) -> crate::EvaluatorDescriptor {
-        crate::EvaluatorDescriptor::values(Domain::continuous(0), vec!["value".into()])
+        crate::EvaluatorDescriptor::values(Domain::continuous(0), ["value"])
     }
     fn evaluate(
         &mut self,

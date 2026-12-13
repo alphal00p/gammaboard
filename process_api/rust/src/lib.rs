@@ -36,6 +36,7 @@
 //! need a hand-written loop.
 
 pub mod batch;
+pub mod client;
 mod domain;
 mod error;
 pub mod evaluation;
@@ -49,8 +50,8 @@ pub use batch::{Batch, BatchCodec, Row, Weights};
 pub use domain::{DiscreteAxisRole, Domain, DomainBranch};
 pub use error::{Error, Result};
 pub use evaluation::{
-    EvaluationBatch, EvaluationRequest, EvaluatorDescriptor, Observables, SampleDetails,
-    SampleDiagnostics, ScalarProjection,
+    EvaluationBatch, EvaluationRequest, EvaluatorDescriptor, Observables, ResponseRow,
+    ResponseRows, SampleDetails, SampleDiagnostics, ScalarProjection,
 };
 pub use feedback::{Feedback, StratumAssignments};
 pub use log::{log, Level};

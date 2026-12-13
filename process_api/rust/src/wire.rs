@@ -38,9 +38,38 @@ pub fn write_frame(writer: &mut impl Write, json: &[u8], binary: &[u8]) -> io::R
 
 /// Read one frame as `(json, binary)`. `None` is a clean end of stream.
 pub fn read_frame(reader: &mut impl BufRead) -> io::Result<Option<(Vec<u8>, Vec<u8>)>> {
+    read_frame_with(reader, &mut |_| Ok(()))
+}
+
+/// [`read_frame`], passing every line that precedes the frame's
+/// `Content-Length` header to `on_text`: a worker that prints to stdout
+/// interleaves such lines with its frames. Lengths above the frame limits and
+/// streams that end inside a frame are errors.
+pub fn read_frame_with(
+    reader: &mut impl BufRead,
+    on_text: &mut dyn FnMut(&str) -> io::Result<()>,
+) -> io::Result<Option<(Vec<u8>, Vec<u8>)>> {
+    let Some((content_length, binary_length)) = read_header(reader, on_text)? else {
+        return Ok(None);
+    };
+    let mut json = vec![0; content_length];
+    reader.read_exact(&mut json)?;
+    let mut binary = vec![0; binary_length];
+    reader.read_exact(&mut binary)?;
+    Ok(Some((json, binary)))
+}
+
+/// Read one frame's header block and return the lengths of its JSON and binary
+/// payloads, which follow in that order. For callers that read the payloads
+/// into buffers of their own; see [`read_frame_with`] for `on_text`.
+pub fn read_header(
+    reader: &mut impl BufRead,
+    on_text: &mut dyn FnMut(&str) -> io::Result<()>,
+) -> io::Result<Option<(usize, usize)>> {
     let invalid = |message: String| io::Error::new(io::ErrorKind::InvalidData, message);
     let mut content_length = None;
     let mut binary_length = 0;
+    // Set by anything that belongs to a frame; text before one does not count.
     let mut started = false;
     loop {
         let mut line = Vec::new();
@@ -50,42 +79,60 @@ pub fn read_frame(reader: &mut impl BufRead) -> io::Result<Option<(Vec<u8>, Vec<
             .read_until(b'\n', &mut line)?;
         if read == 0 {
             return if started {
-                Err(invalid("truncated frame header".into()))
+                Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "stream ended inside a frame header",
+                ))
             } else {
                 Ok(None)
             };
         }
         if line.len() > MAX_HEADER_LINE_BYTES {
-            return Err(invalid("frame header line is too long".into()));
+            return Err(invalid(format!(
+                "frame header line exceeds protocol limit of {MAX_HEADER_LINE_BYTES} bytes"
+            )));
         }
-        started = true;
-        let line = String::from_utf8_lossy(&line);
-        let line = line.trim();
-        if line.is_empty() {
+        let line = String::from_utf8(line)
+            .map_err(|error| invalid(format!("frame header is not valid UTF-8: {error}")))?;
+        let line = line.trim_end_matches(['\r', '\n']);
+        let header = line
+            .split_once(':')
+            .map(|(name, value)| (name.trim(), value));
+        let length = |name: &str, value: &str, limit: usize| {
+            let length = value.trim().parse::<usize>().map_err(|error| {
+                invalid(format!(
+                    "invalid {name} header value {:?}: {error}",
+                    value.trim()
+                ))
+            })?;
+            if length > limit {
+                return Err(invalid(format!(
+                    "{name}={length} exceeds protocol limit of {limit} bytes"
+                )));
+            }
+            Ok(length)
+        };
+        if content_length.is_none() {
+            match header {
+                Some((name, value)) if name.eq_ignore_ascii_case("content-length") => {
+                    content_length = Some(length("Content-Length", value, MAX_JSON_FRAME_BYTES)?);
+                    started = true;
+                }
+                _ if line.trim().is_empty() => started = true,
+                _ => on_text(line)?,
+            }
+        } else if line.is_empty() {
             break;
-        }
-        let Some((name, value)) = line.split_once(':') else {
-            continue;
-        };
-        let length = || {
-            value
-                .trim()
-                .parse::<usize>()
-                .map_err(|error| invalid(format!("invalid {} header: {error}", name.trim())))
-        };
-        if name.trim().eq_ignore_ascii_case("content-length") {
-            content_length = Some(length()?);
-        } else if name.trim().eq_ignore_ascii_case("binary-length") {
-            binary_length = length()?;
+        } else if let Some((name, value)) = header {
+            if name.eq_ignore_ascii_case("binary-length") {
+                binary_length = length("Binary-Length", value, MAX_BINARY_FRAME_BYTES)?;
+            }
         }
     }
-    let content_length =
-        content_length.ok_or_else(|| invalid("missing Content-Length header".into()))?;
-    let mut json = vec![0; content_length];
-    reader.read_exact(&mut json)?;
-    let mut binary = vec![0; binary_length];
-    reader.read_exact(&mut binary)?;
-    Ok(Some((json, binary)))
+    Ok(Some((
+        content_length.expect("set before the header block ends"),
+        binary_length,
+    )))
 }
 
 /// One request from GammaBoard.

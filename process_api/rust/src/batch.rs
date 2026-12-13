@@ -106,6 +106,19 @@ impl Batch {
     }
 }
 
+/// The flat arrays of a binary block, from [`BatchCodec::decode_binary_parts`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct BatchParts {
+    pub discrete: Vec<i64>,
+    pub continuous: Vec<f64>,
+    /// Empty for [`Weights::Unit`].
+    pub weights: Vec<f64>,
+    /// One entry per sample plus a final total. `None` for a fixed-width
+    /// domain, where row `i` starts at `i * width`.
+    pub discrete_offsets: Option<Vec<usize>>,
+    pub continuous_offsets: Option<Vec<usize>>,
+}
+
 /// How the weights of a decoded batch are obtained and checked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Weights {
@@ -181,9 +194,51 @@ impl BatchCodec {
         binary: &[u8],
         weights: Weights,
     ) -> Result<Batch> {
-        let (discrete_offsets, continuous_offsets) = self.offsets(nr_samples, layout)?;
-        let (discrete_len, continuous_len) =
-            (discrete_offsets[nr_samples], continuous_offsets[nr_samples]);
+        let parts = self.decode_binary_parts(nr_samples, layout, binary, weights)?;
+        // Offsets are absent exactly for a fixed-width dimension.
+        let offsets = |explicit: Option<Vec<usize>>, width: Option<usize>| {
+            explicit.unwrap_or_else(|| {
+                let width = width.unwrap_or(0);
+                (0..=nr_samples).map(|index| index * width).collect()
+            })
+        };
+        let batch = Batch {
+            discrete_offsets: offsets(parts.discrete_offsets, self.discrete_width),
+            continuous_offsets: offsets(parts.continuous_offsets, self.continuous_width),
+            discrete: parts.discrete,
+            continuous: parts.continuous,
+            weights: if weights == Weights::Unit {
+                vec![1.0; nr_samples]
+            } else {
+                parts.weights
+            },
+        };
+        self.checked(batch, weights)
+    }
+
+    /// [`Self::decode_binary`] without [`Self::validate`] and without building
+    /// rows: the offsets and the size of the block are checked, the coordinates
+    /// and weights are not. For hosts that move the arrays into their own
+    /// batch type and validate the samples where they are consumed.
+    pub fn decode_binary_parts(
+        &self,
+        nr_samples: usize,
+        layout: Layout,
+        binary: &[u8],
+        weights: Weights,
+    ) -> Result<BatchParts> {
+        let (discrete_offsets, discrete_len) = ragged_offsets(
+            layout.xs_discrete_offsets,
+            nr_samples,
+            self.discrete_width,
+            "xs_discrete_offsets",
+        )?;
+        let (continuous_offsets, continuous_len) = ragged_offsets(
+            layout.xs_continuous_offsets,
+            nr_samples,
+            self.continuous_width,
+            "xs_continuous_offsets",
+        )?;
         let weight_len = if weights == Weights::Unit {
             0
         } else {
@@ -200,20 +255,13 @@ impl BatchCodec {
         );
         let (discrete_bytes, rest) = binary.split_at(discrete_len * 8);
         let (continuous_bytes, weight_bytes) = rest.split_at(continuous_len * 8);
-        self.checked(
-            Batch {
-                discrete: read_i64(discrete_bytes),
-                discrete_offsets,
-                continuous: read_f64(continuous_bytes),
-                continuous_offsets,
-                weights: if weights == Weights::Unit {
-                    vec![1.0; nr_samples]
-                } else {
-                    read_f64(weight_bytes)
-                },
-            },
-            weights,
-        )
+        Ok(BatchParts {
+            discrete: read_i64(discrete_bytes),
+            continuous: read_f64(continuous_bytes),
+            weights: read_f64(weight_bytes),
+            discrete_offsets,
+            continuous_offsets,
+        })
     }
 
     /// Decode the binary block of an `evaluate` request.
@@ -266,10 +314,67 @@ impl BatchCodec {
         self.validate(batch, Weights::Sampling)?;
         let mut binary =
             Vec::with_capacity((batch.discrete.len() + batch.continuous.len() + batch.len()) * 8);
-        binary.extend(batch.discrete.iter().flat_map(|value| value.to_le_bytes()));
+        extend_i64(&mut binary, &batch.discrete);
         extend_f64(&mut binary, &batch.continuous);
         extend_f64(&mut binary, &batch.weights);
         Ok((self.layout(batch), binary))
+    }
+
+    /// Encode rows straight into the binary block without building a [`Batch`]:
+    /// discrete, continuous, then the weights unless `weights` is
+    /// [`Weights::Unit`]. The rows are not validated.
+    pub fn encode_rows<'a>(
+        &self,
+        rows: impl Iterator<Item = Row<'a>> + Clone,
+        weights: Weights,
+    ) -> (Layout, Vec<u8>) {
+        let (mut samples, mut elements) = (0, 0);
+        for row in rows.clone() {
+            samples += 1;
+            elements += row.discrete.len() + row.continuous.len();
+        }
+        let weighted = weights != Weights::Unit;
+        let mut binary = Vec::with_capacity((elements + usize::from(weighted) * samples) * 8);
+        let offsets = |ragged: bool| {
+            ragged.then(|| {
+                let mut offsets = Vec::with_capacity(samples + 1);
+                offsets.push(0);
+                offsets
+            })
+        };
+        let mut discrete_offsets = offsets(self.discrete_width.is_none());
+        let mut continuous_offsets = offsets(self.continuous_width.is_none());
+        for row in rows.clone() {
+            // Rows are a few values wide: append them one by one into the
+            // reserved block rather than through the bulk helpers.
+            for value in row.discrete {
+                binary.extend_from_slice(&value.to_le_bytes());
+            }
+            if let Some(offsets) = &mut discrete_offsets {
+                offsets.push(binary.len() / 8);
+            }
+        }
+        let start = binary.len();
+        for row in rows.clone() {
+            for value in row.continuous {
+                binary.extend_from_slice(&value.to_le_bytes());
+            }
+            if let Some(offsets) = &mut continuous_offsets {
+                offsets.push((binary.len() - start) / 8);
+            }
+        }
+        if weighted {
+            for row in rows {
+                binary.extend_from_slice(&row.weight.to_le_bytes());
+            }
+        }
+        (
+            Layout {
+                xs_discrete_offsets: discrete_offsets,
+                xs_continuous_offsets: continuous_offsets,
+            },
+            binary,
+        )
     }
 
     /// Validate `batch` and return its JSON-only representation.
@@ -285,26 +390,123 @@ impl BatchCodec {
 
     /// Check every row against the domain, and the weights against `weights`.
     pub fn validate(&self, batch: &Batch, weights: Weights) -> Result<()> {
+        self.validate_slices(
+            &batch.discrete,
+            &batch.discrete_offsets,
+            &batch.continuous,
+            &batch.continuous_offsets,
+            &batch.weights,
+            weights,
+        )
+    }
+
+    /// [`Self::validate`] for flat arrays that are not in a [`Batch`], such as
+    /// the buffers of another language. `layout` follows the wire rule: offsets
+    /// are needed only for the widths the domain does not fix. `weights` is
+    /// absent exactly for [`Weights::Unit`].
+    pub fn validate_parts(
+        &self,
+        nr_samples: usize,
+        discrete: &[i64],
+        continuous: &[f64],
+        weights: Option<&[f64]>,
+        layout: Layout,
+        mode: Weights,
+    ) -> Result<()> {
         ensure!(
-            batch.continuous.iter().all(|value| value.is_finite()),
-            "continuous coordinates must be finite"
+            match weights {
+                None => mode == Weights::Unit,
+                Some(weights) => mode != Weights::Unit && weights.len() == nr_samples,
+            },
+            "batch sample count mismatch"
         );
-        ensure!(
-            batch.weights.iter().all(|weight| weight.is_finite()
-                && (weights != Weights::Sampling || *weight > 0.0)),
-            "{}",
-            if weights == Weights::Sampling {
-                "sampling weights must be finite and positive"
-            } else {
-                "weights must be finite"
+        // Fixed-width rows of a rectangular domain need no offsets to be built.
+        if let (
+            Domain::Rectangular {
+                discrete_cardinalities,
+                continuous_dims,
+                ..
+            },
+            None,
+            None,
+        ) = (
+            &self.domain,
+            &layout.xs_discrete_offsets,
+            &layout.xs_continuous_offsets,
+        ) {
+            if Some(discrete.len()) == nr_samples.checked_mul(discrete_cardinalities.len())
+                && Some(continuous.len()) == nr_samples.checked_mul(*continuous_dims)
+                && within_cardinalities(discrete, discrete_cardinalities)
+            {
+                return validate_values(continuous, weights.unwrap_or(&[]), mode);
             }
+        }
+        let (discrete_offsets, continuous_offsets) = self.offsets(nr_samples, layout)?;
+        ensure!(
+            discrete.len() == discrete_offsets[nr_samples]
+                && continuous.len() == continuous_offsets[nr_samples],
+            "coordinate length does not match offsets"
         );
-        for (index, row) in batch.rows().enumerate() {
+        self.validate_slices(
+            discrete,
+            &discrete_offsets,
+            continuous,
+            &continuous_offsets,
+            weights.unwrap_or(&[]),
+            mode,
+        )
+    }
+
+    fn validate_slices(
+        &self,
+        discrete: &[i64],
+        discrete_offsets: &[usize],
+        continuous: &[f64],
+        continuous_offsets: &[usize],
+        weights: &[f64],
+        mode: Weights,
+    ) -> Result<()> {
+        validate_values(continuous, weights, mode)?;
+        if self.rectangular_rows_are_valid(discrete, discrete_offsets, continuous_offsets) {
+            return Ok(());
+        }
+        let rows = discrete_offsets
+            .windows(2)
+            .zip(continuous_offsets.windows(2));
+        for (index, (d, c)) in rows.enumerate() {
             self.domain
-                .validate_point_parts(row.discrete, row.continuous)
+                .validate_point_parts(&discrete[d[0]..d[1]], &continuous[c[0]..c[1]])
                 .map_err(|error| Error::msg(format!("sample {index}: {error}")))?;
         }
         Ok(())
+    }
+
+    /// The common case without a walk of the domain per sample: a rectangular
+    /// domain, fixed-width rows, every discrete index within its cardinality.
+    /// `false` only means that the general check must decide and explain.
+    fn rectangular_rows_are_valid(
+        &self,
+        discrete: &[i64],
+        discrete_offsets: &[usize],
+        continuous_offsets: &[usize],
+    ) -> bool {
+        let Domain::Rectangular {
+            discrete_cardinalities,
+            continuous_dims,
+            ..
+        } = &self.domain
+        else {
+            return false;
+        };
+        let fixed = |offsets: &[usize], width: usize| {
+            offsets
+                .iter()
+                .enumerate()
+                .all(|(row, offset)| *offset == row * width)
+        };
+        fixed(discrete_offsets, discrete_cardinalities.len())
+            && fixed(continuous_offsets, *continuous_dims)
+            && within_cardinalities(discrete, discrete_cardinalities)
     }
 
     fn checked(&self, batch: Batch, weights: Weights) -> Result<Batch> {
@@ -348,8 +550,60 @@ impl BatchCodec {
     }
 }
 
+fn validate_values(continuous: &[f64], weights: &[f64], mode: Weights) -> Result<()> {
+    ensure!(
+        continuous.iter().all(|value| value.is_finite()),
+        "continuous coordinates must be finite"
+    );
+    ensure!(
+        weights
+            .iter()
+            .all(|weight| weight.is_finite() && (mode != Weights::Sampling || *weight > 0.0)),
+        "{}",
+        if mode == Weights::Sampling {
+            "sampling weights must be finite and positive"
+        } else {
+            "weights must be finite"
+        }
+    );
+    Ok(())
+}
+
+/// Whether every row of `cardinalities.len()` indices selects existing branches.
+fn within_cardinalities(discrete: &[i64], cardinalities: &[usize]) -> bool {
+    cardinalities.is_empty()
+        || discrete.chunks_exact(cardinalities.len()).all(|row| {
+            row.iter()
+                .zip(cardinalities)
+                .all(|(value, cardinality)| (0..*cardinality as i64).contains(value))
+        })
+}
+
 /// Largest batch one message may describe; bounds offset allocation.
 pub const MAX_BATCH_SAMPLES: usize = 1 << 31;
+
+/// The offsets of a ragged dimension and its total length; a fixed-width
+/// dimension is checked and yields only the length.
+fn ragged_offsets(
+    explicit: Option<Vec<usize>>,
+    nr_samples: usize,
+    width: Option<usize>,
+    key: &str,
+) -> Result<(Option<Vec<usize>>, usize)> {
+    if let (None, Some(width)) = (&explicit, width) {
+        ensure!(
+            nr_samples <= MAX_BATCH_SAMPLES,
+            "batch of {nr_samples} samples exceeds the per-message limit"
+        );
+        let len = nr_samples
+            .checked_mul(width)
+            .ok_or_else(|| Error::msg("coordinate count overflow"))?;
+        return Ok((None, len));
+    }
+    let offsets = resolve_offsets(explicit, nr_samples, width, key)?;
+    let len = offsets[nr_samples];
+    Ok((width.is_none().then_some(offsets), len))
+}
 
 fn resolve_offsets(
     explicit: Option<Vec<usize>>,
@@ -389,7 +643,20 @@ fn resolve_offsets(
 
 /// Append little-endian `f64` values.
 pub fn extend_f64(out: &mut Vec<u8>, values: &[f64]) {
-    out.extend(values.iter().flat_map(|value| value.to_le_bytes()));
+    let start = out.len();
+    out.resize(start + values.len() * 8, 0);
+    for (bytes, value) in out[start..].as_chunks_mut::<8>().0.iter_mut().zip(values) {
+        *bytes = value.to_le_bytes();
+    }
+}
+
+/// Append little-endian `i64` values.
+pub fn extend_i64(out: &mut Vec<u8>, values: &[i64]) {
+    let start = out.len();
+    out.resize(start + values.len() * 8, 0);
+    for (bytes, value) in out[start..].as_chunks_mut::<8>().0.iter_mut().zip(values) {
+        *bytes = value.to_le_bytes();
+    }
 }
 
 /// Read little-endian `f64` values from a block of whole words.

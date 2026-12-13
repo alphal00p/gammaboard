@@ -189,10 +189,10 @@ mod tests {
         let mut restored = saved.clone().restore(&domain, json!({})).unwrap();
         assert_eq!(restored.generate(5).unwrap(), Generation::Waiting);
         original
-            .feedback(&crate::sampling::Feedback::new(([1.; 7]).to_vec()))
+            .feedback(&crate::sampling::Feedback::from(([1.; 7]).to_vec()))
             .unwrap();
         restored
-            .feedback(&crate::sampling::Feedback::new(([1.; 7]).to_vec()))
+            .feedback(&crate::sampling::Feedback::from(([1.; 7]).to_vec()))
             .unwrap();
         assert_eq!(original.generate(5).unwrap(), restored.generate(5).unwrap());
         let changed = SamplingConfig {

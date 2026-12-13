@@ -2,15 +2,15 @@
 
 import json
 import math
-import struct
 from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
 
+from . import _native as backend
 from .domain import Domain
 
-EVALUATION_PROTOCOL = "gammaboard-evaluation-v4"
+EVALUATION_PROTOCOL = backend.EVALUATION_PROTOCOL
 
 
 @dataclass
@@ -20,7 +20,8 @@ class EvaluatorDescriptor:
     observables: bool = False
     details: bool = False
     diagnostics: bool = False
-    scalar_projection: str | None = None
+    # "real", "imag", "abs", "abs_sq", or {"component": name}.
+    scalar_projection: str | dict | None = None
     observable_schema: dict | None = None
 
     def __post_init__(self):
@@ -28,19 +29,7 @@ class EvaluatorDescriptor:
             self.domain = Domain.from_dict(self.domain)
         self.domain.validate()
         self.components = list(self.components)
-        if (
-            not self.components
-            or any(not isinstance(v, str) or not v.strip() for v in self.components)
-            or len(set(self.components)) != len(self.components)
-        ):
-            raise ValueError("descriptor components must be nonempty and unique")
-        if self.scalar_projection is not None and (
-            self.scalar_projection not in ("real", "imag", "abs", "abs_sq")
-            or not {"real", "imag"} <= set(self.components)
-        ):
-            raise ValueError(
-                "scalar projection requires real/imag components and a supported projection"
-            )
+        backend.validate_descriptor(json.dumps(self.to_dict()))
 
     def to_dict(self):
         result = {
@@ -65,19 +54,23 @@ class EvaluationRequest:
     diagnostics: bool = False
     weights: Any = None
 
+    def to_dict(self):
+        return {
+            "components": list(self.components),
+            "observables": self.observables,
+            "details": self.details,
+            "diagnostics": self.diagnostics,
+        }
+
+    def to_json(self):
+        """The request as the backend takes it."""
+        try:
+            return json.dumps(self.to_dict())
+        except TypeError as error:
+            raise ValueError(f"invalid evaluation request: {error}") from error
+
     def validate(self, descriptor):
-        if (
-            not self.components
-            or len(set(self.components)) != len(self.components)
-            or not set(self.components) <= set(descriptor.components)
-        ):
-            raise ValueError("unsupported evaluation components")
-        for field_name in ("observables", "details", "diagnostics"):
-            requested = getattr(self, field_name)
-            if type(requested) is not bool or (
-                requested and not getattr(descriptor, field_name)
-            ):
-                raise ValueError(f"unsupported evaluation channel: {field_name}")
+        backend.validate_request(self.to_json(), json.dumps(descriptor.to_dict()))
 
 
 @dataclass(slots=True)
@@ -343,83 +336,49 @@ def validate_batch(result, request, count):
                     _check_draw_moment(centered, mean, mean)
                     if not math.isclose(mean * mean, moment["sum"] + moment["pending"], rel_tol=1e-12):
                         raise ValueError("inconsistent inclusive moment")
-    if request.details:
-        for d in result.details:
-            _float(d["integrand_value_re"])
-            _float(d["integrand_value_im"])
-            if d.get("parameterization_jacobian") is not None:
-                _float(d["parameterization_jacobian"])
-    if request.diagnostics:
-        for d in result.diagnostics:
-            if d["count_total"] != 1:
-                raise ValueError("diagnostics must describe one sample")
-            for key in DIAGNOSTIC_COUNTS:
-                _counter(d[key], (1 << 63) - 1)
-            for key in DIAGNOSTIC_TIMES:
-                if _float(d[key]) < 0:
-                    raise ValueError("negative diagnostic timing")
-            for key in OPTIONAL_TIMES:
-                if d.get(key) is not None and _float(d[key]) < 0:
-                    raise ValueError("negative diagnostic timing")
-
 
 class EvaluationEncoder:
+    """Encode evaluate responses; the sparse definition is sent once."""
+
     def __init__(self):
         self.schema = None
-        self.sent_schema = False
+        self._encoder = backend.EvaluationEncoder()
 
     def encode(self, result, request, values):
         count = len(values)
         validate_batch(result, request, count)
-        if not (request.observables or request.details or request.diagnostics):
-            return {"__binary__": np.ascontiguousarray(values, dtype="<f8").tobytes()}
-        data = bytearray()
-
-        def optional(value):
-            data.append(int(value is not None))
-            if value is not None:
-                data.extend(struct.pack("<d", _float(value)))
-
-        for i, row in enumerate(values):
-            data.extend(np.asarray(row, dtype="<f8").tobytes())
-            if request.observables:
-                if result.observable_samples is not None:
-                    contribution = result.observable_samples[i]
-                    schema = contribution.definition
-                    if self.schema is None:
-                        self.schema = schema
-                    elif self.schema != schema:
+        channels = {}
+        if request.observables:
+            if result.observable_samples is not None:
+                definitions = [c.definition for c in result.observable_samples]
+                if definitions:
+                    if any(d != definitions[0] for d in definitions) or self.schema not in (None, definitions[0]):
                         raise ValueError("observable schema changed")
-                    payload = contribution.to_bytes()
-                    tag = 1
-                else:
-                    bundle = result.observables[i]
-                    payload = json.dumps(bundle, allow_nan=False, separators=(",", ":")).encode()
-                    tag = 0
-                data.extend(struct.pack("<BI", tag, len(payload)))
-                data.extend(payload)
-            if request.details:
-                d = result.details[i]
-                data.extend(
-                    struct.pack("<dd", d["integrand_value_re"], d["integrand_value_im"])
-                )
-                optional(d.get("parameterization_jacobian"))
-            if request.diagnostics:
-                d = result.diagnostics[i]
-                data.extend(
-                    struct.pack(
-                        "<9q5d",
-                        *[d[key] for key in DIAGNOSTIC_COUNTS],
-                        *[d[key] for key in DIAGNOSTIC_TIMES],
-                    )
-                )
-                for key in OPTIONAL_TIMES:
-                    optional(d.get(key))
-        response = {"__binary__": bytes(data)}
-        if self.schema is not None and not self.sent_schema:
+                    self.schema = definitions[0]
+                channels["definition"] = _dumps(self.schema)
+                channels["samples"] = [c.to_bytes() for c in result.observable_samples]
+            else:
+                channels["snapshots"] = _dumps(result.observables)
+        for name in ("details", "diagnostics"):
+            if getattr(request, name):
+                channels[name] = _dumps(getattr(result, name))
+        binary, send_schema = self._encoder.encode(
+            request.to_json(),
+            count,
+            np.require(values, dtype=np.float64, requirements=["C_CONTIGUOUS", "ALIGNED"]),
+            **channels,
+        )
+        response = {"__binary__": binary}
+        if send_schema:
             response["observable_schema"] = self.schema
-            self.sent_schema = True
         return response
+
+
+def _dumps(value):
+    try:
+        return json.dumps(value, allow_nan=False, separators=(",", ":"))
+    except TypeError as error:
+        raise ValueError(f"evaluation output is not JSON: {error}") from error
 
 
 class EvaluationDecoder:
@@ -440,55 +399,26 @@ class EvaluationDecoder:
                 raise ValueError("observable_schema must be a sparse definition")
             self.schema = schema
             self.received_schema = True
-        position = 0
-
-        def read(fmt):
-            nonlocal position
-            size = struct.calcsize(fmt)
-            if position + size > len(binary):
-                raise ValueError("truncated evaluation binary")
-            value = struct.unpack_from(fmt, binary, position)
-            position += size
-            return value
-
-        def optional():
-            (tag,) = read("<B")
-            if tag not in (0, 1):
-                raise ValueError("invalid optional tag")
-            return read("<d")[0] if tag else None
-
         rows = []
-        for _ in range(count):
-            row = {"values": list(read("<" + "d" * len(request.components)))}
-            if request.observables:
-                tag, size = read("<BI")
-                if size > len(binary) - position:
-                    raise ValueError("truncated observable frame")
-                payload = binary[position:position + size]
-                position += size
+        for values, observable, details, diagnostics in backend.decode_rows(
+            request.to_json(), count, binary
+        ):
+            row = {"values": values}
+            if observable is not None:
+                tag, payload = observable
                 if tag == 0:
                     row["observables"] = json.loads(payload)
                 elif tag == 1:
                     if self.schema is None:
                         raise ValueError("missing observable definition")
-                    row["observable_sample"] = ObservableContribution(self.schema, bytes(payload))
+                    row["observable_sample"] = ObservableContribution(self.schema, payload)
                 else:
                     raise ValueError("unsupported observable representation")
-            if request.details:
-                re, im = read("<dd")
-                row["details"] = dict(
-                    integrand_value_re=re,
-                    integrand_value_im=im,
-                    parameterization_jacobian=optional(),
-                )
-            if request.diagnostics:
-                d = dict(zip(DIAGNOSTIC_COUNTS, read("<9q")))
-                d.update(zip(DIAGNOSTIC_TIMES, read("<5d")))
-                d.update((key, optional()) for key in OPTIONAL_TIMES)
-                row["diagnostics"] = d
+            if details is not None:
+                row["details"] = details
+            if diagnostics is not None:
+                row["diagnostics"] = diagnostics
             rows.append(row)
-        if position != len(binary):
-            raise ValueError("trailing evaluation binary")
         result = EvaluationBatch(
             values=np.asarray([r["values"] for r in rows], dtype=float).reshape(
                 count, len(request.components)

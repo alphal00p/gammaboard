@@ -177,8 +177,12 @@ pub fn measure(options: Config) -> Result<Value> {
                 },
                 repetitions,
             )?;
-            let values = crate::sampling::Feedback::new(
-                batch.points().iter().map(|p| p.continuous[0]).collect(),
+            let values = crate::sampling::Feedback::from(
+                batch
+                    .points()
+                    .iter()
+                    .map(|p| p.continuous[0])
+                    .collect::<Vec<f64>>(),
             );
             let ingest = if feedback {
                 time_calls(

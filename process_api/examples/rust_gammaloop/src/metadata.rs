@@ -166,7 +166,7 @@ impl Description {
     pub fn descriptor(&self, params: &GammaLoopParams) -> Result<EvaluatorDescriptor, Error> {
         let components = self.observable_components(params)?;
         let mut descriptor = EvaluatorDescriptor {
-            scalar_projection: Some((&params.training_projection).into()),
+            scalar_projection: Some(params.training_projection.clone()),
             ..EvaluatorDescriptor::values(self.domain.clone(), ["real", "imag"])
         };
         use gammaloop_api::state_metadata::OutputComponent;

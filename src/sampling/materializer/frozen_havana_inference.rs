@@ -103,7 +103,7 @@ mod tests {
             .and_then(|generated| generated.into_batch())
             .expect("produce training batch");
         training
-            .feedback(&crate::sampling::Feedback::new(
+            .feedback(&crate::sampling::Feedback::from(
                 ([1.0, 2.0, 3.0, 4.0]).to_vec(),
             ))
             .expect("ingest training weights");

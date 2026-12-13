@@ -72,7 +72,8 @@ The default build includes `symbolica`; `gammaloop` is opt-in with
 `--features gammaloop` or `nix develop .#gammaloop`. See [build features](deployment.md#build-features)
 for smaller builds; their domains, stratification and process interfaces are unchanged.
 
-Prepare the two optional dependencies once in the worker environment:
+Prepare the two optional dependencies once in the worker environment (the SDK
+compiles its Rust backend, so `cargo` must be on `PATH`):
 
 ```bash
 python3 -m pip install ./process_api/python

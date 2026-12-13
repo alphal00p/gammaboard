@@ -78,9 +78,7 @@ def test_inhomogeneous_domain_and_offsets_are_rejected():
             }
         ).require_rectangular_shape()
     with pytest.raises(ValueError, match="fixed width 2"):
-        BatchCodec(RectangularDomain((), 0)).offsets(
-            {"offsets": [0, 1, 4]}, "offsets", 2, 2
-        )
+        _decode_pairs([0, 1, 4])
 
 
 def test_user_object_initialization_and_restore():
@@ -148,19 +146,29 @@ def test_discrete_subspaces_decode_wire_shape():
     ) == [{0: 2}, {1: 3}]
 
 
+def _decode_pairs(offsets):
+    """Two samples of a two-dimensional continuous domain, with optional offsets."""
+    import struct
+
+    params = {"nr_samples": 2}
+    if offsets is not None:
+        params["xs_continuous_offsets"] = offsets
+    return BatchCodec(RectangularDomain((), 2)).decode(
+        params, struct.pack("<4d", 0.1, 0.2, 0.3, 0.4)
+    )
+
+
 @pytest.mark.parametrize("offsets", [None, [0, 2, 4]])
 def test_homogeneous_offsets_may_be_omitted(offsets):
-    params = {} if offsets is None else {"offsets": offsets}
-    BatchCodec(RectangularDomain((), 0)).offsets(params, "offsets", 2, 2)
+    batch = _decode_pairs(offsets)
+    assert batch.xs_continuous.tolist() == [[0.1, 0.2], [0.3, 0.4]]
 
 
 # Wrong length, nonzero start, and well-formed offsets that miss the fixed width.
 @pytest.mark.parametrize("offsets", [[0, 2], [1, 2, 4], [0, 3, 4]])
 def test_explicit_homogeneous_offsets_keep_shape_validation(offsets):
-    with pytest.raises(ValueError, match="offsets|fixed width"):
-        BatchCodec(RectangularDomain((), 0)).offsets(
-            {"offsets": offsets}, "offsets", 2, 2
-        )
+    with pytest.raises(ValueError, match="offsets|fixed width|input length"):
+        _decode_pairs(offsets)
 
 
 def test_sampler_binary_frame_handles_strided_endian_and_empty_arrays():

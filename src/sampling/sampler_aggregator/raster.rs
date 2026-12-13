@@ -636,7 +636,7 @@ impl<G: RasterGeometry> Sampler for PdfAdaptationRasterSampler<G> {
 
     fn feedback(&mut self, feedback: &crate::sampling::Feedback) -> Result<(), EngineError> {
         if self.output_state.strata.is_some() {
-            feedback.validate()?;
+            feedback.validate().map_err(EngineError::eval)?;
             return self.record_strata(feedback);
         }
         let training_values = &feedback.unmasked_values;
@@ -1182,7 +1182,7 @@ mod tests {
         .expect("build pdf adaptation sampler");
 
         sampler
-            .feedback(&crate::sampling::Feedback::new(([2.0, 4.0]).to_vec()))
+            .feedback(&crate::sampling::Feedback::from(([2.0, 4.0]).to_vec()))
             .expect("ingest weights");
         let output = sampler
             .persisted_output()
@@ -1237,7 +1237,7 @@ mod tests {
         .expect("build pdf adaptation sampler");
 
         sampler
-            .feedback(&crate::sampling::Feedback::new(([f64::NAN, 4.0]).to_vec()))
+            .feedback(&crate::sampling::Feedback::from(([f64::NAN, 4.0]).to_vec()))
             .expect("ingest weights");
         let output = sampler
             .persisted_output()

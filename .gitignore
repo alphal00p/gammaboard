@@ -1,4 +1,8 @@
 process_api/python/build/
+process_api/python/target/
+process_api/python/dist/
+# The compiled backend of an editable install (pip install -e process_api/python).
+process_api/python/src/gammaboard_process/_native*.so
 process_api/python/src/*.egg-info/
 /resources/*
 !/resources/templates/

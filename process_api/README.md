@@ -8,6 +8,9 @@ the SDK into the worker environment from the same revision as GammaBoard:
 python -m pip install ./process_api/python
 ```
 
+The package compiles the Rust SDK's codecs, so this needs a Rust toolchain; see
+[backends](python/README.md#backends) for the pure-Python fallback and wheels.
+
 | Reference | Contents |
 | --- | --- |
 | [Integration guide and evaluator checker](integration.md) | Weight ownership, discrete measure, component order, padding, constants and conformance checks |
@@ -175,7 +178,7 @@ values are errors. There is no global PDF normalization hook.
 
 [check_sampler.py](check_sampler.py) checks the process protocol and checkpoint
 lifecycle without a GammaBoard server or database. Install NumPy and the SDK in
-the checker environment (`pip install ./process_api/python`). Executable workers
+the checker environment (`pip install -e ./process_api/python`; the checkers import this checkout, and `-e` builds the compiled module into it). Executable workers
 use their own interpreter and dependencies.
 
 ```bash

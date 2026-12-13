@@ -31,12 +31,7 @@ pub struct Point {
 }
 
 /// Evaluation information retained with an extreme contribution, never with inputs.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct SampleEvaluation {
-    pub integrand_value_re: f64,
-    pub integrand_value_im: f64,
-    pub parameterization_jacobian: Option<f64>,
-}
+pub use gammaboard_process::SampleDetails as SampleEvaluation;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DiagnosticStratum {
@@ -287,7 +282,9 @@ impl BatchResult {
 
     pub(crate) fn validate_values(&self) -> Result<(), crate::core::EngineError> {
         if let Some(feedback) = &self.feedback {
-            feedback.validate()?;
+            feedback
+                .validate()
+                .map_err(crate::core::EngineError::eval)?;
         }
         self.accumulator.validate_values()
     }
@@ -352,7 +349,7 @@ mod tests {
     #[test]
     fn training_values_roundtrip_binary() {
         let result = BatchResult::new(
-            Some(crate::sampling::Feedback::new(vec![1.0, 2.0, 3.5])),
+            Some(crate::sampling::Feedback::from(vec![1.0, 2.0, 3.5])),
             AccumulatorState::from_config(&crate::AccumulatorConfig::scalar()),
         );
         let bytes = result.feedback_to_bytes().expect("encode values");
@@ -376,7 +373,7 @@ mod tests {
     #[test]
     fn validation_rejects_non_finite_training_feedback() {
         let result = BatchResult::new(
-            Some(crate::sampling::Feedback::new(vec![
+            Some(crate::sampling::Feedback::from(vec![
                 1.0,
                 f64::NAN,
                 f64::INFINITY,
@@ -398,7 +395,7 @@ mod tests {
         assert!(result.validate_for_batch(3, false).is_err());
         assert!(result.validate_for_batch(2, true).is_err());
         result.validate_for_batch(2, false).unwrap();
-        let result = BatchResult::new(Some(crate::sampling::Feedback::new(vec![1., 2.])), state);
+        let result = BatchResult::new(Some(crate::sampling::Feedback::from(vec![1., 2.])), state);
         assert!(result.validate_for_batch(2, false).is_err());
         result.validate_for_batch(2, true).unwrap();
     }

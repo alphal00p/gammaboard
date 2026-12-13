@@ -1,3 +1,14 @@
+from importlib import import_module
+
+try:
+    import_module("._native", __name__)
+except ImportError as error:
+    raise ImportError(
+        "gammaboard_process needs its compiled module, which is built on installation: "
+        "run `python -m pip install ./process_api/python`, or with `-e` when the package "
+        "is imported from a source checkout (PYTHONPATH=process_api/python/src)"
+    ) from error
+
 from .domain import (
     Domain,
     RectangularDomain,

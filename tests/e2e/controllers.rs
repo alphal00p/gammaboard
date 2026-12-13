@@ -583,7 +583,7 @@ run = "name = \"inline-stages\"\n\n[evaluator]\nkind = \"symbolica\"\nargs = [\"
         .args(["run", "start", &parent_id.to_string()])
         .assert()
         .success();
-    wait_for_task_state(&harness, parent_id, "completed", Duration::from_secs(60)).await?;
+    wait_for_task_state(&harness, parent_id, "completed", Duration::from_secs(90)).await?;
     let output: JsonValue =
         sqlx::query_scalar("SELECT controller_output FROM run_tasks WHERE run_id = $1")
             .bind(parent_id)

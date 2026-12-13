@@ -6,8 +6,10 @@ import sys
 import traceback
 from typing import Any
 
-PROTOCOL = "gammaboard-jsonrpc-v10"
-JSON_RPC_VERSION = "2.0"
+from . import _native as backend
+
+PROTOCOL = backend.PROTOCOL
+JSON_RPC_VERSION = backend.JSON_RPC_VERSION
 
 
 class ProtocolIo:
@@ -15,6 +17,8 @@ class ProtocolIo:
         # The framed protocol owns the real stdout (fd 1); keep a private copy
         # and route user `print()` to the host log at INFO instead.
         self.stdout = os.fdopen(os.dup(1), "wb", buffering=0)
+        # The backend parses frames and enforces the protocol's size limits.
+        self.reader = backend.FrameReader(sys.stdin.buffer)
         from .log import install_print_redirect
 
         install_print_redirect("info")
@@ -33,28 +37,11 @@ class ProtocolIo:
             self.stdout.write(binary)
 
     def read_frame(self) -> tuple[dict[str, Any], bytes] | None:
-        content_length: int | None = None
-        binary_length = 0
-        while True:
-            line = sys.stdin.buffer.readline()
-            if not line:
-                return None
-            decoded = line.decode("ascii", errors="replace").strip()
-            if not decoded:
-                if content_length is not None:
-                    break
-                continue
-            name, sep, value = decoded.partition(":")
-            if not sep:
-                continue
-            key = name.strip().lower()
-            if key == "content-length":
-                content_length = int(value.strip())
-            elif key == "binary-length":
-                binary_length = int(value.strip())
-        body = _read_exact(content_length or 0)
-        binary = _read_exact(binary_length) if binary_length else b""
-        return json.loads(body.decode("utf-8")), binary
+        frame = self.reader.read_frame()
+        if frame is None:
+            return None
+        body, binary = frame
+        return json.loads(body), binary
 
     def send_result(
         self, req_id: Any, result: dict[str, Any], binary: bytes = b""
@@ -69,24 +56,12 @@ class ProtocolIo:
                 "jsonrpc": JSON_RPC_VERSION,
                 "id": req_id,
                 "error": {
-                    "code": -32000,
+                    "code": backend.ERROR_CODE,
                     "message": f"{type(exc).__name__}: {exc}",
                     "data": {"traceback": traceback.format_exc(limit=8)},
                 },
             }
         )
-
-
-def _read_exact(length: int) -> bytes:
-    chunks = []
-    remaining = length
-    while remaining > 0:
-        chunk = sys.stdin.buffer.read(remaining)
-        if not chunk:
-            raise EOFError("worker stdin closed mid-frame")
-        chunks.append(chunk)
-        remaining -= len(chunk)
-    return b"".join(chunks)
 
 
 def instantiate_user_object(

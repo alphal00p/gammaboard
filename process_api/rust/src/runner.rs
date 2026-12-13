@@ -5,12 +5,12 @@ use std::io::{self, BufRead, Write};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
-use crate::batch::{json_batch, read_f64, read_u64, JsonBatch, Layout};
+use crate::batch::{json_batch, JsonBatch, Layout};
 use crate::evaluation::{EvaluationEncoder, EVALUATION_PROTOCOL};
 use crate::{
     ensure, wire, BatchCodec, BatchTransform, Domain, Error, EvaluationRequest, Evaluator,
     EvaluatorDescriptor, Feedback, Generation, Materializer, Result, Sampler, SamplerInit,
-    StratumAssignments, Subspace, Weights,
+    Subspace, Weights,
 };
 
 type Reply = (Value, Vec<u8>);
@@ -254,42 +254,6 @@ fn probabilities(values: Option<Vec<Option<f64>>>, size: usize, mass: bool) -> R
     plain(json!({"values": values}))
 }
 
-fn feedback(params: &Value, binary: &[u8]) -> Result<Feedback> {
-    #[derive(Deserialize)]
-    struct Params {
-        nr_values: usize,
-        #[serde(default)]
-        stratum_prefixes: Option<Vec<Vec<i64>>>,
-    }
-    let params = Params::deserialize(params)?;
-    let words = if params.stratum_prefixes.is_some() {
-        3
-    } else {
-        1
-    };
-    ensure!(
-        params.nr_values.checked_mul(8 * words) == Some(binary.len()),
-        "invalid feedback length"
-    );
-    let (values, labels) = binary.split_at(params.nr_values * 8);
-    let strata = match params.stratum_prefixes {
-        None => None,
-        Some(prefixes) => {
-            let labels = read_u64(labels)
-                .into_iter()
-                .map(usize::try_from)
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            let (requested, actual) = labels.split_at(params.nr_values);
-            Some(StratumAssignments {
-                prefixes,
-                requested: requested.to_vec(),
-                actual: actual.to_vec(),
-            })
-        }
-    };
-    Feedback::new(read_f64(values), strata)
-}
-
 impl<S: Sampler> Handler for SamplerHandler<S> {
     fn handle(&mut self, method: &str, params: Value, binary: &[u8]) -> Result<Reply> {
         if method == "initialize" {
@@ -365,7 +329,7 @@ impl<S: Sampler> Handler for SamplerHandler<S> {
                 Ok((result, binary))
             }
             "feedback" => {
-                sampler.feedback(feedback(&params, binary)?)?;
+                sampler.feedback(Feedback::decode(&params, binary)?)?;
                 plain(json!({"ok": true}))
             }
             "pdf" => {

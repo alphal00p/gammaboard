@@ -937,10 +937,7 @@ async fn get_run_task_output(
     }) {
         return Err(ApiError::BadRequest("Unknown task output section".into()));
     }
-    let cached = if request.phase == TaskOutputPhase::Current
-        && request.section.is_some()
-        && request.request.panel_actions.is_empty()
-    {
+    let cached = if request.phase == TaskOutputPhase::Current && request.section.is_some() {
         let key = serde_json::json!({"section":request.section,"limit":limit,"state":request.request.panel_state});
         let cache = resources::task::CachedTask::new(
             state.store.pool(),
@@ -962,7 +959,6 @@ async fn get_run_task_output(
     };
     if request.phase == TaskOutputPhase::Current
         && request.section.as_deref() == Some("observables")
-        && request.request.panel_actions.is_empty()
         && let Some(response) = resources::observables::task_panels(
             state.store.pool(),
             run_id,

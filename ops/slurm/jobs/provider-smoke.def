@@ -1,11 +1,39 @@
 Bootstrap: localimage
-From: @RUNTIME_IMAGE@
+From: @BUILDER_IMAGE@
+Stage: builder
 
 %setup
     mkdir -p "${APPTAINER_ROOTFS:?}/cache" "${APPTAINER_ROOTFS}/build-cache"
 
 %files
-    @PROVIDER_SDK@ /opt/provider/sdk
+    @PROVIDER_SDK@ /src/process_api
+
+%post
+    set -eux
+    # The Python SDK is a compiled package: build its Rust module as pip would.
+    export PATH=/usr/local/cargo/bin:/usr/local/bin:$PATH
+    export RUSTUP_HOME=/usr/local/rustup
+    export CARGO_HOME=/cache/cargo
+    export CARGO_TARGET_DIR=/build-cache/provider-sdk/target
+    export RUSTFLAGS='-C target-cpu=x86-64'
+    cargo build --release --locked --manifest-path /src/process_api/python/Cargo.toml \
+        --features pyo3/extension-module
+    mkdir -p /out
+    cp -a /src/process_api/python/src/gammaboard_process /out/gammaboard_process
+    find /out -name '_native*.so' -delete
+    install -m755 "${CARGO_TARGET_DIR}/release/lib_native.so" /out/gammaboard_process/_native.abi3.so
+
+Bootstrap: localimage
+From: @RUNTIME_IMAGE@
+Stage: runtime
+
+%setup
+    mkdir -p "${APPTAINER_ROOTFS:?}/cache" "${APPTAINER_ROOTFS}/build-cache"
+
+%files from builder
+    /out/gammaboard_process /opt/provider/sdk/gammaboard_process
+
+%files
     @PROVIDER_DEMO@ /opt/provider/demo_sampler.py
     @PROVIDER_RUNNER@ /opt/provider/run_sampler.py
 

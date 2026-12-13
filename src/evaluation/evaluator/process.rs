@@ -5,7 +5,9 @@ use crate::Domain;
 use crate::core::EngineError;
 use crate::evaluation::{Batch, Evaluator};
 use crate::process_runtime::{build_process_worker_command, default_process_args};
-use crate::process_worker::{PROCESS_PROTOCOL, ProcessWorker};
+use crate::process_worker::ProcessWorker;
+use gammaboard_process::batch::{BatchCodec, Layout, Row, Weights};
+use gammaboard_process::client;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -21,7 +23,7 @@ pub struct ProcessEvaluatorParams {
 impl ProcessEvaluatorParams {
     pub(crate) fn resolve_descriptor(&self) -> Result<crate::EvaluatorDescriptor, EngineError> {
         if let Some(descriptor) = &self.descriptor {
-            descriptor.validate()?;
+            descriptor.validate().map_err(EngineError::build)?;
             if self
                 .domain
                 .as_ref()
@@ -78,26 +80,42 @@ impl Evaluator for ProcessEvaluator {
         request: &crate::EvaluationRequest,
         emit: &mut dyn FnMut(crate::SampleOutput) -> Result<(), EngineError>,
     ) -> Result<(), EngineError> {
-        request.validate(&self.descriptor())?;
-        let mut inputs = pack_eval_inputs(batch, &self.worker.domain);
-        let mut params = serde_json::json!({"nr_samples":batch.len(),"outputs":request});
-        add_required_offsets(&mut params, &inputs);
-        if request.observables {
-            params["observable_weights"] = serde_json::json!(true);
-            inputs.binary.extend(
-                batch
-                    .points()
-                    .iter()
-                    .flat_map(|point| point.total_weight().to_le_bytes()),
-            );
-        }
+        request
+            .validate(&self.worker.descriptor)
+            .map_err(EngineError::invalid_input)?;
+        let weights = if request.observables {
+            Weights::Observable
+        } else {
+            Weights::Unit
+        };
+        // The encoder walks the rows several times; multiply the weight
+        // factors once, and only when the weights are sent.
+        let totals: Vec<f64> = if request.observables {
+            batch
+                .points()
+                .iter()
+                .map(|point| point.total_weight())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let rows = batch.points().iter().enumerate().map(|(index, point)| Row {
+            discrete: &point.discrete,
+            continuous: &point.continuous,
+            weight: totals.get(index).copied().unwrap_or(1.0),
+        });
+        let (layout, inputs) = self.worker.codec.encode_rows(rows, weights);
+        let params = EvaluateParams {
+            nr_samples: batch.len(),
+            outputs: request,
+            observable_weights: request.observables,
+            layout,
+        };
         let (response, binary) = self
             .worker
             .process
             .request_typed_with_binary::<crate::evaluation::wire::EvaluationResponse>(
-                "evaluate",
-                params,
-                &inputs.binary,
+                "evaluate", &params, &inputs,
             )
             .map_err(EngineError::eval)?;
         self.worker
@@ -106,71 +124,20 @@ impl Evaluator for ProcessEvaluator {
     }
 }
 
-struct PackedEvalInputs {
-    binary: Vec<u8>,
-    xs_discrete_offsets: Option<Vec<usize>>,
-    xs_continuous_offsets: Option<Vec<usize>>,
-}
-
-/// Write coordinates directly into the wire block, discrete values first.
-/// Fixed-width dimensions need no offsets; ragged dimensions retain them.
-fn pack_eval_inputs(batch: &Batch, domain: &Domain) -> PackedEvalInputs {
-    let elements: usize = batch
-        .points()
-        .iter()
-        .map(|point| point.discrete.len() + point.continuous.len())
-        .sum();
-    let mut binary = Vec::with_capacity(elements * 8);
-    let mut discrete_offsets = domain
-        .fixed_discrete_depth()
-        .is_none()
-        .then(|| Vec::with_capacity(batch.len() + 1));
-    let mut continuous_offsets = domain
-        .fixed_continuous_dims()
-        .is_none()
-        .then(|| Vec::with_capacity(batch.len() + 1));
-    if let Some(offsets) = &mut discrete_offsets {
-        offsets.push(0);
-    }
-    for point in batch.points() {
-        for value in &point.discrete {
-            binary.extend_from_slice(&value.to_le_bytes());
-        }
-        if let Some(offsets) = &mut discrete_offsets {
-            offsets.push(binary.len() / 8);
-        }
-    }
-    let continuous_start = binary.len();
-    if let Some(offsets) = &mut continuous_offsets {
-        offsets.push(0);
-    }
-    for point in batch.points() {
-        for value in &point.continuous {
-            binary.extend_from_slice(&value.to_le_bytes());
-        }
-        if let Some(offsets) = &mut continuous_offsets {
-            offsets.push((binary.len() - continuous_start) / 8);
-        }
-    }
-    PackedEvalInputs {
-        binary,
-        xs_discrete_offsets: discrete_offsets,
-        xs_continuous_offsets: continuous_offsets,
-    }
-}
-
-fn add_required_offsets(params: &mut Value, inputs: &PackedEvalInputs) {
-    if let Some(offsets) = &inputs.xs_discrete_offsets {
-        params["xs_discrete_offsets"] = serde_json::json!(offsets);
-    }
-    if let Some(offsets) = &inputs.xs_continuous_offsets {
-        params["xs_continuous_offsets"] = serde_json::json!(offsets);
-    }
+/// The parameters of one `evaluate` request; the coordinates travel as binary.
+#[derive(Serialize)]
+struct EvaluateParams<'a> {
+    nr_samples: usize,
+    outputs: &'a crate::EvaluationRequest,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    observable_weights: bool,
+    #[serde(flatten)]
+    layout: Layout,
 }
 
 struct ProcessRuntimeWorker {
     process: ProcessWorker,
-    domain: Domain,
+    codec: BatchCodec,
     metadata: Value,
     descriptor: crate::EvaluatorDescriptor,
     decoder: crate::evaluation::wire::Decoder,
@@ -188,9 +155,12 @@ impl ProcessRuntimeWorker {
             "process evaluator",
             params.process.shutdown_grace_seconds,
         )?;
-        let response = process.request("initialize", serde_json::json!({
-            "protocol":PROCESS_PROTOCOL,"role":"evaluator","domain":params.domain,"args":params.process.args
-        })).map_err(EngineError::build)?;
+        let response = process
+            .request(
+                "initialize",
+                client::initialize("evaluator", params.domain.as_ref(), &params.process.args),
+            )
+            .map_err(EngineError::build)?;
         let protocol = response.get("evaluation_protocol").and_then(Value::as_str);
         if protocol != Some(crate::evaluation::contract::EVALUATION_PROTOCOL) {
             return Err(EngineError::build(format!(
@@ -205,7 +175,7 @@ impl ProcessRuntimeWorker {
                 .ok_or_else(|| EngineError::build("missing evaluator descriptor"))?,
         )
         .map_err(|e| EngineError::build(e.to_string()))?;
-        descriptor.validate()?;
+        descriptor.validate().map_err(EngineError::build)?;
         if params
             .domain
             .as_ref()
@@ -222,81 +192,25 @@ impl ProcessRuntimeWorker {
         }
         let decoder =
             crate::evaluation::wire::Decoder::with_schema(descriptor.observable_schema.clone());
-        let metadata = Self::expect_ack(response).map_err(EngineError::build)?;
+        client::expect_ack(&response).map_err(EngineError::build)?;
+        let metadata = response
+            .get("metadata")
+            .cloned()
+            .unwrap_or_else(default_process_args);
         Ok(Self {
             process,
-            domain: descriptor.domain.clone(),
+            codec: BatchCodec::new(descriptor.domain.clone()).map_err(EngineError::build)?,
             metadata,
             descriptor,
             decoder,
         })
     }
-
-    fn expect_ack(response: Value) -> Result<Value, String> {
-        if response.get("ok").and_then(Value::as_bool).unwrap_or(false) {
-            return Ok(response
-                .get("metadata")
-                .cloned()
-                .unwrap_or_else(default_process_args));
-        }
-        Err("process worker initialize result missing ok=true".to_string())
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ProcessEvaluatorParams, ProcessRuntimeWorker};
-    use crate::Domain;
-    use crate::{Batch, Point};
+    use super::ProcessEvaluatorParams;
     use serde_json::json;
-
-    #[test]
-    fn eval_input_pack_preserves_fixed_width_coordinates() {
-        let batch = Batch::new(vec![
-            Point::new(vec![0.5, 1.5], vec![0, 1], 1.0),
-            Point::new(vec![2.5, 3.5], vec![2, 3], 1.0),
-        ]);
-        let inputs = super::pack_eval_inputs(&batch, &Domain::rectangular(2, 2));
-        assert!(inputs.xs_discrete_offsets.is_none());
-        assert!(inputs.xs_continuous_offsets.is_none());
-        let packed = inputs.binary;
-        // 4 i64 + 4 f64 = 64 bytes; discrete block first.
-        assert_eq!(packed.len(), 4 * 8 + 4 * 8);
-        assert_eq!(&packed[0..8], &0_i64.to_le_bytes());
-        assert_eq!(&packed[24..32], &3_i64.to_le_bytes());
-        assert_eq!(&packed[32..40], &0.5_f64.to_le_bytes());
-    }
-
-    #[test]
-    fn eval_offsets_are_omitted_only_for_fixed_domain_dimensions() {
-        let batch = Batch::new(vec![
-            Point::new(vec![0.5], vec![0], 1.0),
-            Point::new(vec![1.5, 2.5], vec![1, 1], 1.0),
-        ]);
-        let ragged_domain = Domain::discrete(
-            None,
-            [
-                crate::DomainBranch {
-                    index: 0,
-                    domain: Box::new(Domain::continuous(1)),
-                },
-                crate::DomainBranch {
-                    index: 1,
-                    domain: Box::new(Domain::rectangular(2, 1)),
-                },
-            ],
-        );
-        let mut ragged_params = json!({});
-        let inputs = super::pack_eval_inputs(&batch, &ragged_domain);
-        super::add_required_offsets(&mut ragged_params, &inputs);
-        assert_eq!(
-            ragged_params,
-            json!({
-                "xs_discrete_offsets": [0, 1, 3],
-                "xs_continuous_offsets": [0, 1, 3],
-            })
-        );
-    }
 
     #[test]
     fn process_evaluator_deserializes_command_and_args() {
@@ -360,23 +274,5 @@ domain = { discrete = { axis_label = "d0", branches = [
             params.domain.as_ref().unwrap().fixed_rectangular_dims(),
             None
         );
-    }
-
-    #[test]
-    fn process_evaluator_initialize_metadata_defaults_to_empty_object() {
-        let metadata = ProcessRuntimeWorker::expect_ack(json!({"ok": true}))
-            .expect("initialize ack should parse");
-        assert_eq!(metadata, json!({}));
-    }
-
-    #[test]
-    fn process_evaluator_initialize_metadata_roundtrips() {
-        let metadata = json!({"space": "momentum", "loop_count": 2});
-        let parsed = ProcessRuntimeWorker::expect_ack(json!({
-            "ok": true,
-            "metadata": metadata,
-        }))
-        .expect("initialize ack should parse");
-        assert_eq!(parsed, metadata);
     }
 }

@@ -416,7 +416,9 @@ impl Evaluator for SymbolicaEngine {
         request: &crate::EvaluationRequest,
         emit: &mut dyn FnMut(crate::SampleOutput) -> Result<(), EngineError>,
     ) -> Result<(), EngineError> {
-        request.validate(&self.descriptor())?;
+        request
+            .validate(&self.descriptor())
+            .map_err(EngineError::invalid_input)?;
         let full = self.vector_components.clone().unwrap_or_else(|| {
             if request.components == ["value"] {
                 vec!["value".into()]

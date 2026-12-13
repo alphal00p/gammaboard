@@ -171,18 +171,15 @@ test("a session change discards reads completed while credentials were changing"
 });
 
 
-test("pure task requests deduplicate by selection and revision, while actions never deduplicate", async () => {
+test("task requests deduplicate by selection and revision", async () => {
   const releases=[];
   const fetch=vi.fn().mockImplementation(()=>new Promise(resolve=>releases.push(()=>resolve({ok:true,json:async()=>({})}))));
   vi.stubGlobal("fetch",fetch);
   const first=fetchRunTaskPanels(55,"66",{section:"observables",revision:"v1"});
   const same=fetchRunTaskPanels(55,"66",{section:"observables",revision:"v1"});
   const selected=fetchRunTaskPanels(55,"66",{section:"observables",revision:"v1",panelState:{selected:"x"}});
-  const action={panelActions:[{panel_id:"x",action_id:"go"}]};
-  const action1=fetchRunTaskPanels(55,"66",action);
-  const action2=fetchRunTaskPanels(55,"66",action);
   await Promise.resolve();
-  expect(fetch).toHaveBeenCalledTimes(4);
+  expect(fetch).toHaveBeenCalledTimes(2);
   releases.forEach(f=>f());
-  await Promise.all([first,same,selected,action1,action2]);
+  await Promise.all([first,same,selected]);
 });

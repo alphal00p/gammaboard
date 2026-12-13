@@ -237,7 +237,7 @@ impl EvaluatorConfig {
             ),
             Self::ProcessEvaluator { params } => return params.resolve_descriptor(),
         };
-        d.validate()?;
+        d.validate().map_err(EngineError::build)?;
         Ok(d)
     }
     pub fn discover(&mut self) -> Result<crate::EvaluatorDescriptor, EngineError> {
@@ -254,7 +254,7 @@ impl EvaluatorConfig {
         config: &AccumulatorConfig,
         domain: &Domain,
     ) -> Result<(), EngineError> {
-        self.descriptor_for_domain(domain.clone())?.plan(config)?;
+        crate::evaluation::contract::plan(&self.descriptor_for_domain(domain.clone())?, config)?;
         #[cfg(not(feature = "symbolica"))]
         if matches!(config, AccumulatorConfig::Gammaloop) {
             return Err(EngineError::build(

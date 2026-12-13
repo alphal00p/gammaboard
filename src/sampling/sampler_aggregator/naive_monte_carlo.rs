@@ -478,7 +478,7 @@ mod tests {
                 .and_then(|generated| generated.into_batch())
                 .is_err()
         );
-        s.feedback(&crate::sampling::Feedback::new(([1.0; 4]).to_vec()))
+        s.feedback(&crate::sampling::Feedback::from(([1.0; 4]).to_vec()))
             .unwrap();
         assert_eq!(s.updates, 0);
         let raw = s.snapshot().unwrap();
@@ -490,7 +490,7 @@ mod tests {
         .unwrap();
         for runtime in [&mut s, &mut restored] {
             runtime
-                .feedback(&crate::sampling::Feedback::new(([1.0; 6]).to_vec()))
+                .feedback(&crate::sampling::Feedback::from(([1.0; 6]).to_vec()))
                 .unwrap();
             assert_eq!(runtime.training_samples_remaining(), Some(10));
             assert_eq!(runtime.updates, 1);
@@ -505,13 +505,13 @@ mod tests {
                 .unwrap()
         );
         restored
-            .feedback(&crate::sampling::Feedback::new(([1.0; 10]).to_vec()))
+            .feedback(&crate::sampling::Feedback::from(([1.0; 10]).to_vec()))
             .unwrap();
         assert_eq!(restored.updates, 2);
         assert_eq!(restored.update_stats.calls, 2);
         assert!(
             restored
-                .feedback(&crate::sampling::Feedback::new(([1.0]).to_vec()))
+                .feedback(&crate::sampling::Feedback::from(([1.0]).to_vec()))
                 .is_err()
         );
     }
@@ -535,7 +535,7 @@ mod tests {
         assert_eq!(restored.training_barrier_seconds, saved);
         assert!(restored.barrier_since.is_some());
         restored
-            .feedback(&crate::sampling::Feedback::new(([1.0; 10]).to_vec()))
+            .feedback(&crate::sampling::Feedback::from(([1.0; 10]).to_vec()))
             .unwrap();
         assert!(restored.barrier_since.is_none());
         assert!(restored.training_barrier_seconds >= saved);

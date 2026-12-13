@@ -75,6 +75,7 @@ class _EvaluatorWorker:
         self.codec = None
         self.descriptor = None
         self.encoder = EvaluationEncoder()
+        self.validated: set[str] = set()
 
     def run(self) -> None:
         _serve(self.io, self.handle)
@@ -101,6 +102,7 @@ class _EvaluatorWorker:
             self.descriptor = descriptor
             self.codec = BatchCodec(descriptor.domain)
             self.encoder = EvaluationEncoder()
+            self.validated = set()
             return {
                 "ok": True,
                 "metadata": _call_optional(self.evaluator, "metadata", {}),
@@ -114,7 +116,12 @@ class _EvaluatorWorker:
         if method != "evaluate":
             raise ValueError(f"unknown method: {method}")
         request = EvaluationRequest(**params["outputs"])
-        request.validate(self.descriptor)
+        # A run repeats a handful of requests; validate each form once.
+        form = request.to_json()
+        if form not in self.validated:
+            request.validate(self.descriptor)
+            if len(self.validated) < 64:
+                self.validated.add(form)
         observable_weights = params.get("observable_weights", False)
         if type(observable_weights) is not bool or (observable_weights and not request.observables):
             raise ValueError("unexpected observable weights")

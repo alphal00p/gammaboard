@@ -2,10 +2,13 @@ use serde_json::Value;
 
 use crate::Domain;
 use crate::core::EngineError;
-use crate::process_runtime::{build_process_worker_command, parse_process_offsets};
-use crate::process_worker::{PROCESS_PROTOCOL, ProcessWorker, read_le_f64, read_le_i64};
+use crate::process_runtime::build_process_worker_command;
+use crate::process_worker::ProcessWorker;
 use crate::sampling::latent_batch::IndexedBatchBuilder;
 use crate::sampling::{DiscreteSubspace, Generation, LatentBatch, PdfPoint, Sampler};
+use gammaboard_process::batch::{BatchCodec, BatchParts, JsonBatch, Layout, Weights};
+use gammaboard_process::client;
+use serde::Deserialize as _;
 
 use crate::ProcessConfig;
 
@@ -151,7 +154,7 @@ impl Sampler for ProcessSampler {
 
 struct ProcessSamplerWorker {
     process: ProcessWorker,
-    domain: Domain,
+    codec: BatchCodec,
     checkpoint_notifications: bool,
 }
 
@@ -171,7 +174,7 @@ impl ProcessSamplerWorker {
         )?;
         let mut worker = Self {
             process,
-            domain,
+            codec: BatchCodec::new(domain).map_err(EngineError::build)?,
             checkpoint_notifications: false,
         };
         worker.send_init(params.args.clone(), initialization, evaluator_metadata)?;
@@ -184,19 +187,15 @@ impl ProcessSamplerWorker {
         initialization: Initialization,
         evaluator_metadata: Value,
     ) -> Result<(), EngineError> {
+        let mut init = client::initialize("sampler", Some(self.codec.domain()), &args);
+        init.insert(
+            "initialization".into(),
+            serde_json::to_value(initialization).map_err(|e| EngineError::build(e.to_string()))?,
+        );
+        init.insert("evaluator_metadata".into(), evaluator_metadata);
         let response = self
             .process
-            .request(
-                "initialize",
-                serde_json::json!({
-                    "protocol": PROCESS_PROTOCOL,
-                    "role": "sampler",
-                    "domain": self.domain,
-                    "args": args,
-                    "initialization": initialization,
-                    "evaluator_metadata": evaluator_metadata,
-                }),
-            )
+            .request("initialize", init)
             .map_err(EngineError::build)?;
         // Optional capability: workers that do not advertise it never receive
         // `checkpoint_committed`.
@@ -204,7 +203,7 @@ impl ProcessSamplerWorker {
             .get("checkpoint_committed")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        Self::expect_ack(response).map_err(EngineError::build)
+        client::expect_ack(&response).map_err(EngineError::build)
     }
 
     fn checkpoint_committed(&mut self, snapshot: &Value) -> Result<(), EngineError> {
@@ -218,7 +217,7 @@ impl ProcessSamplerWorker {
                 serde_json::json!({"snapshot": snapshot}),
             )
             .map_err(EngineError::engine)?;
-        Self::expect_ack(response).map_err(EngineError::engine)
+        client::expect_ack(&response).map_err(EngineError::engine)
     }
 
     fn generate(&mut self, max_samples: usize) -> Result<Generation, EngineError> {
@@ -230,29 +229,17 @@ impl ProcessSamplerWorker {
                 &[],
             )
             .map_err(EngineError::engine)?;
-        decode_generation(&self.domain, max_samples, &response, &binary)
+        decode_generation(&self.codec, max_samples, &response, &binary)
     }
 
     fn feedback(&mut self, feedback: &crate::sampling::Feedback) -> Result<(), EngineError> {
-        feedback.validate()?;
-        let prefixes = feedback.strata.as_ref().map(|s| &s.prefixes);
-        let mut binary =
-            Vec::with_capacity(feedback.len() * if prefixes.is_some() { 24 } else { 8 });
-        gammaboard_process::batch::extend_f64(&mut binary, &feedback.unmasked_values);
-        if let Some(strata) = &feedback.strata {
-            for &label in strata.requested.iter().chain(&strata.actual) {
-                binary.extend_from_slice(&(label as u64).to_le_bytes());
-            }
-        }
+        feedback.validate().map_err(EngineError::eval)?;
+        let (params, binary) = feedback.encode();
         let (response, _binary) = self
             .process
-            .request_with_binary(
-                "feedback",
-                serde_json::json!({ "nr_values": feedback.len(), "stratum_prefixes": prefixes }),
-                &binary,
-            )
+            .request_with_binary("feedback", params, &binary)
             .map_err(EngineError::engine)?;
-        Self::expect_ack(response).map_err(EngineError::engine)
+        client::expect_ack(&response).map_err(EngineError::engine)
     }
 
     fn snapshot(&mut self) -> Result<Value, EngineError> {
@@ -266,29 +253,32 @@ impl ProcessSamplerWorker {
     }
 
     fn pdf_batch(&mut self, points: &[PdfPoint]) -> Result<Vec<Option<f64>>, EngineError> {
-        let mut xs_discrete_row_major = Vec::new();
-        let mut xs_discrete_offsets = Vec::with_capacity(points.len() + 1);
-        let mut xs_continuous_row_major = Vec::new();
-        let mut xs_continuous_offsets = Vec::with_capacity(points.len() + 1);
-        xs_discrete_offsets.push(0);
-        xs_continuous_offsets.push(0);
-        for point in points {
-            xs_discrete_row_major.extend_from_slice(&point.0);
-            xs_discrete_offsets.push(xs_discrete_row_major.len());
-            xs_continuous_row_major.extend_from_slice(&point.1);
-            xs_continuous_offsets.push(xs_continuous_row_major.len());
+        #[derive(serde::Serialize)]
+        struct PdfParams {
+            nr_samples: usize,
+            #[serde(flatten)]
+            batch: JsonBatch,
         }
+        let mut batch = JsonBatch::default();
+        let (mut discrete_offsets, mut continuous_offsets) = (vec![0], vec![0]);
+        for point in points {
+            batch.xs_discrete_row_major.extend_from_slice(&point.0);
+            discrete_offsets.push(batch.xs_discrete_row_major.len());
+            batch.xs_continuous_row_major.extend_from_slice(&point.1);
+            continuous_offsets.push(batch.xs_continuous_row_major.len());
+        }
+        batch.layout = Layout {
+            xs_discrete_offsets: Some(discrete_offsets),
+            xs_continuous_offsets: Some(continuous_offsets),
+        };
         let response = self
             .process
             .request(
                 "pdf",
-                serde_json::json!({
-                    "nr_samples": points.len(),
-                    "xs_discrete_row_major": xs_discrete_row_major,
-                    "xs_discrete_offsets": xs_discrete_offsets,
-                    "xs_continuous_row_major": xs_continuous_row_major,
-                    "xs_continuous_offsets": xs_continuous_offsets,
-                }),
+                PdfParams {
+                    nr_samples: points.len(),
+                    batch,
+                },
             )
             .map_err(EngineError::engine)?;
         decode_probabilities(&response, points.len(), false)
@@ -331,13 +321,6 @@ impl ProcessSamplerWorker {
             ))
         })
     }
-
-    fn expect_ack(response: Value) -> Result<(), String> {
-        if response.get("ok").and_then(Value::as_bool).unwrap_or(false) {
-            return Ok(());
-        }
-        Err("process sampler acknowledgement missing ok=true".to_string())
-    }
 }
 
 /// Decode one generation without changing its sampler-owned flat representation.
@@ -368,7 +351,7 @@ fn decode_probabilities(
 }
 
 fn decode_generation(
-    domain: &Domain,
+    codec: &BatchCodec,
     max_samples: usize,
     response: &Value,
     binary: &[u8],
@@ -397,68 +380,51 @@ fn decode_generation(
                 .ok_or_else(|| EngineError::engine("invalid process training window"))?,
         ),
     };
-    // Binary block layout: i64 discrete, f64 continuous, f64 weights. Offsets
-    // (and thus the array lengths) come from the JSON envelope.
-    let discrete_dims = domain.fixed_discrete_depth().unwrap_or(0);
-    let continuous_dims = domain.fixed_continuous_dims().unwrap_or(0);
-    let discrete_len =
-        offsets_total_len(response, "xs_discrete_offsets", nr_samples, discrete_dims)?;
-    let continuous_len = offsets_total_len(
-        response,
-        "xs_continuous_offsets",
-        nr_samples,
-        continuous_dims,
-    )?;
-    let (xs_discrete_row_major, next) =
-        read_le_i64(binary, 0, discrete_len).map_err(EngineError::engine)?;
-    let (xs_continuous_row_major, next) =
-        read_le_f64(binary, next, continuous_len).map_err(EngineError::engine)?;
-    let (weights, _next) = read_le_f64(binary, next, nr_samples).map_err(EngineError::engine)?;
-    for (index, weight) in weights.iter().enumerate() {
-        if !weight.is_finite() || *weight <= 0.0 {
-            return Err(EngineError::engine(format!(
-                "process sampler returned non-positive or non-finite value at weights[{index}]"
-            )));
-        }
+    // Binary block: i64 discrete, f64 continuous, f64 weights. The samples are
+    // validated against the domain where they are materialized.
+    let layout = Layout::deserialize(response)
+        .map_err(|e| EngineError::engine(format!("invalid process sample layout: {e}")))?;
+    let domain = codec.domain();
+    let BatchParts {
+        discrete,
+        continuous,
+        weights,
+        discrete_offsets,
+        continuous_offsets,
+    } = codec
+        .decode_binary_parts(nr_samples, layout, binary, Weights::Sampling)
+        .map_err(|e| EngineError::engine(format!("invalid process samples: {e}")))?;
+    if let Some(index) = weights.iter().position(|w| !w.is_finite() || *w <= 0.0) {
+        return Err(EngineError::engine(format!(
+            "process sampler returned non-positive or non-finite value at weights[{index}]"
+        )));
     }
-    if _next != binary.len() {
-        return Err(EngineError::engine("trailing process sample bytes"));
-    }
-    let homogeneous = domain.fixed_rectangular_dims().filter(|_| {
-        response.get("xs_discrete_offsets").is_none()
-            && response.get("xs_continuous_offsets").is_none()
-    });
-    let payload = if let Some((continuous_dims, discrete_dims)) = homogeneous {
+    let payload = if let Some((continuous_dims, discrete_dims)) = domain.fixed_rectangular_dims() {
         IndexedBatchBuilder::from_homogeneous(
-            &xs_discrete_row_major,
+            &discrete,
             discrete_dims,
-            xs_continuous_row_major,
+            continuous,
             continuous_dims,
             weights,
         )
     } else {
-        let xs_discrete_offsets = parse_process_offsets(
-            response,
-            "xs_discrete_offsets",
-            nr_samples,
-            discrete_dims,
-            discrete_len,
-            "sampler",
-        )?;
-        let xs_continuous_offsets = parse_process_offsets(
-            response,
-            "xs_continuous_offsets",
-            nr_samples,
-            continuous_dims,
-            continuous_len,
-            "sampler",
-        )?;
+        // A fixed-width dimension of a ragged domain carries no offsets.
+        let row = |offsets: &Option<Vec<usize>>, width: Option<usize>, index: usize| match offsets {
+            Some(offsets) => offsets[index]..offsets[index + 1],
+            None => {
+                let width = width.unwrap_or(0);
+                index * width..(index + 1) * width
+            }
+        };
+        let (discrete_width, continuous_width) = (
+            domain.fixed_discrete_depth(),
+            domain.fixed_continuous_dims(),
+        );
         let mut builder = IndexedBatchBuilder::new(nr_samples);
         for index in 0..nr_samples {
             builder.push(
-                &xs_discrete_row_major[xs_discrete_offsets[index]..xs_discrete_offsets[index + 1]],
-                &xs_continuous_row_major
-                    [xs_continuous_offsets[index]..xs_continuous_offsets[index + 1]],
+                &discrete[row(&discrete_offsets, discrete_width, index)],
+                &continuous[row(&continuous_offsets, continuous_width, index)],
                 weights[index],
             );
         }
@@ -473,28 +439,6 @@ fn decode_generation(
     ))
 }
 
-/// Total row-major length implied by an offsets field: its last entry when
-/// present, otherwise the homogeneous `nr_samples * fixed_width`.
-fn offsets_total_len(
-    response: &Value,
-    field: &str,
-    nr_samples: usize,
-    fixed_width: usize,
-) -> Result<usize, EngineError> {
-    match response.get(field).and_then(Value::as_array) {
-        Some(offsets) => offsets
-            .last()
-            .and_then(Value::as_u64)
-            .map(|value| value as usize)
-            .ok_or_else(|| {
-                EngineError::engine(format!(
-                    "process sampler response field '{field}' must be a non-empty integer array"
-                ))
-            }),
-        None => Ok(nr_samples.saturating_mul(fixed_width)),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use crate::Domain;
@@ -504,6 +448,7 @@ mod tests {
     fn flat_generation_matches_explicit_offsets_and_preserves_training_window() {
         for discrete_dims in [0, 1] {
             let domain = Domain::rectangular_with_cardinalities(2, vec![2; discrete_dims]);
+            let codec = super::BatchCodec::new(domain.clone()).unwrap();
             let discrete = if discrete_dims == 0 {
                 vec![]
             } else {
@@ -521,7 +466,7 @@ mod tests {
             let crate::Generation::Batch {
                 batch,
                 training_remaining,
-            } = super::decode_generation(&domain, 3, &response, &binary).unwrap()
+            } = super::decode_generation(&codec, 3, &response, &binary).unwrap()
             else {
                 panic!("expected batch");
             };
@@ -540,7 +485,7 @@ mod tests {
             response["xs_continuous_offsets"] = json!([0, 2, 4, 6]);
             response["xs_discrete_offsets"] =
                 json!((0..=3).map(|n| n * discrete_dims).collect::<Vec<_>>());
-            let generic = super::decode_generation(&domain, 3, &response, &binary)
+            let generic = super::decode_generation(&codec, 3, &response, &binary)
                 .unwrap()
                 .into_batch()
                 .unwrap();
@@ -558,6 +503,7 @@ mod tests {
                 DomainBranch::new(1, Domain::continuous(2)),
             ],
         );
+        let codec = super::BatchCodec::new(domain.clone()).unwrap();
         let response = json!({"kind":"batch", "nr_samples":2,
             "xs_discrete_offsets":[0,1,2], "xs_continuous_offsets":[0,1,3]});
         let binary: Vec<u8> = [0_i64, 1]
@@ -569,7 +515,7 @@ mod tests {
                     .flat_map(|v| v.to_le_bytes()),
             )
             .collect();
-        let batch = super::decode_generation(&domain, 100, &response, &binary)
+        let batch = super::decode_generation(&codec, 100, &response, &binary)
             .unwrap()
             .into_batch()
             .unwrap();
@@ -577,7 +523,7 @@ mod tests {
         materialized.validate_domain(&domain).unwrap();
         assert_eq!(materialized.points()[0].continuous, [0.2]);
         assert_eq!(materialized.points()[1].continuous, [0.3, 0.4]);
-        assert!(super::decode_generation(&domain, 1, &response, &binary).is_err());
+        assert!(super::decode_generation(&codec, 1, &response, &binary).is_err());
         for offsets in [
             json!([0, 3, 2]),
             json!([0, 1]),
@@ -586,17 +532,17 @@ mod tests {
         ] {
             let mut invalid = response.clone();
             invalid["xs_continuous_offsets"] = offsets;
-            assert!(super::decode_generation(&domain, 100, &invalid, &binary).is_err());
+            assert!(super::decode_generation(&codec, 100, &invalid, &binary).is_err());
         }
         for size in [binary.len() - 1, binary.len() + 1] {
             let mut invalid = binary.clone();
             invalid.resize(size, 0);
-            assert!(super::decode_generation(&domain, 100, &response, &invalid).is_err());
+            assert!(super::decode_generation(&codec, 100, &response, &invalid).is_err());
         }
         for weight in [0.0_f64, -1.0, f64::NAN, f64::INFINITY] {
             let mut invalid = binary.clone();
             invalid[binary.len() - 8..].copy_from_slice(&weight.to_le_bytes());
-            assert!(super::decode_generation(&domain, 100, &response, &invalid).is_err());
+            assert!(super::decode_generation(&codec, 100, &response, &invalid).is_err());
         }
     }
 }
