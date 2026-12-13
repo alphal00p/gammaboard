@@ -1,10 +1,14 @@
 import hashlib
+import http.client
 import json
 import runpy
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tomllib
+from types import SimpleNamespace
+import urllib.error
 from unittest.mock import Mock
 
 import pytest
@@ -239,6 +243,329 @@ def test_running_down_only_cancels_its_own_jobs(workspace, monkeypatch):
     api.request.assert_any_call("/v1/manage", {"operation":"stop","wait":False,"timeout_ms":None})
     assert scheduler.canceled == ["20", "10"]
     assert not scheduler.jobs["30"].terminal
+
+
+class Clock:
+    """Instant sleeps for the helper's bounded polling; each sleep runs the next stage."""
+
+    def __init__(self):
+        self.now = 0.0
+        self.stages = []
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+        if self.stages:
+            self.stages.pop(0)()
+
+
+def write_receipt(manifest, **fields):
+    """The service's status.json; state "stopped" is written after its API and database close."""
+    instance = tomllib.loads(Path(manifest["instance_file"]).read_text())
+    path = Path(manifest["instance_file"]).parent / instance["paths"]["state_dir"] / "status.json"
+    receipt = {
+        "state": "stopped",
+        "server": False,
+        "database_owned": False,
+        "stop_id": "shutdown-1",
+        "stop_result": {"success": True, "phase": "ready_to_exit", "failed_runs": []},
+        "configuration": {
+            "source": manifest["instance_file"],
+            "runtime": {"database": {"url": "postgresql://gb:receipt-secret@compute-a/gb"}},
+        },
+    }
+    write_json(path, {**receipt, **fields})
+    return path
+
+
+def set_state(scheduler, identifier, state):
+    job = scheduler.jobs[identifier]
+    scheduler.jobs[identifier] = Job(job.id, job.name, state, job.node, job.comment)
+
+
+class ClosingApi:
+    """Identity-verified API that accepts one shutdown, then disappears with the service."""
+
+    def __init__(self, closed, error=None):
+        self.closed = closed
+        self.error = error or urllib.error.URLError(
+            ConnectionRefusedError(111, "Connection refused")
+        )
+        self.operations = []
+
+    def request(self, path, payload=None, method="POST"):
+        assert path == "/v1/manage"
+        self.operations.append(payload["operation"])
+        if payload["operation"] == "stop":
+            assert payload == {"operation": "stop", "wait": True, "timeout_ms": None}
+            return {"stop_id": "shutdown-1"}
+        self.closed()
+        raise self.error
+
+
+@pytest.fixture
+def closing(workspace, monkeypatch):
+    manifest = create_manifest(workspace)
+    scheduler = FakeSlurm()
+    control(manifest, scheduler)
+    clock = Clock()
+    monkeypatch.setattr(u, "time", clock)
+    return SimpleNamespace(manifest=manifest, scheduler=scheduler, clock=clock)
+
+
+def down_after_api_closes(case, monkeypatch, closed, *arguments, error=None):
+    api = ClosingApi(closed, error)
+    monkeypatch.setattr(u, "Api", lambda *_: api)
+    u.down(u.parser().parse_args(["down", "--wait", *arguments]), case.scheduler)
+    return api
+
+
+def assert_graceful_failure(case, error):
+    message = str(error.value)
+    assert message.startswith("Graceful shutdown failed: ")
+    assert "No jobs were canceled" in message and "down --force" in message
+    assert "receipt-secret" not in message
+    assert case.scheduler.canceled == []
+    manifest = Deployments(case.manifest["workspace"]).by_id(case.manifest["id"])
+    assert manifest["state"] == "stopping"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        urllib.error.URLError(ConnectionRefusedError(111, "Connection refused")),
+        http.client.RemoteDisconnected("Remote end closed connection without response"),
+        ConnectionResetError(104, "Connection reset by peer"),
+        TimeoutError("timed out"),
+        http.client.IncompleteRead(b"{"),
+        json.JSONDecodeError("Expecting value", "", 0),
+    ],
+    ids=["refused", "disconnected", "reset", "timeout", "incomplete", "empty"],
+)
+def test_closed_api_shutdown_is_confirmed_by_final_receipt_and_slurm(
+    closing, monkeypatch, capsys, error
+):
+    manifest, scheduler = closing.manifest, closing.scheduler
+    scheduler.jobs["20"] = Job(
+        "20", job_name(manifest, "worker"), "RUNNING", "compute-b", tag(manifest, "worker")
+    )
+
+    def worker_and_service_exit():
+        set_state(scheduler, "20", "COMPLETED")
+        write_receipt(manifest)
+
+    # The API vanishes while the service still closes PostgreSQL and its allocation.
+    closing.clock.stages = [
+        worker_and_service_exit,
+        lambda: set_state(scheduler, "10", "COMPLETING"),
+        lambda: set_state(scheduler, "10", "COMPLETED"),
+    ]
+    api = down_after_api_closes(
+        closing, monkeypatch, lambda: write_receipt(manifest, state="closing"), error=error
+    )
+    assert api.operations == ["stop", "status"]
+    assert closing.clock.now == 6
+    assert scheduler.canceled == []
+    assert Deployments(manifest["workspace"]).load()["state"] == "stopped"
+    output, diagnostics = capsys.readouterr()
+    assert f"stopped deployment={manifest['id']}" in output
+    assert "shutdown shutdown-1 was accepted, but the API closed" in diagnostics
+    assert "receipt-secret" not in output + diagnostics
+
+
+def test_shutdown_resolves_relative_receipt_directory_against_instance(closing, monkeypatch):
+    path = Path(closing.manifest["instance_file"])
+    path.write_text('[paths]\nstate_dir = "./state"\n')
+    (path.parent / "state").mkdir(exist_ok=True)
+    set_state(closing.scheduler, "10", "COMPLETED")
+    write_receipt(closing.manifest)
+    u.confirm_shutdown_after_api_closed(closing.manifest, "shutdown-1", closing.scheduler, 1)
+    assert not closing.scheduler.canceled
+
+
+@pytest.mark.parametrize("outage", ["login", "stop"])
+def test_unacknowledged_shutdown_never_trusts_an_existing_receipt(closing, monkeypatch, outage):
+    write_receipt(closing.manifest)
+    refused = urllib.error.URLError(ConnectionRefusedError(111, "Connection refused"))
+    api = Mock()
+    api.request.side_effect = refused
+    monkeypatch.setattr(
+        u, "Api", Mock(side_effect=refused) if outage == "login" else lambda *_: api
+    )
+    with pytest.raises(RuntimeError, match="shutdown was not acknowledged") as error:
+        u.down(u.parser().parse_args(["down", "--wait"]), closing.scheduler)
+    assert_graceful_failure(closing, error)
+    assert closing.clock.now == 0
+
+
+@pytest.mark.parametrize(
+    ("receipt", "message"),
+    [
+        ({"stop_id": "shutdown-0"}, "shutdown shutdown-1 was superseded by 'shutdown-0'"),
+        (
+            {"stop_result": {"success": False, "phase": "worker_timeout"}},
+            'did not complete: {"success": false, "phase": "worker_timeout"}',
+        ),
+        ({"stop_result": None}, "shutdown shutdown-1 did not complete: null"),
+    ],
+    ids=["superseded", "failed", "missing-result"],
+)
+def test_final_receipt_of_another_or_failed_shutdown_fails_immediately(
+    closing, monkeypatch, receipt, message
+):
+    def service_exit():
+        write_receipt(closing.manifest, **receipt)
+        set_state(closing.scheduler, "10", "COMPLETED")
+
+    with pytest.raises(RuntimeError) as error:
+        down_after_api_closes(closing, monkeypatch, service_exit)
+    assert message in str(error.value)
+    assert_graceful_failure(closing, error)
+    assert closing.clock.now == 0
+
+
+def completed_control(prepare):
+    def closed(case):
+        prepare(case)
+        set_state(case.scheduler, "10", "COMPLETED")
+
+    return closed
+
+
+def foreign_receipt(case):
+    other = Path(case.manifest["instance_file"]).parents[1] / "other/instance.toml"
+    write_receipt(case.manifest, configuration={"source": str(other)})
+
+
+def remaining_worker(case):
+    write_receipt(case.manifest)
+    set_state(case.scheduler, "10", "COMPLETED")
+    worker = job_name(case.manifest, "worker")
+    case.scheduler.jobs["20"] = Job(
+        "20", worker, "RUNNING", "compute-b", tag(case.manifest, "worker")
+    )
+
+
+UNCONFIRMED = {
+    "missing-receipt": (completed_control(lambda case: None), "no final status receipt at "),
+    "unreadable-receipt": (
+        completed_control(lambda case: write_receipt(case.manifest).write_text("{")),
+        "status.json is unreadable (",
+    ),
+    "closing-receipt": (
+        completed_control(lambda case: write_receipt(case.manifest, state="closing")),
+        "status.json is not final (state 'closing')",
+    ),
+    "foreign-receipt": (completed_control(foreign_receipt), "does not identify this deployment"),
+    "running-control": (
+        lambda case: write_receipt(case.manifest),
+        "control job 10 is still RUNNING",
+    ),
+    "unknown-control": (
+        lambda case: (write_receipt(case.manifest), case.scheduler.jobs.pop("10")),
+        "control job 10 has unknown Slurm state",
+    ),
+    "remaining-worker": (remaining_worker, "owned jobs are still present: 20"),
+}
+
+
+@pytest.mark.parametrize("name", list(UNCONFIRMED))
+def test_unconfirmed_closed_api_shutdown_fails_within_its_bound(closing, monkeypatch, capsys, name):
+    prepare, reason = UNCONFIRMED[name]
+    with pytest.raises(RuntimeError) as error:
+        down_after_api_closes(
+            closing, monkeypatch, lambda: prepare(closing), "--cancel-timeout", "30"
+        )
+    message = str(error.value)
+    assert "shutdown shutdown-1 was accepted, but its completion was not confirmed" in message
+    assert "within 30 s after the API closed: " in message and reason in message
+    assert_graceful_failure(closing, error)
+    assert closing.clock.now == 30
+    assert "receipt-secret" not in "".join(capsys.readouterr())
+
+
+@pytest.mark.parametrize("state", ["FAILED", "CANCELLED", "TIMEOUT", "NODE_FAIL", "OUT_OF_MEMORY"])
+def test_unsuccessful_control_exit_fails_despite_successful_receipt(closing, monkeypatch, state):
+    def service_exit():
+        write_receipt(closing.manifest)
+        set_state(closing.scheduler, "10", state)
+
+    with pytest.raises(RuntimeError, match=f"control job 10 ended {state}, not COMPLETED") as error:
+        down_after_api_closes(closing, monkeypatch, service_exit)
+    assert_graceful_failure(closing, error)
+    assert closing.clock.now == 0
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ("foreign-control", "control job belongs to another deployment"),
+        ("new-deployment", "was replaced during shutdown"),
+        ("scheduler-outage", "scheduler unavailable"),
+    ],
+)
+def test_changed_identity_or_unknown_scheduler_fails_after_api_closes(
+    closing, monkeypatch, change, message
+):
+    def service_exit():
+        write_receipt(closing.manifest)
+        if change == "foreign-control":
+            closing.scheduler.jobs["10"] = Job("10", "unrelated", "COMPLETED", "compute-a", "")
+        elif change == "new-deployment":
+            set_state(closing.scheduler, "10", "COMPLETED")
+            create_manifest(Path(closing.manifest["workspace"]))
+        else:
+            closing.scheduler.error = True
+
+    with pytest.raises(RuntimeError, match=message) as error:
+        down_after_api_closes(closing, monkeypatch, service_exit)
+    assert_graceful_failure(closing, error)
+    assert closing.clock.now == 0
+
+
+@pytest.mark.parametrize(
+    ("status", "message"),
+    [
+        (
+            {"stop_id": "shutdown-1", "stop_result": {"success": False, "phase": "worker_timeout"}},
+            '"phase": "worker_timeout"',
+        ),
+        (
+            {"stop_id": "shutdown-1", "stop_result": {"success": False, "message": "timed out"}},
+            '"message": "timed out"',
+        ),
+        ({"stop_id": "shutdown-2", "stop_result": None}, "superseded by 'shutdown-2'"),
+        ({"state": "running"}, "superseded by None"),
+        (
+            urllib.error.HTTPError("http://compute-a:4000/api/v1/manage", 500, "Error", {}, None),
+            "status request failed (HTTP Error 500: Error)",
+        ),
+    ],
+    ids=["failed", "timeout", "superseded", "missing", "http-error"],
+)
+def test_reported_shutdown_failures_never_fall_back_to_receipts(
+    closing, monkeypatch, status, message
+):
+    def request(path, payload=None, method="POST"):
+        if payload["operation"] == "stop":
+            return {"stop_id": "shutdown-1"}
+        # Durable success evidence must not override an answer from the API.
+        write_receipt(closing.manifest)
+        set_state(closing.scheduler, "10", "COMPLETED")
+        if isinstance(status, Exception):
+            raise status
+        return status
+
+    api = Mock()
+    api.request.side_effect = request
+    monkeypatch.setattr(u, "Api", lambda *_: api)
+    with pytest.raises(RuntimeError) as error:
+        u.down(u.parser().parse_args(["down"]), closing.scheduler)
+    assert message in str(error.value)
+    assert_graceful_failure(closing, error)
+    assert closing.clock.now == 0
 
 
 def test_deployment_freezes_scripts_and_detects_manual_image_replacement(workspace, monkeypatch):

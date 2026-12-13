@@ -132,9 +132,14 @@ Leave the allocation running for dashboard inspection, then stop it:
 python3 ops/slurm/slurm.py down --wait
 ```
 
-This finishes accepted work and confirms scheduler cleanup. `gb stop --wait` also
-requests application shutdown, but `down` additionally confirms allocation exit.
-Allocation expiry triggers graceful shutdown; it does not automatically resubmit.
+This finishes accepted work and confirms scheduler cleanup. If the API closes
+after acknowledging the stop, the helper checks the saved receipt for that
+stop and deployment. It also checks that Slurm reports the control job as
+`COMPLETED` and that all owned jobs have exited. The `--cancel-timeout`
+option bounds this extra check. A missing or conflicting receipt leaves
+shutdown unconfirmed. Check `status` before considering forced cleanup.
+
+Allocation expiry initiates graceful shutdown without resubmitting jobs.
 Use `up --restore-workers` to restore saved worker requests in a later allocation.
 Worker restoration and sampler recovery are distinct: retain the database and
 any process sampler's external checkpoint files, then resume runs through

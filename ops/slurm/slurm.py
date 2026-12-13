@@ -16,6 +16,7 @@ if sys.version_info < (3, 11, 8):
 import argparse
 import base64
 from contextlib import contextmanager, suppress
+import http.client
 import json
 import os
 from pathlib import Path
@@ -464,6 +465,117 @@ def wait_ready(manifest, slurm, timeout, password):
     )
 
 
+def stop_gracefully(manifest, node, args, slurm):
+    """Stop through the identity-verified API, then confirm that every owned job exited.
+
+    The service closes its API shortly after publishing the shutdown result, so a
+    transport failure after acknowledgement is resolved from durable evidence. This
+    never cancels jobs.
+    """
+    try:
+        api = Api(manifest, node, args.admin_password)
+        accepted = api.request(
+            "/v1/manage",
+            {"operation": "stop", "wait": getattr(args, "wait", False), "timeout_ms": None},
+        )
+    except (OSError, http.client.HTTPException) as error:
+        raise RuntimeError(f"shutdown was not acknowledged ({error})") from error
+    stop_id = accepted.get("stop_id") if isinstance(accepted, dict) else None
+    if not isinstance(stop_id, str) or not stop_id:
+        raise RuntimeError("shutdown acknowledgement has no shutdown ID")
+    while True:
+        try:
+            status = api.request("/v1/manage", {"operation": "status"})
+        except urllib.error.HTTPError as error:
+            # The API answered, so this is not the service closing after completion.
+            raise RuntimeError(f"shutdown {stop_id} status request failed ({error})") from error
+        except (OSError, http.client.HTTPException, json.JSONDecodeError) as error:
+            # A truncated reply without a Content-Length may reach the JSON
+            # decoder. No part of that reply is treated as an acknowledgement.
+            print(
+                f"shutdown {stop_id} was accepted, but the API closed before reporting its "
+                f"result ({error}); confirming from the final status receipt and Slurm",
+                file=sys.stderr,
+            )
+            confirm_shutdown_after_api_closed(manifest, stop_id, slurm, args.cancel_timeout)
+            return
+        if not isinstance(status, dict):
+            raise RuntimeError(f"shutdown {stop_id} received an invalid status response")
+        if status.get("stop_id") != stop_id:
+            raise RuntimeError(
+                f"shutdown {stop_id} was superseded by {status.get('stop_id')!r}; inspect status"
+            )
+        result = status.get("stop_result") or {}
+        if "success" in result:
+            if result["success"] is not True:
+                raise RuntimeError(f"shutdown {stop_id} did not complete: {json.dumps(result)}")
+            break
+        time.sleep(0.5)
+    wait_absent(slurm, lambda candidate: owns(candidate, manifest), args.cancel_timeout)
+
+
+def confirm_shutdown_after_api_closed(manifest, stop_id, slurm, timeout):
+    """Require durable success, a COMPLETED control job and no owned jobs within `timeout`.
+
+    The service rewrites `paths.state_dir/status.json` with state "stopped" only after
+    its API and database have closed, so this receipt outlives the API.
+    """
+    deadline = time.monotonic() + timeout
+    deployments = Deployments(manifest["workspace"], root=directory(manifest).parent)
+    instance_file = Path(manifest["instance_file"]).resolve()
+    state_dir = instance_file.parent / tomllib.loads(instance_file.read_text())["paths"]["state_dir"]
+    while True:
+        current = deployments.load()
+        if current is None or current["id"] != manifest["id"]:
+            raise RuntimeError(f"deployment {manifest['id']} was replaced during shutdown")
+        job = control_job(manifest, slurm)
+        if job is not None and job.terminal and job.state != "COMPLETED":
+            raise RuntimeError(f"control job {job.id} ended {job.state}, not COMPLETED")
+        reason = final_receipt_gap(state_dir / "status.json", instance_file, stop_id)
+        if reason is None:
+            if job is None:
+                reason = f"control job {manifest['control_job_id']} has unknown Slurm state"
+            elif not job.terminal:
+                reason = f"control job {job.id} is still {job.state}"
+            else:
+                present = [entry.id for entry in slurm.active() if owns(entry, manifest)]
+                if not present:
+                    return
+                reason = f"owned jobs are still present: {', '.join(present)}"
+        if time.monotonic() >= deadline:
+            raise RuntimeError(
+                f"shutdown {stop_id} was accepted, but its completion was not confirmed "
+                f"within {timeout} s after the API closed: {reason}"
+            )
+        time.sleep(min(2, max(0, deadline - time.monotonic())))
+
+
+def final_receipt_gap(path, instance_file, stop_id):
+    """Why the final status receipt does not yet confirm `stop_id`; None once it does.
+
+    Only this deployment's final receipt is evidence. It raises when that receipt
+    records another shutdown or an unsuccessful result.
+    """
+    try:
+        receipt = json.loads(path.read_text())
+    except FileNotFoundError:
+        return f"no final status receipt at {path}"
+    except (OSError, ValueError) as error:
+        return f"status receipt {path} is unreadable ({error})"
+    configuration = receipt.get("configuration") if isinstance(receipt, dict) else None
+    source = configuration.get("source") if isinstance(configuration, dict) else None
+    if not isinstance(source, str) or Path(source).resolve() != instance_file:
+        return f"status receipt {path} does not identify this deployment"
+    if receipt.get("state") != "stopped":
+        return f"status receipt {path} is not final (state {receipt.get('state')!r})"
+    if receipt.get("stop_id") != stop_id:
+        raise RuntimeError(f"shutdown {stop_id} was superseded by {receipt.get('stop_id')!r}")
+    result = receipt.get("stop_result")
+    if not isinstance(result, dict) or result.get("success") is not True:
+        raise RuntimeError(f"shutdown {stop_id} did not complete: {json.dumps(result)}")
+    return None
+
+
 def down(args, slurm):
     deployments, _ = require_deployment(args)
     with deployments.locked():
@@ -489,26 +601,19 @@ def down(args, slurm):
                 "control has no reachable node; use down --force after inspecting status"
             )
         try:
-            api=Api(manifest,job.node,args.admin_password)
-            accepted=api.request("/v1/manage", {"operation":"stop","wait":getattr(args,"wait",False),"timeout_ms":None})
-            while True:
-                status=api.request("/v1/manage", {"operation":"status"})
-                if status.get("stop_id") != accepted["stop_id"]:
-                    raise RuntimeError("shutdown request was superseded; inspect status")
-                result=status.get("stop_result") or {}
-                if "success" in result:
-                    if not result["success"]: raise RuntimeError(str(result))
-                    break
-                time.sleep(0.5)
-            wait_absent(slurm,lambda candidate: owns(candidate,manifest),args.cancel_timeout)
+            stop_gracefully(manifest, job.node, args, slurm)
             with deployments.locked():
-                latest=deployments.by_id(manifest["id"]);latest["state"]="stopped";deployments.save(latest)
-            print(f"stopped deployment={manifest['id']}")
-            return
-        except (OSError, RuntimeError, urllib.error.URLError) as error:
+                latest = deployments.by_id(manifest["id"])
+                latest["state"] = "stopped"
+                deployments.save(latest)
+        except (OSError, ValueError, RuntimeError, http.client.HTTPException) as error:
+            # A graceful failure never cancels jobs; forcing is the operator's decision.
             raise RuntimeError(
-                "Graceful shutdown failed; use down --force to cancel verified owned jobs"
+                f"Graceful shutdown failed: {error}. No jobs were canceled; inspect status, "
+                "then use down --force to cancel verified owned jobs"
             ) from error
+        print(f"stopped deployment={manifest['id']}")
+        return
     slurm.cancel([worker.id for worker in slurm.active() if worker_owned(worker)])
     # Keep PostgreSQL alive until Slurm confirms the worker allocations are gone.
     wait_absent(slurm, worker_owned, args.cancel_timeout)
@@ -923,7 +1028,13 @@ def parser():
                 action="store_true",
                 help="skip unavailable API and cancel only verified owned jobs",
             )
-            cmd.add_argument("--cancel-timeout", type=positive, default=180)
+            cmd.add_argument(
+                "--cancel-timeout",
+                type=positive,
+                default=180,
+                help="seconds to confirm that owned jobs exited, including confirmation from "
+                "the final status receipt when the API closes after accepting shutdown",
+            )
         elif name == "reset-db":
             cmd.add_argument(
                 "--discard",
