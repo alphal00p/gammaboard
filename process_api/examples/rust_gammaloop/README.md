@@ -70,8 +70,14 @@ An already running instance and available workers are required. The service and
 worker hosts use the default build, or even `--no-default-features` for this
 values-only card; only the worker contains GammaLoop. The wrapper and host use the evaluator v4 contract; sampler JSON-RPC stays v10. The host applies sampling weights,
 stratification and statistical reduction. The wrapper returns numerical integrands including their parameterization
-Jacobian but excluding outer weights. Observable requests additionally provide
-outer weights for fully weighted FeynKit sparse contributions.
+Jacobian but excluding outer weights.
+
+The wrapper advertises [input weights](../../protocol.md#input-weights): every
+request, including value-only training requests, carries each point's exact total
+weight. GammaLoop uses it, as in native evaluation, for its stability checks and
+precision selection, and to weight FeynKit sparse contributions once. The wrapper
+never multiplies values by it and rejects requests without it, so hosts that do
+not send input weights fail explicitly instead of evaluating with unit weights.
 
 For a scalar projection, request `value` with a scalar accumulator and set `args.training_projection` to `real`, `imag`, `abs` or `abs_sq`, with a
 matching scalar accumulator on the host. `args.observable_components` adds real outputs computed from observable bins
@@ -141,8 +147,9 @@ cargo test --locked --features gammaloop --test rust_gammaloop_process -- --igno
 cargo test --locked --test rust_gammaloop_process -- --ignored
 ```
 
-The full-featured checks compare native and process scalar/complex values and
-per-sample observable bundles, then compare weighted histogram reduction. The
+The full-featured checks use distinct per-point weights and compare native and
+process scalar/complex values, diagnostics and per-sample observable bundles, then
+compare weighted histogram reduction. The
 minimal-host check exercises the actual process adapter, repeated/empty batches,
 recovery after an invalid batch, clean metadata discovery and host-side weights.
 Only the publication round trip needs PostgreSQL: set `GAMMABOARD_TEST_DATABASE_URL`

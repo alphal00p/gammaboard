@@ -16,6 +16,11 @@ pub struct Worker {
 }
 
 impl Evaluator for Worker {
+    /// GammaLoop's stability checks and precision selection use each point's
+    /// total weight, so every request must carry it, not only observable ones;
+    /// unit weights would silently change the precision selection.
+    const INPUT_WEIGHTS: bool = true;
+
     fn new(domain: Option<&Domain>, args: Value) -> Result<Self> {
         let params: GammaLoopParams = serde_json::from_value(args)?;
         ensure!(

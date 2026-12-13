@@ -84,7 +84,13 @@ must have the required shape and finite values. Values may be an `(N,C)` array i
 `request.components` order, `(N,)` for one component, or a mapping keyed by component
 name. Optional channels are lists of N per-sample dictionaries, computed only when
 requested. `None` means unavailable. `request` has `components`, `observables`,
-`details` and `diagnostics` fields.
+`details`, `diagnostics` and `weights` fields; `weights` holds each point's exact
+outer weight for observable requests (unit weights from hosts that predate them) and
+is otherwise `None`. An evaluator whose numerical evaluation depends on the weights,
+for example to choose its precision, sets the class attribute `input_weights = True`.
+It then advertises [input weights](protocol.md#input-weights), receives `weights` on
+every request, including value-only and empty ones, and rejects requests without them.
+Values stay unweighted either way.
 
 Evaluator construction receives `domain=None` during automatic discovery. The
 provider derives its domain from its arguments/state and returns it in the descriptor.

@@ -247,6 +247,100 @@ fn evaluator_discovery_needs_no_domain_and_weights_need_observables() {
     assert_eq!(replies[3].as_ref().unwrap_err(), "args must be an object");
 }
 
+/// Opts in to input weights and returns each received weight as its value.
+struct WeightEcho;
+
+impl Evaluator for WeightEcho {
+    const INPUT_WEIGHTS: bool = true;
+
+    fn new(_domain: Option<&Domain>, _args: Value) -> Result<Self> {
+        Ok(Self)
+    }
+
+    fn descriptor(&self) -> EvaluatorDescriptor {
+        EvaluatorDescriptor::values(Domain::continuous(1), ["weight"])
+    }
+
+    fn evaluate(&mut self, batch: &Batch, _request: &EvaluationRequest) -> Result<EvaluationBatch> {
+        Ok(EvaluationBatch {
+            values: batch.weights().to_vec(),
+            ..EvaluationBatch::default()
+        })
+    }
+}
+
+#[test]
+fn input_weights_reach_every_request_of_opted_in_evaluators_only() {
+    let weights = [0.1 + 0.2, -0.0];
+    let mut weighted = Vec::new();
+    extend_f64(&mut weighted, &[0.25, 0.5]);
+    extend_f64(&mut weighted, &weights);
+    let call = |flags: Value, binary: &[u8]| -> Call {
+        let mut params = json!({"nr_samples": 2, "outputs": {"components": ["weight"]}});
+        params
+            .as_object_mut()
+            .unwrap()
+            .extend(flags.as_object().unwrap().clone());
+        ("evaluate", params, binary.to_vec())
+    };
+    let serve =
+        |reader: &mut &[u8], writer: &mut Vec<u8>| serve_evaluator::<WeightEcho>(reader, writer);
+    let replies = session(
+        serve,
+        vec![
+            init("evaluator", &Domain::continuous(1), json!({})),
+            call(json!({"input_weights": true}), &weighted),
+            call(json!({"input_weights": true}), &[]),
+            call(json!({}), &weighted[..16]),
+            call(json!({"observable_weights": true}), &weighted),
+            call(
+                json!({"input_weights": true, "observable_weights": true}),
+                &weighted,
+            ),
+        ],
+    );
+    assert_eq!(replies[0].as_ref().unwrap().0["input_weights"], true);
+    let (_, values) = replies[1].as_ref().unwrap();
+    let values = read_f64(values);
+    assert_eq!(values.len(), 2);
+    for (value, weight) in values.iter().zip(weights) {
+        assert_eq!(value.to_bits(), weight.to_bits(), "exact, signed weights");
+    }
+    assert!(
+        replies[2].is_err(),
+        "the weight block is checked against the sample count"
+    );
+    // Observable weights never stand in for the negotiated block.
+    for failed in &replies[3..5] {
+        assert!(failed
+            .as_ref()
+            .unwrap_err()
+            .contains("missing input weights"));
+    }
+    assert_eq!(
+        replies[5].as_ref().unwrap_err(),
+        "unexpected observable weights"
+    );
+
+    // Evaluators that do not opt in keep the coordinate-only value requests.
+    let serve = |reader: &mut &[u8], writer: &mut Vec<u8>| serve_evaluator::<Sum>(reader, writer);
+    let mut weighted = ragged_points(0.25);
+    extend_f64(&mut weighted, &[1.0, -2.0]);
+    let mut flagged = evaluate(json!({"components": ["real"]}), weighted);
+    flagged.1["input_weights"] = json!(true);
+    let replies = session(
+        serve,
+        vec![init("evaluator", &ragged(), json!({})), flagged],
+    );
+    assert!(replies[0]
+        .as_ref()
+        .unwrap()
+        .0
+        .get("input_weights")
+        .is_none());
+    assert_eq!(replies[1].as_ref().unwrap_err(), "unexpected input weights");
+}
+
 /// Draws `x = k / 16` on one of two discrete branches and sums its feedback.
 struct Counter {
     domain: Domain,

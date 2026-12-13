@@ -44,11 +44,14 @@ fn points(domain: &Domain, prefix: Vec<i64>, result: &mut Vec<Point>) {
         } => {
             let mut path = prefix;
             path.extend(vec![0; discrete_cardinalities.len()]);
-            for i in 0..7 {
+            // Distinct weights expose dropped, unit or reordered input weights: GammaLoop
+            // uses them for precision selection and sparse observable contributions.
+            let weights = [2.5, 0.1 + 0.2, 1.0e-3, 7.0, 1.0, 0.75, 3.0e-2];
+            for (i, weight) in weights.into_iter().enumerate() {
                 let xs = (0..*continuous_dims)
                     .map(|j| 0.13 + ((i * 7 + j * 3) % 19) as f64 / 25.)
                     .collect();
-                result.push(Point::new(xs, path.clone(), 2.5));
+                result.push(Point::new(xs, path.clone(), weight));
             }
         }
     }
@@ -104,10 +107,15 @@ fn values_roundtrip() -> anyhow::Result<()> {
     let gammaboard::AccumulatorState::FullVector(result) = result.accumulator else {
         panic!("full vector");
     };
-    assert_eq!(
-        result.values_row_major,
-        raw.iter().map(|v| v * 2.5).collect::<Vec<_>>()
-    );
+    // The host applies the weights exactly once, after the worker uses them for stability.
+    let weighted_once: Vec<f64> = raw
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .zip(batch.points())
+        .flat_map(|(row, point)| row.iter().map(move |value| value * point.total_weight()))
+        .collect();
+    assert_eq!(result.values_row_major, weighted_once);
     let mut bad = batch.points().to_vec();
     bad[0].continuous[0] = f64::NAN;
     assert!(

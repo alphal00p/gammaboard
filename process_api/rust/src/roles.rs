@@ -9,6 +9,13 @@ use crate::{
 
 /// A process evaluator: one unweighted result per input sample.
 pub trait Evaluator: Sized {
+    /// Opt in to the `input_weights` capability when numerical evaluation
+    /// depends on the weights, for example to choose a precision. Every
+    /// request, including value-only and empty ones, then carries each
+    /// sample's exact outer weight in `batch.weights()`, and requests without
+    /// them are rejected. Values stay unweighted either way.
+    const INPUT_WEIGHTS: bool = false;
+
     /// Construct from the run card's `args`. `domain` is the configured domain
     /// assertion; it is `None` during descriptor discovery.
     fn new(domain: Option<&Domain>, args: Value) -> Result<Self>;
@@ -20,8 +27,9 @@ pub trait Evaluator: Sized {
     ///
     /// Return values in `request.components` order, without sampling weights.
     /// `batch.weights()` holds the outer weights when sparse observables are
-    /// requested and is one otherwise; apply them exactly once, and only to
-    /// sparse observable samples.
+    /// requested, on every request with [`Evaluator::INPUT_WEIGHTS`], and is
+    /// one otherwise; apply them exactly once, and only to sparse observable
+    /// samples.
     fn evaluate(&mut self, batch: &Batch, request: &EvaluationRequest) -> Result<EvaluationBatch>;
 
     /// JSON metadata GammaBoard forwards to sampler initialization.

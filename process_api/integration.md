@@ -90,6 +90,10 @@ must be finite and nonnegative but need not match. Unavailable channels are expl
 skipped. Workers without the selected-output contract fail setup and are reported
 inconclusive.
 
+A point may also set a finite `weight` (default 1). The checker sends these only to
+evaluators that advertise [input weights](protocol.md#input-weights), and then also
+requires requests without weights or with a non-finite weight to be rejected.
+
 Choose tolerances for your numerical precision and scales; defaults are not universal.
 A deterministic evaluator should reproduce results within those tolerances across
 batches and fresh processes. Seed any internal stochastic behavior explicitly.

@@ -74,6 +74,7 @@ class _EvaluatorWorker:
         self.evaluator = None
         self.codec = None
         self.descriptor = None
+        self.input_weights = False
         self.encoder = EvaluationEncoder()
         self.validated: set[str] = set()
 
@@ -92,6 +93,9 @@ class _EvaluatorWorker:
             self.evaluator = instantiate_user_object(
                 self.target, domain=domain, init_args=params.get("args") or {}
             )
+            input_weights = getattr(self.evaluator, "input_weights", False)
+            if type(input_weights) is not bool:
+                raise TypeError("evaluator input_weights must be a boolean")
             descriptor = self.evaluator.descriptor()
             if isinstance(descriptor, dict):
                 descriptor = EvaluatorDescriptor(**descriptor)
@@ -100,15 +104,19 @@ class _EvaluatorWorker:
             if domain is not None and domain != descriptor.domain:
                 raise ValueError("configured domain does not match evaluator descriptor")
             self.descriptor = descriptor
+            self.input_weights = input_weights
             self.codec = BatchCodec(descriptor.domain)
             self.encoder = EvaluationEncoder()
             self.validated = set()
-            return {
+            reply = {
                 "ok": True,
                 "metadata": _call_optional(self.evaluator, "metadata", {}),
                 "evaluation_protocol": EVALUATION_PROTOCOL,
                 "descriptor": descriptor.to_dict(),
             }
+            if input_weights:  # Advertised only on explicit opt-in.
+                reply["input_weights"] = True
+            return reply
         if self.evaluator is None:
             raise RuntimeError("worker not initialized")
         if method == "diagnostics":
@@ -122,21 +130,9 @@ class _EvaluatorWorker:
             request.validate(self.descriptor)
             if len(self.validated) < 64:
                 self.validated.add(form)
-        observable_weights = params.get("observable_weights", False)
-        if type(observable_weights) is not bool or (observable_weights and not request.observables):
-            raise ValueError("unexpected observable weights")
-        if observable_weights:
-            if type(params.get("nr_samples")) is not int or params["nr_samples"] < 0:
-                raise ValueError("invalid sample count")
-            size = params["nr_samples"] * 8
-            if len(req_binary) < size:
-                raise ValueError("truncated observable weights")
-            offset = len(req_binary) - size
-            weights = np.frombuffer(req_binary, dtype="<f8", count=params["nr_samples"], offset=offset).copy()
-            if not np.isfinite(weights).all():
-                raise ValueError("non-finite observable weight")
+        weights, req_binary = self.outer_weights(params, request, req_binary)
+        if weights is not None:
             request = replace(request, weights=weights)
-            req_binary = req_binary[:offset]
         batch = self.codec.decode(params, req_binary, weighted=False)
         if request.observables and request.weights is None:
             request = replace(request, weights=batch.weights)
@@ -145,6 +141,42 @@ class _EvaluatorWorker:
             raise TypeError("evaluator must return EvaluationBatch")
         values = normalize_values(result.values, params["nr_samples"], request.components)
         return self.encoder.encode(result, request, values)
+
+    def outer_weights(self, params, request, req_binary):
+        """Split the flagged block of exact outer weights from the coordinates.
+
+        Evaluators opting in to ``input_weights`` need the block on every request,
+        flagged ``input_weights``; others accept it only on observable requests,
+        flagged ``observable_weights``. A request carries at most one block. Returns
+        callback-owned weights (or None) and the coordinate bytes.
+        """
+        kind, other = (
+            ("input", "observable") if self.input_weights else ("observable", "input")
+        )
+        weighted = params.get(f"{kind}_weights", False)
+        if type(weighted) is not bool or (
+            weighted and not (self.input_weights or request.observables)
+        ):
+            raise ValueError(f"unexpected {kind} weights")
+        if self.input_weights and not weighted:
+            raise ValueError(
+                "missing input weights: this evaluator needs a GammaBoard host "
+                "that sends every point's outer weight"
+            )
+        if params.get(f"{other}_weights", False) is not False:
+            raise ValueError(f"unexpected {other} weights")
+        if not weighted:
+            return None, req_binary
+        n = params.get("nr_samples")
+        if type(n) is not int or n < 0:
+            raise ValueError("invalid sample count")
+        offset = len(req_binary) - 8 * n
+        if offset < 0:
+            raise ValueError(f"truncated {kind} weights")
+        weights = np.frombuffer(req_binary, dtype="<f8", count=n, offset=offset).copy()
+        if not np.isfinite(weights).all():
+            raise ValueError(f"non-finite {kind} weight")
+        return weights, req_binary[:offset]
 
 
 class _SamplerWorker:

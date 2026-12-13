@@ -126,7 +126,8 @@ pub enum Weights {
     Unit,
     /// Sampling weights: finite and positive.
     Sampling,
-    /// Outer observable weights: finite, possibly zero or negative.
+    /// Outer weights, flagged `observable_weights` or `input_weights`: finite,
+    /// possibly zero or negative.
     Observable,
 }
 
@@ -147,6 +148,9 @@ pub struct EvaluateBatch {
     pub nr_samples: usize,
     #[serde(default)]
     pub observable_weights: bool,
+    /// Sent on every request to evaluators advertising the `input_weights` capability.
+    #[serde(default)]
+    pub input_weights: bool,
     #[serde(default)]
     pub xs_discrete_offsets: Option<Vec<usize>>,
     #[serde(default)]
@@ -264,9 +268,14 @@ impl BatchCodec {
         })
     }
 
-    /// Decode the binary block of an `evaluate` request.
+    /// Decode the binary block of an `evaluate` request and, when flagged, each
+    /// sample's exact outer weight; unflagged samples have unit weight.
     pub fn decode_evaluate(&self, params: EvaluateBatch, binary: &[u8]) -> Result<Batch> {
-        let weights = if params.observable_weights {
+        ensure!(
+            !(params.observable_weights && params.input_weights),
+            "a request carries at most one outer-weight block"
+        );
+        let weights = if params.observable_weights || params.input_weights {
             Weights::Observable
         } else {
             Weights::Unit
@@ -798,5 +807,35 @@ mod tests {
         assert!(codec
             .decode_binary(usize::MAX, Layout::default(), &[], Weights::Unit)
             .is_err());
+    }
+
+    #[test]
+    fn evaluate_requests_carry_one_exact_outer_weight_block() {
+        let codec = BatchCodec::new(Domain::continuous(1)).unwrap();
+        let encode = |numbers: &[f64]| -> Vec<u8> {
+            numbers.iter().copied().flat_map(f64::to_le_bytes).collect()
+        };
+        let decode = |params: Value, bytes: &[u8]| {
+            codec.decode_evaluate(serde_json::from_value(params).unwrap(), bytes)
+        };
+        let weights: [f64; 2] = [0.1 + 0.2, -0.0];
+        let bytes = encode(&[0.25, 0.5, weights[0], weights[1]]);
+        for flag in ["input_weights", "observable_weights"] {
+            let mut params = serde_json::json!({"nr_samples": 2});
+            params[flag] = serde_json::json!(true);
+            let batch = decode(params.clone(), &bytes).unwrap();
+            for (decoded, weight) in batch.weights().iter().zip(weights) {
+                assert_eq!(decoded.to_bits(), weight.to_bits());
+            }
+            assert!(decode(params.clone(), &bytes[..24]).is_err());
+            assert!(decode(params.clone(), &[bytes.clone(), vec![0; 8]].concat()).is_err());
+            assert!(decode(params, &encode(&[0.25, 0.5, 1.0, f64::NAN])).is_err());
+        }
+        let both =
+            serde_json::json!({"nr_samples": 2, "input_weights": true, "observable_weights": true});
+        assert!(decode(both, &bytes).is_err());
+        assert!(decode(serde_json::json!({"nr_samples": 2}), &bytes).is_err());
+        let unweighted = decode(serde_json::json!({"nr_samples": 2}), &bytes[..16]).unwrap();
+        assert_eq!(unweighted.weights(), [1.0, 1.0]);
     }
 }
