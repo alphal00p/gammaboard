@@ -256,8 +256,8 @@ jobs:
             uv venv --python "$version" "$RUNNER_TEMP/wheel-$version"
             uv pip install --python "$RUNNER_TEMP/wheel-$version" pytest process_api/python/dist/*.whl
             # Outside the checkout, so the installed wheel is what gets imported.
-            cp process_api/python/tests/test_native.py "$RUNNER_TEMP/test_native_$version.py"
-            (cd "$RUNNER_TEMP" && "wheel-$version/bin/python" -m pytest -q "test_native_$version.py")
+            cp process_api/python/tests/test_native.py "$RUNNER_TEMP/wheel-$version/test_native.py"
+            (cd "$RUNNER_TEMP/wheel-$version" && bin/python -m pytest -q test_native.py)
           done
       - uses: actions/upload-artifact@v4
         with:

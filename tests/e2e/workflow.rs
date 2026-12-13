@@ -664,8 +664,9 @@ sampler = { config = { kind = "naive_monte_carlo", seed = 1234 } }
         assert!(seconds > 0.0);
         for lane in ["compute_seconds", "io_seconds"] {
             let occupied = last[lane].as_f64().unwrap() - first[lane].as_f64().unwrap();
+            // A fully occupied lane equals the elapsed time up to rounding.
             assert!(
-                occupied > 0.0 && occupied <= seconds,
+                occupied > 0.0 && occupied <= seconds * (1.0 + 1e-9),
                 "{collection} {lane}: {occupied}/{seconds}"
             );
         }
@@ -904,7 +905,9 @@ sampler = { config = { kind = "havana_inference" }, from_stage = "sample" }
         let eval=&roles.iter().find(|r|r["role"]=="evaluator").unwrap()["total"]["categories"];
         let sampler=&roles.iter().find(|r|r["role"]=="sampler_aggregator").unwrap()["total"]["categories"];
         let n=|row:&JsonValue,c:usize,v:usize|row[c][v].as_f64().unwrap();
-        assert!(n(eval,0,1)>0.);assert_eq!(n(eval,0,1),n(sampler,0,0));
+        assert!(n(eval,0,1)>0.);
+        // Byte totals are sums of per-window floats, so the two roles agree only to rounding.
+        assert!((n(eval,0,1)-n(sampler,0,0)).abs()<=1e-9*n(eval,0,1),"{} != {}",n(eval,0,1),n(sampler,0,0));
         assert!(n(eval,1,0)>0.);assert!(n(sampler,1,1)>=n(eval,1,0));
         assert!(n(eval,2,0)>0.);assert!(n(sampler,2,1)>=n(eval,2,0));
         assert!(n(sampler,3,0)>0.,"final checkpoint publication must be reported");
