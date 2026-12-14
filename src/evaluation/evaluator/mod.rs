@@ -376,4 +376,69 @@ mod output_tests {
             );
         }
     }
+
+    #[test]
+    fn flagged_row_rejection_is_opt_in_and_absent_from_default_configurations() {
+        let card = r#"
+            kind = "gammaloop"
+            state_folder = "/state"
+            training_projection = "abs"
+        "#;
+        let config: crate::EvaluatorConfig = toml::from_str(card).unwrap();
+        let crate::EvaluatorConfig::Gammaloop { params: legacy } = config else {
+            panic!("expected a GammaLoop evaluator")
+        };
+        assert!(!legacy.reject_flagged_rows);
+        assert!(!GammaLoopParams::default().reject_flagged_rows);
+        // Stored default configurations keep exactly their previous fields.
+        let stored = serde_json::to_value(crate::EvaluatorConfig::Gammaloop {
+            params: legacy.clone(),
+        })
+        .unwrap();
+        assert_eq!(
+            stored,
+            serde_json::json!({
+                "kind": "gammaloop",
+                "state_folder": "/state",
+                "process_id": null,
+                "integrand_name": null,
+                "momentum_space": false,
+                "use_f128": false,
+                "training_projection": "abs",
+                "preprocessing": {"read_only": true},
+            })
+        );
+
+        let strict = GammaLoopParams {
+            reject_flagged_rows: true,
+            ..legacy.clone()
+        };
+        let parsed: crate::EvaluatorConfig =
+            toml::from_str(&format!("{card}reject_flagged_rows = true\n")).unwrap();
+        assert_eq!(
+            parsed,
+            crate::EvaluatorConfig::Gammaloop {
+                params: strict.clone()
+            }
+        );
+        let stored = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(stored["reject_flagged_rows"], serde_json::json!(true));
+        assert_eq!(
+            serde_json::from_value::<crate::EvaluatorConfig>(stored).unwrap(),
+            parsed
+        );
+        let written = toml::to_string(&strict).unwrap();
+        assert_eq!(toml::from_str::<GammaLoopParams>(&written).unwrap(), strict);
+        // The setting changes no output contract.
+        let domain = crate::Domain::continuous(3);
+        assert_eq!(
+            parsed.descriptor_for_domain(domain.clone()).unwrap(),
+            crate::EvaluatorConfig::Gammaloop { params: legacy }
+                .descriptor_for_domain(domain)
+                .unwrap()
+        );
+        for card in ["reject_flagged_rows = 1", "reject_flagged_row = true"] {
+            assert!(toml::from_str::<GammaLoopParams>(card).is_err(), "{card}");
+        }
+    }
 }

@@ -201,6 +201,30 @@ fn discovery_uses_no_integrand_and_preserves_reordered_indices() {
 }
 
 #[test]
+fn flagged_row_rejection_appears_in_metadata_only_when_set() {
+    let root = tempfile::tempdir().unwrap();
+    save(root.path(), fixture_metadata());
+    let params = GammaLoopParams {
+        state_folder: root.path().into(),
+        ..Default::default()
+    };
+    let strict = GammaLoopParams {
+        reject_flagged_rows: true,
+        ..params.clone()
+    };
+    let description = inspect(&params).unwrap();
+    let mut metadata = description.metadata(&params);
+    assert!(metadata.get("reject_flagged_rows").is_none());
+    let strict_description = inspect(&strict).unwrap();
+    assert_eq!(
+        strict_description.descriptor(&strict).unwrap(),
+        description.descriptor(&params).unwrap()
+    );
+    metadata["reject_flagged_rows"] = json!(true);
+    assert_eq!(strict_description.metadata(&strict), metadata);
+}
+
+#[test]
 fn revision_changes_invalidate_discovery_and_preview_receipts() {
     let root = tempfile::tempdir().unwrap();
     let mut metadata = fixture_metadata();

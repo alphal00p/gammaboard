@@ -110,6 +110,8 @@ batch. Otherwise a zero supplied in place of a failed view could leave
 a large contribution from the surviving partner. A GammaLoop child
 identifies such a view by row and point hash
 ([invalid native results](gammaloop-observables.md#invalid-native-results)).
+A child with `reject_flagged_rows = true` fails the same batch itself, with
+that setting as the reason; the grouped rejection does not depend on it.
 Precision escalations that finish successfully contribute normally. When diagnostics are
 requested, `count_total` reports evaluations, while the accumulator
 counts independent draws. A sparse histogram with a nonzero

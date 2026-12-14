@@ -515,6 +515,14 @@ pub struct GammaLoopParams {
     pub momentum_space: bool,
     pub use_f128: bool,
     pub training_projection: TrainingProjection,
+    /// Fail a call at the first row that GammaLoop flags as NaN or unstable, for
+    /// every request. By default, values-only and histogram requests keep the
+    /// row's finite substitute with a warning; named observable components and
+    /// `group_mean` reject such rows regardless. A rejected row is not recovered:
+    /// a retry of the same batch fails again. Omitted from serialized
+    /// configurations while `false`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub reject_flagged_rows: bool,
     /// Real output components beside `real` and `imag`, keyed by component name.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub observable_components: BTreeMap<String, ObservableComponent>,
@@ -577,6 +585,7 @@ impl Default for GammaLoopParams {
             momentum_space: false,
             use_f128: false,
             training_projection: TrainingProjection::default(),
+            reject_flagged_rows: false,
             observable_components: BTreeMap::new(),
             reference_gaussian: None,
             preprocessing: GammaLoopPreprocessing::default(),

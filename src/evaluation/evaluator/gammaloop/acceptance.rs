@@ -318,6 +318,77 @@ fn physical_histograms_and_training_feedback_apply_outer_weights_once() {
     );
 }
 
+/// Flagged rows need a prepared rotated state; `tests/rust_gammaloop_strict.rs`
+/// rejects them in both execution paths.
+#[test]
+fn rejecting_flagged_rows_keeps_unflagged_results_and_records_the_setting() {
+    let config = histogram_params();
+    let mut default = GammaLoopEvaluator::from_params(config.clone()).unwrap();
+    let mut strict = GammaLoopEvaluator::from_params(GammaLoopParams {
+        reject_flagged_rows: true,
+        ..config
+    })
+    .unwrap();
+    assert!(!default.inner.reject_flagged_rows());
+    assert!(strict.inner.reject_flagged_rows());
+    let mut metadata = default.metadata();
+    assert!(metadata.get("reject_flagged_rows").is_none());
+    metadata["reject_flagged_rows"] = json!(true);
+    assert_eq!(strict.metadata(), metadata);
+    assert_eq!(strict.descriptor(), default.descriptor());
+    let batch = Batch::new(
+        [0.3, 0.5, 0.7]
+            .into_iter()
+            .enumerate()
+            .map(|(i, x)| Point::new(vec![x, 0.41, 0.61], vec![0, (i % 2) as i64], (i + 2) as f64))
+            .collect(),
+    );
+    let components = ["real".to_string(), "imag".to_string()];
+    let mut results = Vec::new();
+    for evaluator in [&mut default, &mut strict] {
+        let result = evaluator
+            .eval_materialized(
+                &batch,
+                &AccumulatorConfig::Gammaloop,
+                EvalBatchOptions::default(),
+            )
+            .unwrap();
+        let AccumulatorState::Gammaloop(state) = result.accumulator else {
+            panic!("GammaLoop accumulator")
+        };
+        assert_eq!(
+            state.diagnostics.count_nan_or_unstable, 0,
+            "this comparison needs rows that GammaLoop does not flag"
+        );
+        results.push((
+            evaluator.eval_values(&batch, &components).unwrap(),
+            evaluator.eval_values(&batch, &["value".into()]).unwrap(),
+            {
+                // Other tests describing states switch GammaLoop's process-global
+                // default-visibility policy; hold it off for a stable comparison.
+                let _defaults = gammalooprs::utils::serde_utils::ShowDefaultsGuard::new(false);
+                serde_json::to_value(&state.bundle).unwrap()
+            },
+            state.real_mean().to_bits(),
+            state.imag_mean().to_bits(),
+        ));
+    }
+    assert_eq!(results[0], results[1]);
+    // An evaluation error leaves the strict evaluator usable.
+    assert!(
+        strict
+            .eval_values(
+                &Batch::new(vec![Point::new(vec![], vec![0, 0], 1.0)]),
+                &components
+            )
+            .is_err()
+    );
+    assert_eq!(
+        strict.eval_values(&batch, &components).unwrap(),
+        results[0].0
+    );
+}
+
 #[test]
 fn observable_components_train_without_histograms_and_match_them() {
     let mut params = histogram_params();

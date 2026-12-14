@@ -116,6 +116,13 @@
   locator. `gammaboard_gammaloop::GammaLoopEvaluator::set_warning_sink` also writes
   these warnings to a caller's stream. The process wrapper uses stderr. See
   [invalid native results](docs/gammaloop-observables.md#invalid-native-results).
+- The opt-in GammaLoop evaluator setting `reject_flagged_rows = true` also fails
+  values-only and histogram requests at such a draw, in the native evaluator and
+  the process wrapper, with the same row locator. The default and stored default
+  configurations and metadata are unchanged. Rust callers using exhaustive
+  `GammaLoopParams` literals should supply `reject_flagged_rows: false` to
+  preserve the previous behaviour. A retry evaluates the same draw again
+  and normally fails at the same row.
 - Process evaluators can request the total point weight on every call through
   [`input_weights`](process_api/protocol.md). The GammaLoop wrapper requires a
   host that supports this capability. Upgrade the host before using the new

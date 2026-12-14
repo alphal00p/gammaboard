@@ -197,7 +197,13 @@ impl Description {
     }
 
     pub fn metadata(&self, params: &GammaLoopParams) -> Value {
-        let mut value = serde_json::to_value(&self.integrand).expect("data-only metadata");
+        // Whether GammaLoop settings serialize their defaults is process-global, and
+        // describing or saving a state on another thread switches it on. Holding
+        // the policy off keeps the recorded metadata independent of that timing.
+        let mut value = {
+            let _defaults = gammalooprs::utils::serde_utils::ShowDefaultsGuard::new(false);
+            serde_json::to_value(&self.integrand).expect("data-only metadata")
+        };
         let object = value.as_object_mut().expect("metadata object");
         object.insert("kind".into(), json!("gammaloop"));
         object.insert("integrand_kind".into(), json!(self.integrand.kind));
@@ -224,6 +230,10 @@ impl Description {
         );
         if let Some(reference) = &params.reference_gaussian {
             object.insert("reference_gaussian".into(), json!(reference));
+        }
+        // Recorded only when set, so default metadata stays unchanged.
+        if params.reject_flagged_rows {
+            object.insert("reject_flagged_rows".into(), json!(true));
         }
         value
     }

@@ -131,6 +131,15 @@ count both cases in `count_nan_or_unstable`. The evaluator uses the same rule.
   without requested diagnostics. A call logs the first eight affected rows.
   If more occur, it also logs the total. The limit resets with each call.
   `group_mean` still fails the batch for such a view.
+- With `reject_flagged_rows = true` in the evaluator parameters, values-only and
+  histogram requests fail at the first such row too, before its value or events are
+  used and without a warning. The error ends with `; reject_flagged_rows is set`
+  for a request without named components. Named components keep their
+  usual rejection reason. The native evaluator and the
+  [process wrapper](../process_api/examples/rust_gammaloop/README.md) share the
+  setting, which run metadata then records as `reject_flagged_rows: true`.
+  The default keeps the behaviour above, and stored default
+  configurations and metadata omit the field.
 - A nonfinite value, for example from the parameterization Jacobian, always fails.
   This error and the component rejection contain `row=… point_sha256=…`.
 - Other evaluation errors of a row, such as a failed GammaLoop evaluation, observable
@@ -140,8 +149,24 @@ count both cases in `count_nan_or_unstable`. The evaluator uses the same rule.
 The locator appears in diagnostics only. It does not change result data,
 checkpoints or the wire format. Log delivery is best effort. The warnings
 and the locator omit coordinates. A propagated GammaLoop error retains its
-original message, which can include numerical details. A deterministic
-failure can exhaust the configured batch retries and fail the task.
+original message, which can include numerical details.
+
+GammaBoard discards a failed batch before reduction or sampler feedback.
+Direct callers using streaming callbacks such as `eval_samples` may already
+have seen earlier rows. Buffer them until the call succeeds and discard
+them all on failure.
+
+A retry evaluates the same points with the same weights. Repeating the work
+up to the first flagged row takes time and consumes a retry. A deterministic
+failure can exhaust `max_batch_retries`. Use the locator to check the point
+and its precision settings. Failed attempts do not contribute to the completed
+stage's numerical counters. Check the evaluator metadata and failure logs
+alongside those counters.
+
+The setting covers GammaLoop's row status. A histogram can separately report
+dropped fills through `nan_value_count`. Check that count for each histogram
+used in an estimate. A finite but inaccurate row that passes GammaLoop's own
+stability checks still needs independent numerical controls.
 
 `row` is zero-based within one call of the GammaLoop evaluator. `point_sha256` is the
 lowercase hexadecimal SHA-256 of the point as that evaluator receives it.

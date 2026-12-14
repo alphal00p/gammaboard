@@ -158,6 +158,22 @@ exercises the observable checks most fully. The bundled gg → HHH state does bo
 The manual [physics workflow](../../../.github/workflows/physics.yml) generates it
 and runs these checks.
 
+The workflow also prepares a rotated state and checks that both paths reject
+the same marked row with `reject_flagged_rows = true`. To repeat it locally, use
+the generated parameter file and the wrapper built above.
+
+```bash
+export GAMMABOARD_TEST_GAMMALOOP_STRICT_ARGS=/absolute/path/strict-args.json
+cargo test --locked --features gammaloop --test rust_gammaloop_strict -- --ignored
+```
+
+The argument file omits `reject_flagged_rows` and names a state with fixed
+dimensions and observables. Its stability settings must flag some but not all of
+the test's scanned rows. For example, generate the state with a `rotation_axis`,
+then set a single Double stability level with relative tolerances of `1e-12`
+through `runtime_overrides`. The test finds the flagged rows from diagnostics. It
+fails instead of skipping without such a fixture.
+
 ## Unified requests and diagnostics
 
 The wrapper advertises `gammaboard-evaluation-v4` and accepts per-call component,
@@ -180,6 +196,11 @@ The host logs them as worker warnings. Neither `RUST_LOG` nor GammaLoop's log
 settings affect these copies. The warnings and all other events still reach
 GammaLoop's own logging unchanged. See
 [invalid native results](../../../docs/gammaloop-observables.md#invalid-native-results).
+
+Set `args.reject_flagged_rows = true` to fail such a request instead, as
+the native evaluator does. The worker then returns the row's locator in its
+evaluation error, and the host fails the whole call. Older wrappers and native evaluators reject the unknown argument during
+initialization. Use compatible binaries on all workers.
 
 `evaluation::observables` re-exports the standalone FeynKit crate. The host needs
 the `symbolica` feature for observable reduction; only the native wrapper needs

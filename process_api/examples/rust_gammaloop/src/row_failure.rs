@@ -96,6 +96,32 @@ impl AcceptedFailures {
     }
 }
 
+/// What a call does with a finite row that GammaLoop flagged as NaN or unstable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FlaggedRows {
+    /// Keep the returned value and log a warning: values-only and histogram
+    /// requests without [`crate::GammaLoopParams::reject_flagged_rows`].
+    Accept,
+    /// Fail the call: a named observable component cannot use the row.
+    RejectForComponents,
+    /// Fail the call because [`crate::GammaLoopParams::reject_flagged_rows`] is set.
+    Reject,
+}
+
+impl FlaggedRows {
+    /// The policy of one request. Named observable components reject flagged rows
+    /// whatever the configuration, with an unchanged message.
+    pub(crate) fn new(named_components: bool, reject_flagged_rows: bool) -> Self {
+        if named_components {
+            Self::RejectForComponents
+        } else if reject_flagged_rows {
+            Self::Reject
+        } else {
+            Self::Accept
+        }
+    }
+}
+
 /// Why a row returned by GammaLoop is not a valid integrand value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RowFailure {
@@ -122,12 +148,36 @@ impl RowFailure {
         }
     }
 
-    /// Whether the row fails the call. GammaLoop may keep events with its finite
-    /// substitute, so histogram checks cannot reveal it: a named component would
-    /// otherwise publish an apparently valid projection. Values-only and histogram
-    /// requests keep the returned value, as counted by the diagnostics.
-    pub(crate) fn rejects(self, named_components: bool) -> bool {
-        self == Self::Nonfinite || named_components
+    /// The error failing the call for the input `point` at zero-based `row`, or
+    /// `None` if `flagged` accepts the row. A nonfinite value always fails.
+    /// GammaLoop may keep events with its finite substitute, so histogram checks
+    /// cannot reveal it: a named component would otherwise publish an apparently
+    /// valid projection. Values-only and histogram requests keep the returned
+    /// value, as counted by the diagnostics, unless configured to reject it.
+    pub(crate) fn rejection(
+        self,
+        flagged: FlaggedRows,
+        row: usize,
+        point: &Row<'_>,
+    ) -> Option<Error> {
+        let reason = match (self, flagged) {
+            (Self::Nonfinite, _) => {
+                return Some(Error::eval(format!(
+                    "non-finite GammaLoop integrand value ({})",
+                    locator(row, point)
+                )));
+            }
+            (Self::Nan | Self::Unstable, FlaggedRows::Accept) => return None,
+            (Self::Nan | Self::Unstable, FlaggedRows::RejectForComponents) => {
+                "observable components cannot use it"
+            }
+            (Self::Nan | Self::Unstable, FlaggedRows::Reject) => "reject_flagged_rows is set",
+        };
+        Some(Error::eval(format!(
+            "GammaLoop flagged its result as {} ({}); {reason}",
+            self.as_str(),
+            locator(row, point)
+        )))
     }
 
     fn as_str(self) -> &'static str {
@@ -136,19 +186,6 @@ impl RowFailure {
             Self::Nan => "nan",
             Self::Unstable => "unstable",
         }
-    }
-
-    /// The error rejecting the input `point` at zero-based `row` of the call.
-    pub(crate) fn error(self, row: usize, point: &Row<'_>) -> Error {
-        let locator = locator(row, point);
-        Error::eval(match self {
-            Self::Nonfinite => format!("non-finite GammaLoop integrand value ({locator})"),
-            Self::Nan | Self::Unstable => format!(
-                "GammaLoop flagged its result as {} ({locator}); observable components \
-                 cannot use it",
-                self.as_str()
-            ),
-        })
     }
 
     /// Lowercase hexadecimal SHA-256 of `point` exactly as received. The hashed bytes
@@ -249,11 +286,15 @@ mod tests {
     }
 
     #[test]
-    fn flagged_rows_fail_only_named_components_and_nonfinite_rows_always_fail() {
+    fn flagged_rows_fail_named_components_or_strict_calls_and_nonfinite_rows_always_fail() {
         let classify = |result: &EvaluationResult| {
             RowFailure::of(result, GammaLoopEvaluator::project_result_value(result))
         };
         let ordinary = EvaluationResult::zero();
+        let mut nonzero = EvaluationResult::zero();
+        nonzero.integrand_result.re = F(-2.5);
+        nonzero.parameterization_jacobian = Some(F(0.5));
+        assert_eq!(classify(&nonzero), None);
         // GammaLoop's finite substitute for a nonfinite value.
         let mut nan = EvaluationResult::zero();
         nan.evaluation_metadata.is_nan = true;
@@ -281,37 +322,98 @@ mod tests {
             });
         assert_eq!(counts, (1, 2));
 
-        // Values-only and histogram requests keep the returned row.
-        for failure in [RowFailure::Nan, RowFailure::Unstable] {
-            assert!(!failure.rejects(false), "{failure:?}");
-            assert!(failure.rejects(true), "{failure:?}");
+        // Named components always reject; the configuration only adds strict calls.
+        assert_eq!(FlaggedRows::new(false, false), FlaggedRows::Accept);
+        assert_eq!(FlaggedRows::new(false, true), FlaggedRows::Reject);
+        for strict in [false, true] {
+            assert_eq!(
+                FlaggedRows::new(true, strict),
+                FlaggedRows::RejectForComponents
+            );
         }
-        assert!(RowFailure::Nonfinite.rejects(false));
+        // By default values-only and histogram requests keep the returned row.
+        let point = Point::new(vec![0.5], vec![], 1.0);
+        for failure in [RowFailure::Nan, RowFailure::Unstable] {
+            assert!(
+                failure
+                    .rejection(FlaggedRows::Accept, 0, &point.row())
+                    .is_none(),
+                "{failure:?}"
+            );
+            for flagged in [FlaggedRows::RejectForComponents, FlaggedRows::Reject] {
+                assert!(
+                    failure.rejection(flagged, 0, &point.row()).is_some(),
+                    "{failure:?} {flagged:?}"
+                );
+            }
+        }
+        for flagged in [
+            FlaggedRows::Accept,
+            FlaggedRows::RejectForComponents,
+            FlaggedRows::Reject,
+        ] {
+            assert!(
+                RowFailure::Nonfinite
+                    .rejection(flagged, 0, &point.row())
+                    .is_some()
+            );
+        }
     }
 
     #[test]
-    fn rejected_rows_report_their_row_and_hash_but_not_coordinates() {
+    fn rejected_rows_report_their_row_hash_and_reason_but_not_coordinates() {
         let point = Point::new(vec![0.25, -0.0], vec![2], 1.5);
         let locator = format!(
             "row=7 point_sha256={}",
             RowFailure::point_sha256(&point.row())
         );
-        for (failure, cause) in [
-            (RowFailure::Nan, "GammaLoop flagged its result as nan"),
+        let components = "; observable components cannot use it";
+        let strict = "; reject_flagged_rows is set";
+        for (failure, flagged, cause, reason) in [
+            (
+                RowFailure::Nan,
+                FlaggedRows::RejectForComponents,
+                "GammaLoop flagged its result as nan",
+                components,
+            ),
             (
                 RowFailure::Unstable,
+                FlaggedRows::RejectForComponents,
                 "GammaLoop flagged its result as unstable",
+                components,
+            ),
+            (
+                RowFailure::Nan,
+                FlaggedRows::Reject,
+                "GammaLoop flagged its result as nan",
+                strict,
+            ),
+            (
+                RowFailure::Unstable,
+                FlaggedRows::Reject,
+                "GammaLoop flagged its result as unstable",
+                strict,
             ),
             (
                 RowFailure::Nonfinite,
+                FlaggedRows::Accept,
                 "non-finite GammaLoop integrand value",
+                ")",
+            ),
+            (
+                RowFailure::Nonfinite,
+                FlaggedRows::Reject,
+                "non-finite GammaLoop integrand value",
+                ")",
             ),
         ] {
-            let error = failure.error(7, &point.row());
+            let error = failure.rejection(flagged, 7, &point.row()).unwrap();
             assert_eq!(error.kind, ErrorKind::Eval);
             let message = error.to_string();
             assert!(message.contains(cause), "{message}");
             assert!(message.contains(&locator), "{message}");
+            assert!(message.ends_with(reason), "{message}");
+            assert_eq!(message.matches("point_sha256=").count(), 1);
             assert!(
                 !message.contains("0.25") && !message.contains("1.5"),
                 "{message}"

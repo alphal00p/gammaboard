@@ -67,6 +67,10 @@ observables and stability). Unsupported physics changes or nonempty
 `preprocessing.commands` require explicit state preparation; validation never
 executes them. `use_f128 = true` skips double-precision stability levels. See the
 [GammaLoop card](../resources/templates/runs/gammaloop-four-phases.toml) for field names.
+With `reject_flagged_rows = true`, values-only and histogram requests fail on
+the first row GammaLoop flags as NaN or unstable. The default is `false`,
+which retains finite substitutes and emits warnings. See the
+[numerical checks and limits](gammaloop-observables.md#invalid-native-results).
 
 The evaluator's `training_projection` selects the per-draw value used for sampler
 training, Voronoi stratification, training ESS and campaign allocation/stopping under the

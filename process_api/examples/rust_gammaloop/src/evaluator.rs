@@ -1,7 +1,7 @@
 //! One loaded GammaLoop integrand, evaluated point by point.
 use crate::config::{BoundObservableComponent, GammaLoopParams};
 use crate::metadata::{self, Description};
-use crate::row_failure::{AcceptedFailures, RowFailure, WarningSink, locate};
+use crate::row_failure::{AcceptedFailures, FlaggedRows, RowFailure, WarningSink, locate};
 use crate::{Error, ResultExt as _};
 use feynkit_observables::{ObservableBundleDefinition, ObservableDefinitionId, ObservableSample};
 use gammaboard_process::{EvaluatorDescriptor, Row, SampleDetails, SampleDiagnostics};
@@ -29,6 +29,8 @@ pub struct GammaLoopEvaluator {
     /// Bound against the saved observable definition identified here.
     observable_components: Vec<(String, BoundObservableComponent)>,
     observable_definition: Option<ObservableDefinitionId>,
+    /// See [`GammaLoopParams::reject_flagged_rows`].
+    reject_flagged_rows: bool,
     /// Also receives the accepted-row warnings; see [`Self::set_warning_sink`].
     warning_sink: Option<Box<WarningSink>>,
 }
@@ -175,6 +177,7 @@ impl GammaLoopEvaluator {
                 graph_groups,
                 observable_components,
                 observable_definition,
+                reject_flagged_rows: params.reject_flagged_rows,
                 warning_sink: None,
             })
         })) {
@@ -374,6 +377,12 @@ impl GammaLoopEvaluator {
         &self.descriptor
     }
 
+    /// Whether every request fails at the first row that GammaLoop flags as NaN
+    /// or unstable; see [`GammaLoopParams::reject_flagged_rows`].
+    pub fn reject_flagged_rows(&self) -> bool {
+        self.reject_flagged_rows
+    }
+
     pub fn metadata(&self) -> &JsonValue {
         &self.metadata
     }
@@ -385,9 +394,10 @@ impl GammaLoopEvaluator {
     /// already weighted by the point's weight.
     ///
     /// A row that GammaLoop flags as NaN or unstable fails a request for named
-    /// observable components; otherwise it is kept and logged by its row and input
-    /// hash. A nonfinite value always fails. Evaluation errors of a row carry the
-    /// same `row=… point_sha256=…` locator.
+    /// observable components, or any request with
+    /// [`GammaLoopParams::reject_flagged_rows`]; otherwise it is kept and logged by
+    /// its row and input hash. A nonfinite value always fails. Evaluation errors
+    /// of a row carry the same `row=… point_sha256=…` locator.
     pub fn evaluate<'a, E: From<Error>>(
         &mut self,
         points: impl IntoIterator<Item = Row<'a>>,
@@ -416,6 +426,7 @@ impl GammaLoopEvaluator {
         let named_components = outputs
             .iter()
             .any(|output| matches!(output, Output::Observable(_)));
+        let flagged = FlaggedRows::new(named_components, self.reject_flagged_rows);
         // Observable components need each draw's events, not its histograms.
         let prepare = observables || named_components;
         let mut accumulator = if prepare {
@@ -442,8 +453,8 @@ impl GammaLoopEvaluator {
             let value = Self::project_result_value(&result);
             // Valid rows only pay for this classification; it precedes observable preparation.
             if let Some(failure) = RowFailure::of(&result, value) {
-                if failure.rejects(named_components) {
-                    return Err(failure.error(row, &point).into());
+                if let Some(error) = failure.rejection(flagged, row, &point) {
+                    return Err(error.into());
                 }
                 accepted_failures.record(failure, row, &point, self.warning_sink.as_deref_mut());
             }
