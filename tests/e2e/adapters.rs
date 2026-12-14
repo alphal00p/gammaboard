@@ -204,3 +204,101 @@ fixed_batch_size = 64
     }
     harness.cleanup().await
 }
+
+#[cfg(feature = "gammaloop")]
+#[tokio::test]
+#[ignore = "requires postgres and GAMMABOARD_TEST_REFERENCE_STATE from the acceptance fixture"]
+async fn evaluator_restarts_its_process_for_another_gammaloop_state() -> anyhow::Result<()> {
+    let source = std::env::var_os("GAMMABOARD_TEST_REFERENCE_STATE").ok_or_else(|| {
+        anyhow::anyhow!("requires GAMMABOARD_TEST_REFERENCE_STATE from the acceptance fixture")
+    })?;
+    // Two copies of one state are two states to the process: loading the
+    // second needs a fresh evaluator process.
+    let copies = tempfile::tempdir()?;
+    let mut harness = FullStackHarness::new().await?;
+    for name in ["a", "b"] {
+        let copy = copies.path().join(name);
+        let status = std::process::Command::new("cp")
+            .arg("-a")
+            .arg(&source)
+            .arg(&copy)
+            .status()?;
+        anyhow::ensure!(status.success(), "copying the reference state failed");
+        let state_folder = toml::Value::String(
+            copy.into_os_string()
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("state copy path must be UTF-8"))?,
+        );
+        harness.add_run(&temp_config(&format!(
+            r#"
+name = "state-restart-{name}"
+[evaluator]
+kind = "gammaloop"
+state_folder = {state_folder}
+integrand_name = "default"
+[evaluator.runtime_overrides.sampling]
+graphs = "monte_carlo"
+sampling_channels = "monte_carlo"
+[[task_queue]]
+name = "sample"
+kind = "sample"
+stop_condition = {{ max_samples = 256 }}
+accumulator = {{ config = "gammaloop" }}
+sampler = {{ config = {{ kind = "naive_monte_carlo" }} }}
+[sampler_aggregator_runner_params.queue]
+max_batch_size = 64
+fixed_batch_size = 64
+"#
+        )));
+    }
+    harness.start_nodes(&["restart-s", "restart-e"]).await?;
+    let evaluator_pid = || {
+        harness
+            .children
+            .iter()
+            .find(|managed| managed.label == "restart-e")
+            .and_then(|managed| managed.child.id())
+    };
+    let node_uuid = |pool: PgPool| async move {
+        sqlx::query_scalar::<_, String>("SELECT uuid FROM nodes WHERE name = 'restart-e'")
+            .fetch_one(&pool)
+            .await
+    };
+    let pid = evaluator_pid().expect("evaluator process is running");
+    let uuid = node_uuid(harness.pool.clone()).await?;
+    for name in ["a", "b"] {
+        let run = format!("state-restart-{name}");
+        let run_id = harness.run_id(&run).await?;
+        harness.assign_node("restart-s", "sampler_aggregator", &run);
+        harness.assign_node("restart-e", "evaluator", &run);
+        harness
+            .wait_for(
+                format!("{run} completes"),
+                Duration::from_secs(180),
+                || async {
+                    let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+                        "SELECT state, failure_reason FROM run_tasks WHERE run_id = $1",
+                    )
+                    .bind(run_id)
+                    .fetch_all(&harness.pool)
+                    .await?;
+                    for (state, reason) in &rows {
+                        anyhow::ensure!(state != "failed", "{run} task failed: {reason:?}");
+                    }
+                    Ok(!rows.is_empty() && rows.iter().all(|(state, _)| state == "completed"))
+                },
+            )
+            .await?;
+    }
+    // The restart replaced the program in place, under the same node identity.
+    assert_eq!(evaluator_pid(), Some(pid));
+    assert_eq!(node_uuid(harness.pool.clone()).await?, uuid);
+    let restarts: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM runtime_logs
+         WHERE node_name = 'restart-e' AND message = 'restarting node process'",
+    )
+    .fetch_one(&harness.pool)
+    .await?;
+    assert_eq!(restarts, 1);
+    harness.cleanup().await
+}

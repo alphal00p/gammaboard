@@ -4,9 +4,11 @@ Two commands cover every kept harness:
 
 - `python -m benchmarks smoke` runs each harness at toy size through its whole
   lifecycle: private deployment, run, measurement, report, teardown. It measures
-  nothing; it checks that the harnesses still work. Core CI runs it on every push,
-  and the manual physics workflow runs the GammaLoop ones. It takes about 6 minutes,
-  on 2 CPUs as on 128.
+  nothing; it checks that the harnesses still work. On a slow runner a toy window
+  can be too short for sampler and evaluator progress to agree; `frontier` and
+  `amortization` record such windows and fail only when none is adequate. Core CI
+  runs it on every push, and the manual physics workflow runs the GammaLoop ones.
+  It takes about 6 minutes, on 2 CPUs as on 128.
 - `python -m benchmarks baseline` runs the full measurement once. It writes
   `summary.md` (the tables behind [the baseline](baseline.md)), the paper figures
   and a report per harness. It takes about 2.5 hours on 128 cores: 1.5 hours in

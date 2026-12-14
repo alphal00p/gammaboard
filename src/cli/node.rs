@@ -1,11 +1,12 @@
 use super::shared::with_cli_store;
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 use clap::Args;
 use gammaboard::{
     config::RuntimeConfig,
     core::NodeCapabilities,
-    runners::{NodeRunner, NodeRunnerConfig},
+    runners::{NODE_UUID_ENV, NodeExit, NodeRunner, NodeRunnerConfig},
 };
+use std::time::Duration;
 #[derive(Debug, Args)]
 pub struct NodeRunArgs {
     #[arg(long)]
@@ -64,7 +65,7 @@ pub async fn run_node(args: NodeRunArgs, config: &RuntimeConfig, quiet: bool) ->
     );
     // One connection holds the controller guard; another serves heartbeats and queries.
     with_cli_store(config, 2, quiet, span, |store| async move {
-        let node_runner = NodeRunner::new(
+        let mut node_runner = NodeRunner::new(
             store,
             config.database.url.clone(),
             node_name,
@@ -74,8 +75,48 @@ pub async fn run_node(args: NodeRunArgs, config: &RuntimeConfig, quiet: bool) ->
                 ..NodeRunnerConfig::default()
             },
         );
-        node_runner.run().await?;
-        Ok(())
+        if let Some(node_uuid) = std::env::var_os(NODE_UUID_ENV) {
+            let node_uuid = node_uuid
+                .into_string()
+                .ok()
+                .filter(|value| uuid::Uuid::parse_str(value).is_ok())
+                .ok_or_else(|| anyhow!("{NODE_UUID_ENV} must be a UUID"))?;
+            node_runner = node_runner.with_node_uuid(node_uuid);
+        }
+        match node_runner.run().await? {
+            NodeExit::Stopped => Ok(()),
+            NodeExit::Restart { node_uuid } => {
+                gammaboard::tracing::flush_runtime_logs(Duration::from_secs(2)).await;
+                Err(exec_same_process(&node_uuid))
+            }
+        }
     })
     .await
+}
+
+/// Replace this process with a fresh run of the same executable and arguments,
+/// keeping `node_uuid`. The PID stays, so supervisors and batch jobs see no exit.
+/// Returns only if the replacement fails.
+#[cfg(unix)]
+fn exec_same_process(node_uuid: &str) -> anyhow::Error {
+    use std::io::Write;
+    use std::os::unix::process::CommandExt;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    let program = match gammaboard::runtime_context::self_executable() {
+        Ok(program) => program,
+        Err(err) => return anyhow!("failed to locate the node executable for a restart: {err}"),
+    };
+    let mut args = std::env::args_os();
+    let mut command = std::process::Command::new(program);
+    if let Some(arg0) = args.next() {
+        command.arg0(arg0);
+    }
+    let err = command.args(args).env(NODE_UUID_ENV, node_uuid).exec();
+    anyhow!("failed to restart the node process: {err}")
+}
+
+#[cfg(not(unix))]
+fn exec_same_process(_node_uuid: &str) -> anyhow::Error {
+    anyhow!("restarting a node process needs a Unix platform; start the node again")
 }

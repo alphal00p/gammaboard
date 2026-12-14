@@ -166,6 +166,17 @@ impl EvaluatorConfig {
         }
     }
 
+    /// Why building this configuration needs a fresh process, if it does: a
+    /// GammaLoop state cannot share a process with another one, whose symbols
+    /// may collide with its own. Reads metadata only.
+    pub fn process_restart_reason(&self) -> Result<Option<String>, EngineError> {
+        #[cfg(feature = "gammaloop")]
+        if let Self::Gammaloop { params } = self {
+            return GammaLoopEvaluator::process_restart_reason(params);
+        }
+        Ok(None)
+    }
+
     pub fn resolve_metadata(&self) -> Result<serde_json::Value, EngineError> {
         #[cfg(feature = "gammaloop")]
         if let Self::Gammaloop { params } = self {

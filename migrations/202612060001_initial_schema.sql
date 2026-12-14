@@ -1708,8 +1708,10 @@ BEGIN
     RETURN _c;
 END $$;
 -- Add (+1) or remove (-1) one child task's series in its campaign's frozen
--- series. Removal only updates existing campaign bins: it can run while a
--- cascade is deleting the campaign itself.
+-- series. Removal only updates existing campaign bins. When a cascade deletes
+-- the campaign task itself, its frozen series goes with it and removal does
+-- nothing: a second update of that row in the transaction would recheck its
+-- foreign key against the deleted task.
 -- Matching campaign rows are locked without blocking foreign-key checks.
 CREATE FUNCTION campaign_performance_fold(_task bigint, _campaign bigint, _level integer, _first bigint, _last bigint, _sign double precision)
 RETURNS void LANGUAGE plpgsql AS $$
@@ -1729,6 +1731,7 @@ BEGIN
             ON CONFLICT(task_id,role,start_ms) DO UPDATE SET from_ms=LEAST(b0.from_ms,excluded.from_ms),to_ms=GREATEST(b0.to_ms,excluded.to_ms),v=perf_add(b0.v,excluded.v);
         DELETE FROM campaign_performance_recent WHERE task_id=_campaign AND start_ms<_c.last_ms-302000;
     ELSE
+        IF NOT EXISTS(SELECT 1 FROM run_tasks WHERE id=_campaign) THEN RETURN; END IF;
         SELECT * INTO _c FROM campaign_performance_series WHERE task_id=_campaign FOR NO KEY UPDATE;
         IF NOT FOUND THEN RETURN; END IF;
         UPDATE campaign_performance_series SET revision=revision+1 WHERE task_id=_campaign;
