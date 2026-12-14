@@ -167,6 +167,20 @@ Jacobian; raw integrand/Jacobian details are informational. Process diagnostics 
 include the same counters and timings as native evaluation. Hosts must support the
 selected-output contract.
 
+When a request accepts a row that GammaLoop flags as NaN or unstable,
+the native evaluator logs a warning. The wrapper uses
+`GammaLoopEvaluator::set_warning_sink` to copy it to stderr. A warning
+includes the row number, the SHA-256 digest and the failure type.
+
+```text
+WARN accepted a GammaLoop result flagged as NaN or unstable row=3 point_sha256=0f1e… failure=nan
+```
+
+The host logs them as worker warnings. Neither `RUST_LOG` nor GammaLoop's log
+settings affect these copies. The warnings and all other events still reach
+GammaLoop's own logging unchanged. See
+[invalid native results](../../../docs/gammaloop-observables.md#invalid-native-results).
+
 `evaluation::observables` re-exports the standalone FeynKit crate. The host needs
 the `symbolica` feature for observable reduction; only the native wrapper needs
 `gammaloop`. Value-only process evaluation also works in the minimal host.

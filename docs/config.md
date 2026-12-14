@@ -104,7 +104,8 @@ returns `c = Σ λᵢ hᵢ / w`. The accumulator applies `w` once. Combinations
 across observables use a compensated dot product to reduce roundoff in
 cancellations. Single-observable combinations retain their original summation
 order and arithmetic. An empty bin contributes zero. A reported invalid fill
-in any selected histogram fails the evaluation.
+in any selected histogram fails the evaluation, as does a draw that GammaLoop
+flags as NaN or unstable ([invalid native results](gammaloop-observables.md#invalid-native-results)).
 
 The optional `projection` acts on the complete combination. The default
 `real` returns `c`, `abs` returns `|c|`, and `abs_sq` returns `c²`.

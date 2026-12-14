@@ -14,7 +14,7 @@ default = []
 # Binding observable components to a FeynKit definition.
 observables = ["dep:feynkit-observables"]
 # The evaluator and the `gammaloop_process` worker.
-gammaloop = ["observables", "dep:gammalooprs", "dep:gammaloop_api", "dep:symbolica", "dep:clap", "dep:libc"]
+gammaloop = ["observables", "dep:gammalooprs", "dep:gammaloop_api", "dep:symbolica", "dep:clap", "dep:libc", "dep:sha2", "dep:tracing"]
 
 [[bin]]
 name = "gammaloop_process"
@@ -32,6 +32,9 @@ gammaloop_api = { git = "https://github.com/alphal00p/gammaloop", rev = "323cf46
 symbolica = { version = "3.0.1", optional = true, default-features = false, features = ["integer-gmp", "float-mpfr", "native_code_generation", "serde"] }
 clap = { version = "4.5", features = ["derive"], optional = true }
 libc = { version = "0.2", optional = true }
+# Locate flagged rows by a hash of their input, and log the accepted ones.
+sha2 = { version = "0.10", optional = true }
+tracing = { version = "0.1", optional = true }
 
 [dev-dependencies]
 # Run cards are TOML; the settings tests parse them as written.

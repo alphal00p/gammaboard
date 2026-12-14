@@ -107,8 +107,10 @@ to zero is rejected.
 When the child supports diagnostics, the wrapper requests them even
 for values-only batches. A view reported as NaN or unstable fails the
 batch. Otherwise a zero supplied in place of a failed view could leave
-a large contribution from the surviving partner. Precision escalations
-that finish successfully contribute normally. When diagnostics are
+a large contribution from the surviving partner. A GammaLoop child
+identifies such a view by row and point hash
+([invalid native results](gammaloop-observables.md#invalid-native-results)).
+Precision escalations that finish successfully contribute normally. When diagnostics are
 requested, `count_total` reports evaluations, while the accumulator
 counts independent draws. A sparse histogram with a nonzero
 `nan_value_count` also fails the batch because the child omitted a

@@ -29,8 +29,10 @@ impl Evaluator for Worker {
         );
         // Loading compiled integrands must not leave this thread in flush-to-zero.
         let guard = crate::fp::Guard::new("evaluator build");
-        let evaluator = GammaLoopEvaluator::from_params(params)?;
+        let mut evaluator = GammaLoopEvaluator::from_params(params)?;
         drop(guard);
+        // Accepted NaN or unstable rows also reach the host as plain stderr lines.
+        evaluator.set_warning_sink(Box::new(std::io::stderr()));
         let actual = &evaluator.descriptor().domain;
         ensure!(
             domain.is_none_or(|expected| expected == actual),

@@ -632,6 +632,29 @@ mod tests {
     }
 
     #[test]
+    fn json_rpc_error_keeps_gammaloop_row_locator() {
+        // The GammaLoop worker sends an evaluation error as its message.
+        let message = "GammaLoop flagged its result as nan (row=3 \
+            point_sha256=349960a705dd570b2f3a3ca1142ee85a77d598de5cf4434d44f0f5478b754dd7); \
+            observable components cannot use it";
+        let response = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "error": {"code": -32000, "message": message},
+        })
+        .to_string();
+        let gammaboard_process::client::Reply::Error(error) =
+            gammaboard_process::client::parse_reply(response.as_bytes(), 1).unwrap()
+        else {
+            panic!("expected an error reply")
+        };
+        assert_eq!(
+            super::redact_diagnostic(&error),
+            format!("process worker error: {message}")
+        );
+    }
+
+    #[test]
     fn credential_values_are_redacted_from_diagnostics() {
         let text = super::redact_diagnostic(
             "password=abc123 token: xyz987 Authorization: Bearer hidden-bearer https://user:pass@example.org/path",

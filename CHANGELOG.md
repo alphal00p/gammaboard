@@ -107,6 +107,15 @@
 - GammaLoop components can combine bins from several observables on the same
   draw. A bin selector can name its observable explicitly. See the
   [component examples](docs/config.md).
+- A GammaLoop draw flagged as NaN (a nonfinite value replaced by zero) or with
+  a failed final stability level now fails requests for named observable
+  components before its events are used, including scalar, vector and grouped
+  tasks. Values-only and histogram requests still keep it and log its row and a
+  SHA-256 of the evaluated point, at most 8 rows per call. Component rejections,
+  nonfinite-value errors and other evaluation errors of a row carry the same
+  locator. `gammaboard_gammaloop::GammaLoopEvaluator::set_warning_sink` also writes
+  these warnings to a caller's stream. The process wrapper uses stderr. See
+  [invalid native results](docs/gammaloop-observables.md#invalid-native-results).
 - Process evaluators can request the total point weight on every call through
   [`input_weights`](process_api/protocol.md). The GammaLoop wrapper requires a
   host that supports this capability. Upgrade the host before using the new

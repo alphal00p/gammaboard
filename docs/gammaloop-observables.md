@@ -116,6 +116,76 @@ For [correlated views](group-mean.md), the child receives a share of the
 outer weight on each view. The group combines sparse fills before computing
 moments so each independent draw contributes once to each bin's uncertainty.
 
+## Invalid native results
+
+GammaLoop sets `is_nan` when it replaces a NaN or infinite part of a value by
+zero. It may keep the draw's events, so histogram checks cannot detect the
+substitute. It also reports whether the final stability level failed. Diagnostics
+count both cases in `count_nan_or_unstable`. The evaluator uses the same rule.
+
+- A request for a named [observable component](config.md) fails at the first such
+  row, before observable preparation. This covers scalar, vector and `gammaloop`
+  tasks and [grouped views](group-mean.md).
+- Values-only and histogram requests keep the returned value. The worker logs a
+  warning with `row`, `point_sha256` and `failure` (`nan` or `unstable`), even
+  without requested diagnostics. A call logs the first eight affected rows.
+  If more occur, it also logs the total. The limit resets with each call.
+  `group_mean` still fails the batch for such a view.
+- A nonfinite value, for example from the parameterization Jacobian, always fails.
+  This error and the component rejection contain `row=… point_sha256=…`.
+- Other evaluation errors of a row, such as a failed GammaLoop evaluation, observable
+  preparation or component value, start with `row=… point_sha256=…: ` followed by the
+  original message. Other error kinds are unchanged.
+
+The locator appears in diagnostics only. It does not change result data,
+checkpoints or the wire format. Log delivery is best effort. The warnings
+and the locator omit coordinates. A propagated GammaLoop error retains its
+original message, which can include numerical details. A deterministic
+failure can exhaust the configured batch retries and fail the task.
+
+`row` is zero-based within one call of the GammaLoop evaluator. `point_sha256` is the
+lowercase hexadecimal SHA-256 of the point as that evaluator receives it.
+Materialization, stratification and transforms have already run. GammaLoop
+has yet to map graph groups. Hash these little-endian fields in order,
+without separators.
+
+1. The number of continuous coordinates as `u64`
+2. Each coordinate's binary64 bits, so `-0.0` differs from `0.0`
+3. The number of discrete indices as `u64`
+4. Each index as a signed `i64`
+5. The binary64 bits of the total weight, the product of the point's weight factors
+   from left to right, starting at 1.
+
+Use the same calculation when replaying the sampler.
+
+```python
+import hashlib
+import struct
+
+
+def point_sha256(continuous, discrete, total_weight):
+    data = struct.pack(f"<Q{len(continuous)}d", len(continuous), *continuous)
+    data += struct.pack(f"<Q{len(discrete)}q", len(discrete), *discrete)
+    data += struct.pack("<d", total_weight)
+    return hashlib.sha256(data).hexdigest()
+```
+
+Equal points have equal hashes. A native call covers one claimed batch, and a retry
+repeats its rows. The warning does not identify the batch. In a `group_mean` of `n`
+views, view `v` of draw `d` is row `d·n + v` of the child call. Its point has the view's
+coordinates, no discrete indices and total weight `W * (1/n)` in binary64, where `W`
+is the draw's total weight.
+
+The Rust [GammaLoop process wrapper](../process_api/examples/rust_gammaloop/README.md)
+receives one request per host call and each total weight as a single factor, so rows
+and hashes agree with native evaluation. Its errors reach the host after a
+`process worker error:` prefix. The wrapper writes both warnings, with the same
+fields, as plain lines on stderr. The host logs each as a worker warning prefixed by
+`[<label> stderr]`. Other events still reach only GammaLoop's own logging. Rust code
+embedding `gammaboard_gammaloop::GammaLoopEvaluator` obtains the same copies with
+`set_warning_sink`. Other process
+evaluators do not compute the locator.
+
 ## Results and deployment
 
 Campaigns add independent child estimates with signed coefficients; they do not
