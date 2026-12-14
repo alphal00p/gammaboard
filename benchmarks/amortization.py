@@ -46,10 +46,16 @@ def run_direct(binary, directory, config):
     return measured
 
 
-def comparison(direct, runner):
-    if not runner["valid"] or not runner["adequate"] or direct["rate"] <= 0:
+def comparison(direct, runner, allow_inadequate=False):
+    # In training mode the sampler accepts whole generations, so a window holding
+    # only a few of them (a toy smoke window on a slow runner) can stay
+    # inadequate. Smoke records such a window; an invalid one always fails.
+    if not runner["valid"] or direct["rate"] <= 0:
         raise ValueError("invalid amortization measurement")
+    if not runner["adequate"] and not allow_inadequate:
+        raise ValueError("inadequate amortization measurement")
     return dict(
+        adequate=runner["adequate"],
         direct_samples_per_second=direct["rate"],
         gammaboard_samples_per_second=runner["rate"],
         evaluator_batch_ms=1000 * direct["mean_evaluate_batch_seconds"],
@@ -226,14 +232,17 @@ def execute(args):
                                 directory=str(case.relative_to(output)),
                                 load_average=os.getloadavg(),
                                 settings=settings,
-                                **comparison(results["direct"], results["gammaboard"]),
+                                **comparison(
+                                    results["direct"], results["gammaboard"], args.allow_inadequate
+                                ),
                             )
                             records.append(row)
                             bench.write_json(output / "results.json", records)
                             print(
                                 f"{len(records)}/{args.repetitions*len(workers)*len(sizes)*2}: "
                                 f"N={count} B={size} {point.eval_us:g} us/sample {mode}: {row['overhead_percent']:.1f}% "
-                                f"overhead, compute {row['evaluator_batch_ms']:.3f} ms",
+                                f"overhead, compute {row['evaluator_batch_ms']:.3f} ms"
+                                + ("" if row["adequate"] else " (inadequate window)"),
                                 flush=True,
                             )
         manifest["status"] = "completed"
@@ -345,6 +354,7 @@ def run(ctx):
         6 if ctx.smoke else 12,
         "--budget",
         1800 if ctx.smoke else 7200,
+        *(["--allow-inadequate"] if ctx.smoke else []),
     ]
     sweeps = dict(
         fixed=[],
@@ -357,8 +367,14 @@ def run(ctx):
         summaries[name] = summarize(records[name])
     amortization_figure(records["fixed"], records["target"], ctx.output)
     bench.write_json(ctx.output / "summary.json", summaries)
+    flags = []
+    # As for frontier: a slow runner may leave a toy window inadequate; flag
+    # only when no window measured sustained throughput at all.
+    if not any(r["adequate"] for rows in records.values() for r in rows):
+        flags.append("no adequate amortization window")
     return dict(
         summary=summaries,
         markdown=markdown(summaries),
         files=["amortization.png", "amortization.pdf", "fixed/report.html", "target/report.html"],
+        flags=flags,
     )

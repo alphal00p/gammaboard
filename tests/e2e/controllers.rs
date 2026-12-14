@@ -1048,10 +1048,19 @@ sampler = {{ config = {{ kind = "naive_monte_carlo", seed = {seed} }} }}
     }).await?;
         let after: Vec<(String,String)> = sqlx::query_as("SELECT n.name,n.active_role FROM nodes n JOIN runs r ON r.id=n.active_run_id WHERE r.parent_run_id=$1 AND r.spawn_label='slow-b' ORDER BY n.name")
         .bind(parent).fetch_all(&harness.pool).await?;
-        assert_eq!(
-            before, after,
-            "switching A to C must leave B's sampler and evaluators in place"
-        );
+        if before != after {
+            // The whole placement, so a failure shows where B's workers went.
+            let nodes: Vec<(String, Option<String>, Option<String>, Option<String>, Option<String>, bool)> = sqlx::query_as(
+                "SELECT n.name, d.spawn_label, n.desired_role, a.spawn_label, n.active_role, n.lease_expires_at > now() \
+                 FROM nodes n LEFT JOIN runs d ON d.id=n.desired_run_id LEFT JOIN runs a ON a.id=n.active_run_id ORDER BY n.name",
+            )
+            .fetch_all(&harness.pool)
+            .await?;
+            panic!(
+                "switching A to C must leave B's sampler and evaluators in place: {before:?} became {after:?}; \
+                 nodes (name, desired child, desired role, active child, active role, lease live): {nodes:?}"
+            );
+        }
         sqlx::query("UPDATE e2e_hold_slow_b SET held = false")
             .execute(&harness.pool)
             .await?;

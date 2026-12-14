@@ -1,12 +1,20 @@
 fn main() {
-    println!("cargo:rerun-if-changed=.git/HEAD");
-    println!("cargo:rerun-if-changed=.git/packed-refs");
+    // Cargo reruns this script, and recompiles the crate, on every invocation
+    // while a watched path is missing. A fresh clone has no packed-refs, and a
+    // packed branch has no loose ref file, so watch only what exists.
+    let watch = |path: &str| {
+        if std::path::Path::new(path).exists() {
+            println!("cargo:rerun-if-changed={path}");
+        }
+    };
+    watch(".git/HEAD");
+    watch(".git/packed-refs");
     println!("cargo:rerun-if-env-changed=GAMMABOARD_GIT_REVISION");
 
     if let Ok(head) = std::fs::read_to_string(".git/HEAD")
         && let Some(reference) = head.trim().strip_prefix("ref: ")
     {
-        println!("cargo:rerun-if-changed=.git/{reference}");
+        watch(&format!(".git/{reference}"));
     }
 
     if let Ok(revision) = std::env::var("GAMMABOARD_GIT_REVISION") {
