@@ -54,10 +54,11 @@ impl PgStore {
         let tasks = self.list_run_tasks(id).await?;
         let mut tx = self.pool.begin().await?;
         super::super::connection_budget::lock(&mut tx).await?;
-        let archived: bool = sqlx::query_scalar("SELECT archived FROM runs WHERE id=$1 FOR UPDATE")
-            .bind(id)
-            .fetch_one(&mut *tx)
-            .await?;
+        let archived: bool =
+            sqlx::query_scalar("SELECT archived FROM runs WHERE id=$1 FOR NO KEY UPDATE")
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await?;
         anyhow::ensure!(!archived, "archived result runs are read-only");
         if !tasks.is_empty()
             && tasks

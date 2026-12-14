@@ -1,7 +1,7 @@
 use super::{Accumulator, GammaLoopDiagnostics, VectorAccumulatorState};
 use crate::core::{AccumulatorMomentConfig, EngineError, RunSpec};
 use crate::evaluation::observables::{
-    HistogramSnapshot, ObservableAccumulatorBundle, ObservableSnapshotBundle, observable_error,
+    ObservableAccumulatorBundle, ObservableSnapshotBundle, observable_error,
 };
 #[cfg(feature = "gammaloop")]
 use gammalooprs::integrands::evaluation::{EvaluationResult, StabilityStatus};
@@ -376,48 +376,36 @@ impl GammaLoopAccumulatorState {
         self.bundle.histograms.len()
     }
 
+    /// The histogram the digest names: the first explicitly ordered discrete
+    /// histogram by name, else the first by name, in every representation.
     pub fn primary_histogram_name(&self) -> Option<&str> {
+        fn first<'a>(entries: impl Iterator<Item = (&'a str, bool)>) -> Option<&'a str> {
+            entries
+                .min_by_key(|&(name, ordered)| (!ordered, name))
+                .map(|(name, _)| name)
+        }
         if let Some(receiver) = &self.observable_accumulator {
-            return receiver
-                .histograms
-                .iter()
-                .find(|(_, h)| h.discrete_ordering().is_some())
-                .or_else(|| receiver.histograms.iter().next_back())
-                .map(|(name, _)| name.as_str());
+            return first(
+                receiver
+                    .histograms
+                    .iter()
+                    .map(|(name, h)| (name.as_str(), h.discrete_ordering().is_some())),
+            );
         }
         if let Some(batch) = &self.observable_batch {
-            return batch
-                .definition
-                .histograms()
-                .find(|(_, h)| h.discrete_ordering.is_some())
-                .or_else(|| batch.definition.histograms().next())
-                .map(|(name, _)| name);
+            return first(
+                batch
+                    .definition
+                    .histograms()
+                    .map(|(name, h)| (name, h.discrete_ordering.is_some())),
+            );
         }
-
-        // Prefer an explicitly ordered or tagged histogram if present, otherwise
-        // fall back to the histogram with the largest sample_count, then to the
-        // first map entry.
-        if let Some((name, _)) = self
-            .bundle
-            .histograms
-            .iter()
-            .find(|(_, h)| h.discrete_ordering.is_some())
-        {
-            return Some(name.as_str());
-        }
-        if let Some((name, _)) = self
-            .bundle
-            .histograms
-            .iter()
-            .max_by_key(|(_, h)| h.sample_count)
-        {
-            return Some(name.as_str());
-        }
-        self.bundle
-            .histograms
-            .iter()
-            .next()
-            .map(|(name, _)| name.as_str())
+        first(
+            self.bundle
+                .histograms
+                .iter()
+                .map(|(name, h)| (name.as_str(), h.discrete_ordering.is_some())),
+        )
     }
 
     fn primary_histogram_title(&self) -> Option<&str> {
@@ -434,32 +422,6 @@ impl GammaLoopAccumulatorState {
         }
 
         self.bundle.histograms.get(name).map(|h| h.title.as_str())
-    }
-
-    pub fn primary_histogram(&self) -> Option<HistogramSnapshot> {
-        if let Some(receiver) = &self.observable_accumulator {
-            return receiver
-                .histograms
-                .get(self.primary_histogram_name()?)
-                .map(|h| h.snapshot());
-        }
-        if let Some((_, hist)) = self
-            .bundle
-            .histograms
-            .iter()
-            .find(|(_, h)| h.discrete_ordering.is_some())
-        {
-            return Some(hist.clone());
-        }
-        if let Some((_, hist)) = self
-            .bundle
-            .histograms
-            .iter()
-            .max_by_key(|(_, h)| h.sample_count)
-        {
-            return Some(hist.clone());
-        }
-        self.bundle.histograms.values().next().cloned()
     }
 }
 
@@ -724,12 +686,24 @@ mod tests {
 
         assert_eq!(left.sample_count(), 3);
         assert_eq!(left.real_mean(), 7.0 / 3.0);
+        assert_eq!(left.primary_histogram_name(), Some("pt"));
         assert_eq!(
-            left.primary_histogram()
-                .expect("primary histogram")
-                .sample_count,
+            left.snapshot_bundle().unwrap().histograms["pt"].sample_count,
             3
         );
+    }
+    #[test]
+    fn dense_snapshot_must_count_the_estimate_draws() {
+        let mut left = state(4.0, 20.0, 2, 6.0, 20.0, 2);
+        // One histogram draw against two estimate draws.
+        let right = state(2.0, 4.0, 1, 1.0, 1.0, 2);
+        let before = left.to_persistent_json().unwrap();
+        let error = left.merge(right).unwrap_err().to_string();
+        assert!(
+            error.contains("observable snapshot and estimate sample counts differ"),
+            "{error}"
+        );
+        assert_eq!(left.to_persistent_json().unwrap(), before);
     }
     #[test]
     fn histogram_overflow_rejects_the_complete_merge() {

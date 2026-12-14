@@ -564,7 +564,7 @@ impl PgStore {
         let (name, mut spec) = campaign_task(&mut tx, run, task).await?;
         let mut affected = edit.children.clone();
         affected.extend(edit.run_id);
-        sqlx::query("SELECT id FROM runs WHERE id=ANY($1) ORDER BY id FOR UPDATE")
+        sqlx::query("SELECT id FROM runs WHERE id=ANY($1) ORDER BY id FOR NO KEY UPDATE")
             .bind(&affected)
             .fetch_all(&mut *tx)
             .await

@@ -387,13 +387,17 @@ checkpoint without adding named stage snapshots. Failed saves retain the previou
 boundary and retry after 30 seconds while sampling continues.
 
 Recovery validates the saved boundary, removes later speculative work, rolls back live
-progress, and replays retained work consistently. Completed task/stage history is
+progress, and replays retained work consistently. A worker first takes the run's
+single sampler slot. A worker placed on a run whose sampler is still live, for
+example while a restarted worker and its replacement briefly both hold the
+placement, waits without restoring or saving. Completed task/stage history is
 separate from the live accumulator. A new publishing stage cannot reuse a previous
 stage's live result as evidence that it has already sampled.
 
 Claims and submissions use ownership tokens. An expired/superseded worker cannot
 publish its late result as the current claim. Batch errors follow the queue retry
-policy (`max_batch_retries`); persistent failures fail visibly. Callback errors
+policy (`max_batch_retries`); claims lost to an expired lease count separately
+(`max_batch_reclaims`). Persistent failures fail visibly. Callback errors
 and native panics become task/batch failures rather than accepted numerical data.
 
 Recovery preserves accepted history, not exactly-once external side effects.

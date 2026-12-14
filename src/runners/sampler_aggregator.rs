@@ -41,6 +41,7 @@ use thiserror::Error;
 const MAX_BATCH_SIZE_DOWN_FACTOR: f64 = 0.25;
 const TASK_CONFIG_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
 const CHECKPOINT_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+const PERFORMANCE_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Integrand-coordinate marginals sum disjoint joint queries over every stratum
 /// prefix. Prefix lengths may differ, so there is no single dimension offset.
@@ -140,13 +141,19 @@ pub struct SamplerAggregatorRunner<S> {
     epoch: String,
     epoch_started_at: chrono::DateTime<chrono::Utc>,
     report_sequence: u64,
+    /// Built but not yet acknowledged. Its counter windows were already taken
+    /// from the queue and sampler, so a failed report is resent, not replaced.
     pending_performance: Option<SamplerAggregatorPerformanceSnapshot>,
+    performance_publish: Option<tokio::task::JoinHandle<Result<(), StoreError>>>,
+    last_performance_attempt_at: Instant,
     progress_baseline: i64,
     run_id: i32,
     node_name: String,
     task: RunTask,
     sampler: Box<dyn Sampler>,
     observable_state: AccumulatorState,
+    /// Every batch is checked against it before merging.
+    declared_observables: Option<crate::evaluation::accumulator::DeclaredObservables>,
     evaluation_plan: Option<crate::core::StratificationPlan>,
     evaluator_config: EvaluatorConfig,
     sampler_config: SamplingConfig,
@@ -433,6 +440,15 @@ where
         evaluator_config
             .validate_accumulator_config(&observable_state.config(), evaluator_domain)
             .map_err(|e| StoreError::store(e.to_string()))?;
+        let declared_observables = evaluator_config
+            .declared_descriptor(evaluator_domain)
+            .and_then(|descriptor| {
+                descriptor
+                    .as_ref()
+                    .map(crate::evaluation::accumulator::DeclaredObservables::from_descriptor)
+                    .transpose()
+            })
+            .map_err(|e| StoreError::store(e.to_string()))?;
         let evaluation_plan = crate::evaluation::stratification::prepare_estimator(
             &task.task,
             &sampler_config,
@@ -495,11 +511,14 @@ where
             epoch_started_at: chrono::Utc::now(),
             report_sequence: 0,
             pending_performance: None,
+            performance_publish: None,
+            last_performance_attempt_at: now,
             progress_baseline,
             node_name: node_name.into(),
             task,
             sampler,
             observable_state,
+            declared_observables,
             evaluation_plan,
             evaluator_config,
             sampler_config,
@@ -835,6 +854,7 @@ where
             .queue_counts_ms
             .observe_duration(queue_snapshot_duration);
         crate::runners::activity::set("updating sampler");
+        let received_results = !completed.is_empty();
         if let Err(error) = self.accept_completed_feedback(completed) {
             self.pipeline_error = Some(error.to_string());
             return Err(error);
@@ -851,6 +871,16 @@ where
         let ingest_stats = self.merge_ready_accumulators(false).await?;
         if ingest_stats.completed_batches > 0 {
             crate::runners::activity::completed_batch();
+        }
+        // Results are announced only while the sampler waits for them: at a
+        // feedback barrier, even while it still merges earlier results, or
+        // after a tick with nothing else to do.
+        if self.runtime_state.generation.waiting_for_feedback()
+            || self.runtime_state.accumulator_checkpoint_state
+                == AccumulatorCheckpointState::WaitingForInitialRoundTrip
+            || (produced_batches == 0 && !received_results && ingest_stats.completed_batches == 0)
+        {
+            self.queue.waiting_for_results();
         }
         let queue_before_produce = crate::core::BatchQueueCounts {
             completed: queue_before_tick
@@ -1426,7 +1456,13 @@ where
                     batch.batch_id,
                     batch.batch_size,
                 );
-                self.observable_state.merge(batch.result.accumulator)
+                self.declared_observables
+                    .as_ref()
+                    .map_or(Ok(()), |declared| declared.check(&batch.result.accumulator))
+                    .map_err(|error| {
+                        EngineError::engine(format!("batch {}: {error}", batch.batch_id))
+                    })
+                    .and_then(|()| self.observable_state.merge(batch.result.accumulator))
             };
             if let Err(error) = outcome {
                 self.pipeline_error = Some(error.to_string());
@@ -1696,9 +1732,21 @@ where
         Ok(())
     }
 
+    /// Telemetry publishes in the background and never holds up the tick. A
+    /// forced report (checkpoints, stage ends, shutdown) waits for its commit.
     async fn flush_performance_snapshot(&mut self, force: bool) -> Result<(), RunnerError> {
+        self.collect_performance_publish(force).await;
+        if self.performance_publish.is_some() {
+            return Ok(());
+        }
         if self.pending_performance.is_some() {
-            self.publish_pending_performance().await?;
+            if !force && self.last_performance_attempt_at.elapsed() < PERFORMANCE_RETRY_INTERVAL {
+                return Ok(());
+            }
+            self.publish_pending_performance(force).await?;
+            if !force {
+                return Ok(());
+            }
         }
         if !self.performance_snapshot_due(force) {
             return Ok(());
@@ -1737,20 +1785,54 @@ where
             rss_bytes: current_rss_bytes(),
         };
         self.pending_performance = Some(snapshot);
-        self.publish_pending_performance().await
+        self.last_snapshot_at = Instant::now();
+        self.publish_pending_performance(force).await
     }
 
-    async fn publish_pending_performance(&mut self) -> Result<(), RunnerError> {
-        let Some(snapshot) = self.pending_performance.as_ref() else {
+    async fn publish_pending_performance(&mut self, wait: bool) -> Result<(), RunnerError> {
+        let Some(snapshot) = self.pending_performance.clone() else {
             return Ok(());
         };
-        self.store
-            .record_sampler_performance_snapshot(snapshot)
-            .await?;
+        self.last_performance_attempt_at = Instant::now();
+        if wait {
+            self.store
+                .record_sampler_performance_snapshot(&snapshot)
+                .await?;
+            self.performance_published();
+            return Ok(());
+        }
+        let store = self.store.clone();
+        // On the IO runtime, so a long sampler computation cannot starve it.
+        self.performance_publish = Some(
+            self.io
+                .handle()
+                .spawn(async move { store.record_sampler_performance_snapshot(&snapshot).await }),
+        );
+        Ok(())
+    }
+
+    fn performance_published(&mut self) {
         self.report_sequence += 1;
         self.pending_performance = None;
-        self.last_snapshot_at = Instant::now();
-        Ok(())
+    }
+
+    /// A failed background report stays pending and is resent; a forced flush
+    /// then sends it itself and returns its error.
+    async fn collect_performance_publish(&mut self, wait: bool) {
+        let Some(handle) = &self.performance_publish else {
+            return;
+        };
+        if !wait && !handle.is_finished() {
+            return;
+        }
+        let handle = self.performance_publish.take().unwrap();
+        let error = match handle.await {
+            Ok(Ok(())) => return self.performance_published(),
+            Ok(Err(error)) => error.to_string(),
+            Err(error) => format!("performance report task failed: {error}"),
+        };
+        tracing::warn!(run_id = self.run_id, %error,
+            "sampler performance report failed; resending it");
     }
 
     fn discrete_mass_diagnostics(&mut self) -> Result<Option<JsonValue>, RunnerError> {

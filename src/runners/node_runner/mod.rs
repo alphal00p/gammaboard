@@ -27,6 +27,10 @@ use uuid::Uuid;
 use self::active_worker::ActiveWorker;
 use self::role_runner::RoleRunner;
 
+/// Lease renewal leaves CPU accounting out. Charge the interval since the last
+/// accounting this often; task transitions close their own interval.
+const CPU_ACCOUNTING_INTERVAL: Duration = Duration::from_secs(10);
+
 #[derive(Debug, Clone)]
 pub struct NodeRunnerConfig {
     pub capabilities: NodeCapabilities,
@@ -160,7 +164,8 @@ impl RetryState {
         error: &StoreError,
         max_consecutive_failures: u32,
     ) -> StartErrorDisposition {
-        if error.is_database_error() {
+        // The run loop handles both; a restart is not a failed start.
+        if error.is_database_error() || error.is_restart_process() {
             StartErrorDisposition::Propagate
         } else if error.is_retry_activation() {
             StartErrorDisposition::Retry
@@ -170,6 +175,23 @@ impl RetryState {
             }
         }
     }
+}
+
+/// Environment variable through which a restarted node process keeps its node
+/// UUID, and with it its assignment; see [`NodeExit::Restart`].
+pub const NODE_UUID_ENV: &str = "GAMMABOARD_NODE_UUID";
+
+/// How [`NodeRunner::run`] ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NodeExit {
+    Stopped,
+    /// The assignment needs a fresh process ([`StoreError::RestartProcess`]).
+    /// The caller replaces this process with a new one, keeping `node_uuid`
+    /// through [`NODE_UUID_ENV`]. The node's lease has just been renewed and
+    /// its assignment is kept.
+    Restart {
+        node_uuid: String,
+    },
 }
 
 pub struct NodeRunner<S: NodeRunnerStore> {
@@ -200,6 +222,12 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
             active_runner: None,
             retry_state: RetryState::default(),
         }
+    }
+
+    /// Continue as the node UUID of the process this one replaced.
+    pub fn with_node_uuid(mut self, node_uuid: impl Into<String>) -> Self {
+        self.node_uuid = node_uuid.into();
+        self
     }
 
     pub(super) fn reset_reconcile_backoff(&mut self) {
@@ -254,6 +282,7 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
             let mut startup = true;
             let mut announce_failures = 0u32;
             let mut announce_failed_at: Option<Instant> = None;
+            let mut last_cpu_accounting = Instant::now();
             loop {
                 let announced = tokio::time::timeout(
                     Duration::from_secs(5),
@@ -263,12 +292,34 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
                 .unwrap_or_else(|_| Err(StoreError::Database("heartbeat exceeded 5s".into())));
                 match announced {
                     Ok(()) => {
+                        // Neither write may hold up the next renewal.
                         if let Some(handle) = &activity {
                             let snapshot = crate::runners::activity::snapshot(handle);
-                            if let Err(error) =
-                                store.record_worker_activity(&node_uuid, &snapshot).await
+                            match tokio::time::timeout(
+                                Duration::from_secs(2),
+                                store.record_worker_activity(&node_uuid, &snapshot),
+                            )
+                            .await
                             {
-                                warn!(%error,"failed to persist worker activity");
+                                Ok(Ok(())) => {}
+                                Ok(Err(error)) => {
+                                    warn!(%error, "failed to persist worker activity")
+                                }
+                                Err(_) => warn!("persisting worker activity exceeded 2s"),
+                            }
+                        }
+                        if last_cpu_accounting.elapsed() >= CPU_ACCOUNTING_INTERVAL {
+                            match tokio::time::timeout(
+                                Duration::from_secs(2),
+                                store.account_node_cpu_time(&node_name, &node_uuid),
+                            )
+                            .await
+                            {
+                                Ok(Ok(())) => last_cpu_accounting = Instant::now(),
+                                Ok(Err(error)) => {
+                                    warn!(%error, "failed to account worker CPU time")
+                                }
+                                Err(_) => warn!("accounting worker CPU time exceeded 2s"),
                             }
                         }
                         if announce_failures > 0 {
@@ -441,7 +492,7 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
         sleep(self.next_reconcile_sleep()).await;
     }
 
-    pub async fn run(mut self) -> Result<(), StoreError> {
+    pub async fn run(mut self) -> Result<NodeExit, StoreError> {
         let span = tracing::span!(
             tracing::Level::TRACE,
             "node_runner_context",
@@ -462,16 +513,6 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
                             StoreError::store(format!("failed to install SIGTERM handler: {err}"))
                         })?;
                     let mut lease_renewal = self.spawn_lease_renewal_task();
-                    let (task_control_shutdown, task_control_rx) = watch::channel(false);
-                    let task_control = tokio::spawn(
-                        TaskControlLoop::new(
-                            self.store.clone(),
-                            TaskControlLoopConfig::default(),
-                            self.node_name.clone(),
-                            self.node_uuid.clone(),
-                        )
-                        .run(task_control_rx),
-                    );
 
                     #[cfg(unix)]
                     let startup_announced = Self::wait_for_initial_lease(
@@ -487,15 +528,27 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
 
                     if !startup_announced {
                         Self::stop_lease_renewal_task(lease_renewal).await;
-                        let _ = task_control_shutdown.send(true);
-                        let _ = task_control.await;
                         if let Err(err) = self.store.expire_node_lease(&self.node_uuid).await {
                             warn!("failed to expire node lease on shutdown: {err}");
                         }
-                        return Ok(());
+                        return Ok(NodeExit::Stopped);
                     }
 
+                    // Only a registered node can lead. Started earlier, the first
+                    // check would miss the registration and wait a follower interval.
+                    let (task_control_shutdown, task_control_rx) = watch::channel(false);
+                    let task_control = tokio::spawn(
+                        TaskControlLoop::new(
+                            self.store.clone(),
+                            TaskControlLoopConfig::default(),
+                            self.node_name.clone(),
+                            self.node_uuid.clone(),
+                        )
+                        .run(task_control_rx),
+                    );
+
                     let mut next_control_poll = Instant::now();
+                    let mut restart = None;
                     loop {
                         // Check signals even when every tick exceeds min_tick_time
                         // and the usual sleep/select branch is never reached.
@@ -520,21 +573,11 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
                         // Assignment changes and shutdown requests need a bounded
                         // response time, not a database round trip per batch tick.
                         if Instant::now() >= next_control_poll {
-                            let shutdown_requested =
-                                match self.store.node_shutdown_requested(&self.node_uuid).await {
-                                    Ok(value) => value,
-                                    Err(err) if err.is_database_error() => {
-                                        self.sleep_after_database_error(&err).await;
-                                        continue;
-                                    }
-                                    Err(err) => return Err(err),
-                                };
-                            if shutdown_requested {
-                                info!("node shutdown requested by control-plane");
-                                break;
-                            }
-
-                            let desired_target = match self.resolve_desired_target().await {
+                            let (shutdown_requested, desired_target) = match self
+                                .store
+                                .node_control_state(&self.node_name, &self.node_uuid)
+                                .await
+                            {
                                 Ok(value) => value,
                                 Err(err) if err.is_database_error() => {
                                     self.sleep_after_database_error(&err).await;
@@ -542,12 +585,22 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
                                 }
                                 Err(err) => return Err(err),
                             };
-                            if let Err(err) = self.reconcile(desired_target).await {
-                                if err.is_database_error() {
+                            if shutdown_requested {
+                                info!("node shutdown requested by control-plane");
+                                break;
+                            }
+
+                            match self.reconcile(desired_target).await {
+                                Ok(()) => {}
+                                Err(StoreError::RestartProcess(reason)) => {
+                                    restart = Some(reason);
+                                    break;
+                                }
+                                Err(err) if err.is_database_error() => {
                                     self.sleep_after_database_error(&err).await;
                                     continue;
                                 }
-                                return Err(err);
+                                Err(err) => return Err(err),
                             }
                             next_control_poll = Instant::now() + Duration::from_millis(250);
                         }
@@ -575,6 +628,10 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
                                     warn!("restoring role from its durable checkpoint: {err}");
                                     self.finish_current_assignment().await?;
                                     false
+                                }
+                                Err(StoreError::RestartProcess(reason)) => {
+                                    restart = Some(reason);
+                                    break;
                                 }
                                 Err(err) => {
                                     warn!("role runner tick failed: {err}");
@@ -667,10 +724,29 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
                     Self::stop_lease_renewal_task(lease_renewal).await;
                     let _ = task_control_shutdown.send(true);
                     let _ = task_control.await;
+                    if let Some(reason) = restart {
+                        // The new process announces under this UUID, which keeps the
+                        // assignment. Renew the lease so it has the full term to do so.
+                        if let Err(err) = self
+                            .store
+                            .announce_node(
+                                &self.node_name,
+                                &self.node_uuid,
+                                &self.config.capabilities,
+                            )
+                            .await
+                        {
+                            warn!("failed to renew node lease before restart: {err}");
+                        }
+                        info!(%reason, "restarting node process");
+                        return Ok(NodeExit::Restart {
+                            node_uuid: self.node_uuid.clone(),
+                        });
+                    }
                     if let Err(err) = self.store.expire_node_lease(&self.node_uuid).await {
                         warn!("failed to expire node lease on shutdown: {err}");
                     }
-                    Ok(())
+                    Ok(NodeExit::Stopped)
                 }
                 .instrument(span),
             )
@@ -683,7 +759,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn retryable_activation_errors_do_not_consume_start_failure_budget() {
+    fn retryable_activation_and_restart_errors_do_not_consume_start_failure_budget() {
         let target = AssignmentTarget {
             role: WorkerRole::SamplerAggregator,
             run_id: 7,
@@ -699,6 +775,16 @@ mod tests {
         }
         assert_eq!(state.consecutive_failures, 0);
         assert_eq!(state.failure_target, None);
+        assert_eq!(state.blocked_target, None);
+
+        let restart = StoreError::restart_process("another GammaLoop state is loaded");
+        for _ in 0..10 {
+            assert_eq!(
+                state.note_start_error(target, &restart, 3),
+                StartErrorDisposition::Propagate
+            );
+        }
+        assert_eq!(state.consecutive_failures, 0);
         assert_eq!(state.blocked_target, None);
 
         let permanent = StoreError::store("invalid sampler configuration");

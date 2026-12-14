@@ -45,8 +45,8 @@ jobs:
           --health-timeout 5s
           --health-retries 5
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/rust-toolchain
       # No rust-cache: a cold debug build is fine for a manual run, and its target
       # dir would crowd the main CI caches out of the repository quota.
       - name: Free runner disk for the debug GammaLoop binaries
@@ -106,7 +106,7 @@ jobs:
         run: |
           GAMMABOARD_TEST_REFERENCE_STATE="$PHYSICS/acceptance" GAMMABOARD_E2E_OUTPUT="$PHYSICS/e2e" \
             scripts/test_e2e.sh physics 2>&1 | tee "$PHYSICS/logs/e2e-physics.log"
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
       - name: GammaLoop benchmark smoke
@@ -146,7 +146,7 @@ jobs:
             | tee "$PHYSICS/logs/rust_gammaloop_process-minimal.log"
       - name: Preserve physics evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: physics-acceptance
           # The states are small (about 1 MB) and let a failure be replayed locally.

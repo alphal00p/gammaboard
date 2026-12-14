@@ -948,6 +948,7 @@ sampler = {{ config = {{ kind = "havana_inference" }} }}
         )
         .await?;
 
+    wait_for_bounded_queue(harness, run_id, Duration::from_secs(10)).await?;
     let training_grid = harness.latest_task_sampler_grid(run_id, "train-a").await?;
     let inference_grid = harness.latest_task_sampler_grid(run_id, "infer-a").await?;
     assert_eq!(inference_samples, 64);
@@ -1239,41 +1240,105 @@ pub(super) async fn wait_for_batch_retry_count(
 ) -> anyhow::Result<()> {
     let deadline = Instant::now() + timeout;
     loop {
-        let max_retry: Option<i32> =
-            sqlx::query_scalar("SELECT MAX(retry_count) FROM batches WHERE run_id = $1")
-                .bind(run_id)
-                .fetch_one(&harness.pool)
-                .await?;
+        // A requeued batch that then completes is consumed like any other, so its
+        // row may be gone; the evaluator's failure log keeps the retry count.
+        let max_retry: Option<i32> = sqlx::query_scalar(
+            r"SELECT GREATEST(
+                  (SELECT MAX(retry_count) FROM batches WHERE run_id = $1),
+                  (SELECT MAX(substring(fields->>'outcome' FROM 'retry_count: (\d+)')::int)
+                   FROM runtime_logs WHERE run_id = $1 AND message = 'evaluator batch failed'))",
+        )
+        .bind(run_id)
+        .fetch_one(&harness.pool)
+        .await?;
         if max_retry.unwrap_or(0) >= min_retry_count {
             return Ok(());
         }
         if Instant::now() >= deadline {
-            let task_rows: Vec<(i64, String, String, Option<String>)> = sqlx::query_as(
-                "SELECT id, name, state, failure_reason FROM run_tasks WHERE run_id = $1 ORDER BY sequence_nr",
-            )
-            .bind(run_id)
-            .fetch_all(&harness.pool)
-            .await?;
-            let batch_counts: Vec<(String, i64, Option<i32>)> = sqlx::query_as(
-                "SELECT status::text, COUNT(*), MAX(retry_count) FROM batches WHERE run_id = $1 GROUP BY status ORDER BY status",
-            )
-            .bind(run_id)
-            .fetch_all(&harness.pool)
-            .await?;
-            let nodes: Vec<(String, Option<i32>, Option<String>, Option<i32>, Option<String>)> =
-                sqlx::query_as(
-                    "SELECT name, desired_run_id, desired_role, active_run_id, active_role FROM nodes ORDER BY name",
-                )
-                .fetch_all(&harness.pool)
-                .await?;
-            let logs: Vec<(String, String, String, JsonValue)> = sqlx::query_as(
-                "SELECT source, level, message, fields FROM runtime_logs WHERE run_id = $1 ORDER BY id DESC LIMIT 12",
-            )
-            .bind(run_id)
-            .fetch_all(&harness.pool)
-            .await?;
             anyhow::bail!(
-                "timed out waiting for batch retry_count >= {min_retry_count}; max_retry={max_retry:?}; tasks={task_rows:?}; batches={batch_counts:?}; nodes={nodes:?}; logs={logs:?}"
+                "timed out waiting for batch retry_count >= {min_retry_count}; max_retry={max_retry:?}; {}",
+                queue_diagnostics(harness, run_id).await?
+            );
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// A run's tasks, batch rows by task and status, the queue boundary of its
+/// sampler checkpoint, the nodes and its latest logs, for queue wait failures.
+pub(super) async fn queue_diagnostics(
+    harness: &FullStackHarness,
+    run_id: i32,
+) -> anyhow::Result<JsonValue> {
+    Ok(sqlx::query_scalar(
+        r#"SELECT jsonb_build_object(
+            'tasks', (SELECT jsonb_agg(jsonb_build_object('id', id, 'name', name, 'state', state,
+                          'failure_reason', failure_reason) ORDER BY sequence_nr)
+                      FROM run_tasks WHERE run_id = $1),
+            'batches', (SELECT jsonb_agg(to_jsonb(g) ORDER BY g.task_id, g.status) FROM (
+                            SELECT task_id, status, count(*) AS rows, min(id) AS min_id,
+                                   max(id) AS max_id, max(retry_count) AS max_retry,
+                                   max(reclaim_count) AS max_reclaim, max(last_error) AS last_error
+                            FROM batches WHERE run_id = $1 GROUP BY task_id, status) g),
+            'checkpoint_queue', (SELECT sampler_checkpoint->'queue'
+                                 FROM run_sampler_checkpoints WHERE run_id = $1),
+            'nodes', (SELECT jsonb_agg(jsonb_build_object('name', name,
+                          'desired', desired_run_id, 'desired_role', desired_role,
+                          'active', active_run_id, 'active_role', active_role) ORDER BY name)
+                      FROM nodes),
+            'logs', (SELECT jsonb_agg(l) FROM (
+                         SELECT source, level, message, fields FROM runtime_logs
+                         WHERE run_id = $1 ORDER BY id DESC LIMIT 12) l))"#,
+    )
+    .bind(run_id)
+    .fetch_one(&harness.pool)
+    .await?)
+}
+
+/// The queue stays bounded: once a run has no active task, only `failed` batch
+/// rows (kept for the `last_error` that explains the failure) may remain.
+///
+/// When rows go away decides what is waited for:
+/// - A sample task completes in `SamplerAggregatorRunner::complete_task`. It saves
+///   the final stage checkpoint, `cleanup_after_checkpoint` deletes the consumed
+///   completed rows that checkpoint covers, and only then does `complete_run_task`
+///   commit. A task that completes has no open batches, so nothing of a completed
+///   task may be left once its state reads `completed`; that is checked in the same
+///   statement as the state, without waiting.
+/// - `fail_run_task` (and an exhausted reclaim) deletes a failed task's other rows
+///   in a separate statement after the failure commits
+///   (`discard_failed_task_batches`). Only those rows are waited for.
+pub(super) async fn wait_for_bounded_queue(
+    harness: &FullStackHarness,
+    run_id: i32,
+    timeout: Duration,
+) -> anyhow::Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let (active, of_completed, of_other): (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM run_tasks WHERE run_id = $1 AND state = 'active'),
+                    (SELECT count(*) FROM batches b JOIN run_tasks t ON t.id = b.task_id
+                     WHERE b.run_id = $1 AND b.status <> 'failed' AND t.state = 'completed'),
+                    (SELECT count(*) FROM batches b JOIN run_tasks t ON t.id = b.task_id
+                     WHERE b.run_id = $1 AND b.status <> 'failed' AND t.state <> 'completed')",
+        )
+        .bind(run_id)
+        .fetch_one(&harness.pool)
+        .await?;
+        if active == 0 {
+            anyhow::ensure!(
+                of_completed == 0,
+                "completed tasks kept {of_completed} consumed batch rows; {}",
+                queue_diagnostics(harness, run_id).await?
+            );
+            if of_other == 0 {
+                return Ok(());
+            }
+        }
+        if Instant::now() >= deadline {
+            anyhow::bail!(
+                "timed out waiting for a bounded queue (only failed batch rows after the tasks end); active_tasks={active} rows_of_unfinished_or_failed_tasks={of_other}; {}",
+                queue_diagnostics(harness, run_id).await?
             );
         }
         sleep(Duration::from_millis(100)).await;

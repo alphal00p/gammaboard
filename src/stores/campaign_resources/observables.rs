@@ -479,11 +479,13 @@ mod enabled {
                     value.as_object_mut().unwrap().extend(display.clone());
                 }
                 value["coverage"] = coverage(&included);
+                // Diagnostic count over the children in the estimate only.
                 value["sample_count"] = json!(
                     complete
                         .members
-                        .values()
-                        .filter_map(|m| m.counts.get(name))
+                        .iter()
+                        .filter(|(id, _)| included.contains(id))
+                        .filter_map(|(_, m)| m.counts.get(name))
                         .sum::<usize>()
                 );
                 histograms.insert(name.clone(), value);

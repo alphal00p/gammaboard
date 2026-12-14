@@ -2,7 +2,8 @@
 
 Run commands from the repository root on Linux with system dependencies installed:
 
-- A current stable Rust toolchain, C/C++ build tools and pkg-config for source builds.
+- Rust ([version](../.rust-version): the release CI and `nix develop` build with),
+  C/C++ build tools and pkg-config for source builds.
 - Python 3.11+ for the checkout launchers and Python process workers.
 - PostgreSQL server/client tools, including `initdb`, `pg_ctl` and
   `pg_stat_statements`, for a managed database.

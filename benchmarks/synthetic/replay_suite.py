@@ -58,10 +58,10 @@ evaluator = {inline(config)}
 evaluator_requirements = {{ bench_evaluator = 1 }}
 sampler_requirements = {{ bench_sampler = 1 }}
 [evaluator_runner_params]
-performance_snapshot_interval_ms = 500
+performance_snapshot_interval_ms = 2000
 [sampler_aggregator_runner_params]
 frontend_sync_interval_ms = 2000
-performance_snapshot_interval_ms = 500
+performance_snapshot_interval_ms = 2000
 [sampler_aggregator_runner_params.queue]
 max_batch_size = {case.max_batch}
 max_generation_size = {case.max_generation}

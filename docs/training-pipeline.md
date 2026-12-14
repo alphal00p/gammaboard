@@ -277,13 +277,14 @@ Defaults below are from [the shared run defaults](../src/config_defaults/run.tom
 | `max_insert_bundle_size` | 5 | Packets per insertion transaction; not a generation or training window |
 | `max_concurrent_insert_tasks` | 4 | Maximum active insertion transactions; waiting jobs can exceed this number |
 | `completed_batch_fetch_limit` | 100 | Queue-window size for result fetching and a high-water mark for decoded/merging backlog |
-| `max_batch_retries` | 3 | Evaluator-batch failure/reclaim policy; distinct from retrying a confirmed-aborted insertion transaction |
+| `max_batch_retries` | 3 | Failed evaluations (or results the store refuses) before a batch, and its task, fail; distinct from retrying a confirmed-aborted insertion transaction |
+| `max_batch_reclaims` | 10 | Lost claims (the evaluator stopped renewing its lease) before a batch, and its task, fail; counted apart from `max_batch_retries` |
 | `min_tick_time_ms` | 10 | Owner-loop fallback pacing; completion notifications can now bypass the remaining delay |
 | `io_threads` | 1 | Threads in the sampler's background I/O runtime; does not parallelize sampler methods |
 | `db_pool_size` | 6 | Sampler role's pool, subject to the role cap; includes the result-listener connection |
 | `frontend_sync_interval_ms` | 2,000 | Progress/publication cadence used unless a separate observable cadence is supplied |
 | `observable_sync_interval_ms` | unset | New optional cadence for full observable publication; defaults to `frontend_sync_interval_ms` |
-| `performance_snapshot_interval_ms` | 2,000 | Performance/diagnostic publication cadence |
+| `performance_snapshot_interval_ms` | 2,000 | Performance/diagnostic publication cadence; reports publish in the background, final ones at stage ends and shutdown |
 
 Task-level `queue_tuning` overrides the run defaults for the six public tuning fields:
 scheduling policy, useful-work floor, fixed size, target evaluation time, maximum
@@ -380,14 +381,10 @@ The public queue result accessor is a thin wrapper around the normal error-safe 
 
 ## 13. What the performance evidence establishes
 
-The [automatic-scheduling comparison](benchmarks/automatic-scheduling-20261205.md)
-is the latest fixed-work evaluation of the packet policy. It compares frozen main,
-preceding-performance and automatic-selector builds using summed-function-map NLO
-replays, gg → HHH, Symbolica and synthetic controls. Inference and declared training
-windows are measured separately. Fixed inputs isolate the protocol; they do not
-measure adaptive neural-model or Havana optimization quality.
+The fixed-work comparison behind `training_scheduling = "auto"` (5 December) is
+in git history up to `b7d368c5`. It compared frozen builds of that time, so its
+timing ratios do not describe the current build.
 
-Results include regressions, longer controls and variability on the shared host.
 A timing ratio from one study cannot be attributed entirely to scheduling or
 combined with another study's ratio: baselines, integrands and host costs differ.
 Process-evaluator transport and process-sampler training are also distinct paths.

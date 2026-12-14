@@ -4,6 +4,7 @@ pub mod contract;
 #[cfg(feature = "symbolica")]
 pub(crate) mod observable_checkpoint;
 #[cfg(feature = "symbolica")]
+#[cfg(feature = "symbolica")]
 pub(crate) mod observable_estimates;
 #[cfg(feature = "symbolica")]
 pub mod observables;
@@ -11,6 +12,8 @@ pub mod wire;
 pub use contract::{EvaluationRequest, EvaluatorDescriptor, evaluate_requested};
 pub(crate) mod batch;
 pub(crate) mod evaluator;
+#[cfg(feature = "gammaloop")]
+pub mod gammaloop_provenance;
 pub mod stratification;
 pub(crate) mod traits;
 
@@ -27,7 +30,7 @@ pub use batch::{
 pub use evaluator::gammaloop::TrainingProjection as ObservableTrainingProjection;
 pub use evaluator::gammaloop::{BinSelector, CombinationProjection, ObservableComponent};
 pub use evaluator::{
-    GammaLoopParams, ProcessEvaluatorParams, SymbolicaParams, UnitEvaluatorParams,
+    BuildReport, GammaLoopParams, ProcessEvaluatorParams, SymbolicaParams, UnitEvaluatorParams,
     UnitObservablesParams,
 };
 mod reduction;

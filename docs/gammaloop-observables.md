@@ -1,6 +1,6 @@
 # GammaLoop metadata and FeynKit observables
 
-GammaBoard pins GammaLoop and FeynKit to `bedb753f596671ef2398985e8128b0eb2d0655f6`.
+GammaBoard pins GammaLoop and FeynKit to `323cf460c33a8e15bbb1e69fd3f3608477e43488`.
 FeynKit observables belong to the `symbolica` feature, also enabled by `gammaloop`.
 The base service and standalone management client remain independent of them.
 
@@ -21,6 +21,54 @@ Keep deployed states immutable. Managed saves invalidate cached descriptions by
 revision. After manual edits or an untrusted transfer, explicitly use GammaLoop's
 `StateMetadataReader::verify_integrity()` before deployment; normal metadata
 queries intentionally do not hash the full artifact inventory.
+
+### Compiler provenance and the floating-point environment
+
+GCC before 13 links `crtfastmath.o` into shared libraries compiled with
+`-ffast-math`, `-Ofast` or `-funsafe-math-optimizations`. Loading such a library
+sets flush-to-zero (FTZ) and denormals-are-zero (DAZ) in the loading thread, and
+threads it creates inherit them. GammaLoop's C++ and assembly compilation modes
+enable `-ffast-math` by default (the default SymJIT mode does not use a C++
+compiler). Under FTZ, subnormal squares of NLO weights (|w| ≈ 1e-155) become
+zero and FeynKit rejects the moments. Evaluator builds and GammaLoop calls restore
+the thread's MXCSR afterwards. The first time this happens at each call site, the
+process logs a warning naming the bits that changed and the MXCSR values before
+and after.
+
+The guard covers only x86-64's MXCSR. On aarch64, `crtfastmath.o` from GCC before
+13 sets FPCR.FZ the same way, and nothing restores it. Native GammaLoop and
+Symbolica evaluators therefore refuse to build on other architectures. The unit
+and process evaluators are unaffected, though a process host that embeds a native
+evaluator refuses it the same way. Supporting aarch64 needs an FPCR guard and
+testing on that hardware.
+
+The pinned helper writes `gammaboard.provenance` (JSON, provenance schema 1) next
+to the saved state. It records the compiler's name and version from
+`<compiler> --version`, each integrand's compile command from its frozen
+compilation mode, and whether any integrand library contains `crtfastmath.o`. The
+`.provenance` extension keeps the file out of GammaLoop's artifact inventory, so
+`verify_integrity()` still passes. The file is bound to the metadata revision: if
+the state is saved again, it applies to the old revision and the provenance
+counts as unknown.
+
+Evaluator builds and `gb local run validate` (with or without `--probe`) warn when:
+
+- the recorded flags enable fast-math and the compiler is GCC before 13, or a
+  library contains `crtfastmath.o`;
+- the provenance is unknown (missing, another schema, or another revision) and
+  the build changed the floating-point environment;
+- the recorded provenance shows no risk but the build changed the environment
+  anyway.
+
+Run validation lists these under `warnings`; they do not fail it. States without
+the file remain readable and are treated as unknown provenance. To add the file to
+an existing state, prepare it again with the current helper. Copying an old file
+does not work, because the revision would not match.
+
+When FeynKit rejects moments, its `InconsistentMoments` error names the histogram
+entry, the failed check and its numbers, and whether the validating thread had
+gradual underflow. GammaBoard reports that message unchanged. Symbolica does not
+restore MXCSR after loading a library, so the guard above stays.
 
 The metadata schema is 5. Observable definitions, samples, deltas
 and statistics checkpoints carry FeynKit protocol 5; independently normalized

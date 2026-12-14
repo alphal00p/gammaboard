@@ -129,12 +129,6 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
         }
     }
 
-    pub(super) async fn resolve_desired_target(
-        &self,
-    ) -> Result<Option<AssignmentTarget>, StoreError> {
-        self.store.get_desired_assignment(&self.node_name).await
-    }
-
     pub(super) async fn reconcile(
         &mut self,
         desired_target: Option<AssignmentTarget>,
@@ -333,12 +327,42 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
             warn!("run has no RunSpec; evaluator not started");
             return Ok(None);
         };
-        let Some(evaluator_config) = spec.integration_params.evaluator.clone() else {
+        let Some(root_config) = spec.integration_params.evaluator.clone() else {
             debug!(
                 "run has no root evaluator config; evaluator assignment remains idle until reassigned"
             );
             return Ok(None);
         };
+        // Build what the current task evaluates. Its own evaluator may load another
+        // GammaLoop state, and a process restarted for that state must not load
+        // the root's first.
+        let evaluator_config = traffic
+            .scope(None, crate::database_traffic::DEFINITIONS, async {
+                let Some(task) = self.store.load_active_run_task(target.run_id).await? else {
+                    return Ok(root_config);
+                };
+                match resolve_stage_context(
+                    &self.store,
+                    target.run_id,
+                    &task,
+                    task.sequence_nr,
+                    None,
+                )
+                .await
+                {
+                    Ok(resolved) => Ok(resolved.evaluator_config),
+                    Err(err) if err.is_database_error() => Err(err),
+                    // The runner reports a task without evaluator context per batch.
+                    Err(_) => Ok(root_config),
+                }
+            })
+            .await?;
+        if let Some(reason) = evaluator_config
+            .process_restart_reason()
+            .map_err(|err| StoreError::store(format!("failed to build evaluator: {err}")))?
+        {
+            return Err(StoreError::restart_process(reason));
+        }
         let role_store = self
             .init_role_store(target.role, crate::runners::MAX_EVALUATOR_DB_CONNECTIONS)
             .await?
@@ -363,6 +387,12 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
                 .sampler_aggregator_runner_params
                 .queue
                 .max_batch_retries,
+        )
+        .with_max_batch_reclaims(
+            spec.integration_params
+                .sampler_aggregator_runner_params
+                .queue
+                .max_batch_reclaims,
         );
 
         Ok(Some(Box::new(runner)))
@@ -384,6 +414,41 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
     }
 
     async fn build_sampler_runner(
+        &self,
+        target: AssignmentTarget,
+    ) -> Result<Option<Box<dyn RoleRunner>>, StoreError> {
+        // Two nodes can briefly want one run's sampler: a restarted node keeps
+        // its campaign placement while the scheduler reassigns the slot. Own the
+        // run's unique sampler slot before recovery or activation writes
+        // anything, so the loser cannot roll back, re-checkpoint or fail the
+        // run of the winner. It waits for the slot instead of exiting. `start`
+        // claims again, which fails if the slot was lost during the build.
+        // Claim only once the run has sampler work: until its task activates,
+        // each retry would show this node as the run's live sampler.
+        if !self
+            .store
+            .load_active_run_task(target.run_id)
+            .await?
+            .is_some_and(|task| task.task.runs_on_sampler_worker())
+        {
+            return Ok(None);
+        }
+        let worker = ActiveWorker::new(
+            self.store.clone(),
+            self.node_name.clone(),
+            self.node_uuid.clone(),
+            target.role,
+            target.run_id,
+        );
+        worker.mark_active_with_log().await?;
+        let built = self.build_claimed_sampler_runner(target).await;
+        if !matches!(built, Ok(Some(_))) {
+            worker.mark_inactive_with_log().await;
+        }
+        built
+    }
+
+    async fn build_claimed_sampler_runner(
         &self,
         target: AssignmentTarget,
     ) -> Result<Option<Box<dyn RoleRunner>>, StoreError> {
@@ -410,25 +475,16 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
             .with_traffic(traffic)
             .listen_for_results(target.run_id)
             .await?;
-        let worker = ActiveWorker::new(
-            self.store.clone(),
-            self.node_name.clone(),
-            self.node_uuid.clone(),
-            target.role,
-            target.run_id,
-        );
+        let run_id = target.run_id;
 
-        let Some(mut task) = self
-            .load_active_sampler_task(&role_store, worker.run_id)
-            .await?
-        else {
+        let Some(mut task) = self.load_active_sampler_task(&role_store, run_id).await? else {
             return Ok(None);
         };
 
         role_store.select_database_task(task.id);
-        crate::runners::activity::context(worker.run_id, task.id);
+        crate::runners::activity::context(run_id, task.id);
         crate::runners::activity::set("initializing runtime");
-        let latest_snapshot = role_store.load_sampler_checkpoint(worker.run_id).await?;
+        let latest_snapshot = role_store.load_sampler_checkpoint(run_id).await?;
         let initial_batch_size_hint = latest_snapshot
             .as_ref()
             .filter(|snapshot| snapshot.task_id != task.id)
@@ -446,14 +502,14 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
             .cloned();
 
         let (evaluator_config, sampler_initialization, batch_transforms) = self
-            .resolve_effective_sampler_context_with_store(&role_store, worker.run_id, &task)
+            .resolve_effective_sampler_context_with_store(&role_store, run_id, &task)
             .await?;
         let evaluator_domain = evaluator_config.resolve_domain().map_err(|err| {
             StoreError::store(format!("failed to resolve evaluator domain: {err}"))
         })?;
         if evaluator_domain != spec.domain {
             self.fail_task_activation_and_pause_run(
-                worker.run_id,
+                run_id,
                 task.id,
                 &format!(
                     "task evaluator domain {:?} does not match run domain {:?}",
@@ -465,11 +521,11 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
             return Ok(None);
         }
         let base_stage_snapshot = role_store
-            .load_latest_stage_snapshot_before_sequence(worker.run_id, task.sequence_nr)
+            .load_latest_stage_snapshot_before_sequence(run_id, task.sequence_nr)
             .await?;
         let accumulator_source_snapshot = resolve_task_source_snapshot(
             &role_store,
-            worker.run_id,
+            run_id,
             &task,
             task.task.sample_accumulator_source(),
         )
@@ -485,7 +541,7 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
             Err(err) => {
                 let reason = format!("failed to resolve evaluator metadata: {err}");
                 self.fail_task_activation_and_pause_run(
-                    worker.run_id,
+                    run_id,
                     task.id,
                     &reason,
                     "task activation failed during evaluator metadata resolution",
@@ -495,7 +551,7 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
             }
         };
         role_store
-            .record_evaluator_metadata(worker.run_id, &evaluator_metadata)
+            .record_evaluator_metadata(run_id, &evaluator_metadata)
             .await?;
 
         let sampler_config = sampler_initialization.config().clone();
@@ -509,7 +565,7 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
             Err(err) => {
                 let reason = format!("failed to build sampler: {err}");
                 self.fail_task_activation_and_pause_run(
-                    worker.run_id,
+                    run_id,
                     task.id,
                     &reason,
                     "task activation failed during sampler build",
@@ -523,7 +579,7 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
             diagnostic_accumulator_config.or(task.task.new_accumulator_config().store_err()?);
 
         let observable_state = Self::resolve_observable_state_for_sampler_task(
-            worker.run_id,
+            run_id,
             task.id,
             restored_snapshot.as_ref(),
             accumulator_source_snapshot.as_ref(),
@@ -539,7 +595,7 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
         );
         if let Some(checkpoint) = &restored_snapshot {
             role_store
-                .restore_sampler_checkpoint(worker.run_id, checkpoint)
+                .restore_sampler_checkpoint(run_id, checkpoint)
                 .await?;
             task = role_store
                 .load_run_task(task.id)
@@ -547,7 +603,7 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
                 .ok_or_else(|| StoreError::store("task disappeared during recovery"))?;
         }
         let run_progress = role_store
-            .load_run_sample_progress(worker.run_id)
+            .load_run_sample_progress(run_id)
             .await?
             .unwrap_or_default();
 
@@ -576,7 +632,7 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
         if let Some(checkpoint) = &restored_snapshot {
             role_store
                 .record_checkpoint_status(
-                    worker.run_id,
+                    run_id,
                     &serde_json::json!({
                         "state":"restored", "restored_at":chrono::Utc::now(),
                         "restored_task_id":task.id, "restored_samples":checkpoint.completed_samples,
@@ -589,7 +645,7 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
 
         let mut runner = SamplerAggregatorRunner::new(
             role_store,
-            worker.run_id,
+            run_id,
             self.node_name.clone(),
             self.node_uuid.clone(),
             task,

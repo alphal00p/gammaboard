@@ -2,6 +2,30 @@
 
 ## Unreleased — FeynKit observable protocol 5 (fresh deployment)
 
+- Evaluator builds and GammaLoop calls still restore the thread's MXCSR, and now
+  also log a warning the first time native code changes it at each call site. The
+  warning names the bits that changed (FTZ, DAZ, rounding, exception masks) and
+  gives the MXCSR values before and after.
+- The GammaLoop preparation helper writes `gammaboard.provenance` (schema 1) into the
+  state. It records the compiler version, the integrand compile flags, and any
+  `crtfastmath.o` in the libraries. Evaluator builds and `gb local run validate` warn
+  when fast-math flags were compiled by GCC before 13. They also warn when the
+  provenance is unknown and the build changed the floating-point environment.
+  States without the file remain readable.
+- `gb local batch replay BATCH_ID` evaluates a stored batch again with its task's
+  evaluator, read-only. Options choose the build thread or a fresh thread, another
+  GammaLoop state, or a forced MXCSR value. The report gives the outcome and the
+  floating-point environment at each step. It also gives two validations: one on
+  the evaluation thread, and one with the IEEE default environment, as at
+  submission.
+- Slurm/hybrid images move to Debian 13 (trixie): g++ 14, which no longer links
+  `crtfastmath.o` into fast-math libraries, plus PostgreSQL 17, Python 3.13 and
+  the trixie build of Apptainer 1.5.0. A managed database directory from an
+  earlier image must be backed up and restored. States from the earlier image
+  still load and are guarded. See the
+  [Slurm guide](ops/slurm/README.md#debian-13-trixie-image).
+- The unit evaluator gains `observables.weight_scale` and
+  `emulate_fast_math_library` for reproducing subnormal-weight failures.
 - Performance telemetry is stored as additive series. Each report is one statement
   that adds the change since the worker's previous report to 2-second bins covering
   the task's last five minutes, to all-time bins (at most 600 per role, coarsened by
@@ -45,13 +69,36 @@
 - The Python observables demo publishes FeynKit's flow-bin geometry (underflow ends at
   `x_min`, overflow starts at `x_max`); the host rejected its edgeless flow bins. The
   Python batch validator now reports wrong flow-bin geometry before the host does.
-- Pin GammaLoop/FeynKit to `bedb753f59` (observable protocol 5, metadata schema 5,
-  independent aggregates 3; state format 27 unchanged).
+- Pin GammaLoop/FeynKit to `323cf460c3` (observable protocol 5, metadata schema 5,
+  independent aggregates 3; state format 27 unchanged). FeynKit reports inconsistent
+  moments as `InconsistentMoments`, which names the histogram, the location (bin,
+  flow, total, dyadic node or bin pair), the failed check, the counts and both sums,
+  and the validating thread's floating-point environment. `InvalidMoments` remains
+  for structural failures only.
+- Each completed batch must carry the evaluator's declared training projection and,
+  when the descriptor has an observable schema, its observable definition. The
+  first batch used to set both for the run, so a stale or misconfigured worker
+  could finish first and make every correct batch fail. JSON evaluation responses
+  are now pinned to the descriptor's schema as binary ones were.
+- Dense observable snapshots whose sample counts differ from the batch's draw
+  count are rejected when the batch arrives, instead of failing the next merge.
+- The digest's primary histogram is the same however the state is stored: the
+  first explicitly ordered discrete histogram by name, else the first by name.
+- Campaign observables: layouts that differ only in bin labels combine; a
+  histogram's sample count covers only the children in the estimate; and a
+  coefficient change republishes the derived result even when no child changed.
+- HwU export writes a discrete bin without edges as `[id, id + 1]`, as FeynKit
+  does, so it imports back to the same bin.
+- Native GammaLoop and Symbolica evaluators refuse to build outside x86-64. The
+  floating-point environment guard restores only MXCSR, and aarch64 is untested.
 - **Upgrade:** database model 22 is a fresh single-schema deployment; result bundles use
   format 5. Earlier observable snapshots, accumulators, checkpoints, campaign baselines and
   result bundles are not read. Recreate databases and runs from their cards. The schema
   is one baseline migration; the result type, plot-history revision and shared-plot
-  columns are part of their tables.
+  columns are part of their tables. The queue changes of this release (reclaim counts,
+  ledger views, result waiters, the single-statement submit, index and autovacuum
+  settings) are folded into it, so a database created by an earlier build of model 22
+  fails the migration checksum and must be recreated too.
 - **Removed spellings** (no aliases remain):
   - `gb run resume` → `gb run start`; `gb worker launch-request` → `gb worker requests`;
     `gb run results --output` → `gb run export --kind results --output`;

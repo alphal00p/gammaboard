@@ -21,6 +21,8 @@ pub struct BatchContribution {
 }
 
 impl BatchContribution {
+    /// FeynKit's error for a rejected delta names the histogram entry, the
+    /// failed check, its numbers and the validating thread's environment.
     pub fn validate(&self) -> Result<(), EngineError> {
         self.delta
             .validate(&self.definition)

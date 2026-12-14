@@ -36,7 +36,7 @@ pub(crate) fn contribution(
         let Some(histogram) = source.histograms().get(name) else {
             continue;
         };
-        if histogram.layout().bins() != layout.bins()
+        if !same_bins(histogram.layout().bins(), layout.bins())
             || histogram.layout().estimator() != layout.estimator()
         {
             return Err(observable_error(format!(
@@ -87,6 +87,16 @@ pub(crate) fn contribution(
     target
         .contribution_from_estimates(histograms, coefficient)
         .map_err(observable_error)
+}
+
+/// Bins match by edges and ids. Labels are presentation; the semantic checks
+/// belong to FeynKit's layout compatibility, which the callers run first.
+fn same_bins(left: &[EstimateBin], right: &[EstimateBin]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .all(|(l, r)| (l.x_min, l.x_max, l.bin_id) == (r.x_min, r.x_max, r.bin_id))
 }
 
 pub(crate) fn primary(
@@ -155,4 +165,37 @@ pub(crate) fn histogram_payload(histogram: &IndependentHistogram) -> Result<Valu
         "present_contributors":histogram.present_contributors(),
         "statistical_status":{"estimator":layout.estimator(),"marginal_uncertainties":if complete {"available"} else {"unavailable"}}}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn discrete(id: isize, label: &str) -> EstimateBin {
+        EstimateBin {
+            x_min: None,
+            x_max: None,
+            bin_id: Some(id),
+            label: Some(label.into()),
+        }
+    }
+
+    fn continuous(x_min: f64, x_max: f64) -> EstimateBin {
+        EstimateBin {
+            x_min: Some(x_min),
+            x_max: Some(x_max),
+            bin_id: None,
+            label: None,
+        }
+    }
+
+    #[test]
+    fn bins_match_by_edges_and_ids_not_labels() {
+        let named = [discrete(1, "u"), discrete(2, "d")];
+        assert!(same_bins(&named, &[discrete(1, "up"), discrete(2, "down")]));
+        assert!(!same_bins(&named, &[discrete(1, "u"), discrete(3, "d")]));
+        assert!(!same_bins(&named, &named[..1]));
+        assert!(same_bins(&[continuous(0.0, 1.0)], &[continuous(0.0, 1.0)]));
+        assert!(!same_bins(&[continuous(0.0, 1.0)], &[continuous(0.0, 0.5)]));
+    }
 }

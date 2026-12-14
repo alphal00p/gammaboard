@@ -89,6 +89,9 @@ fn start_postgres(local: &LocalPostgresConfig, database_url: &str) -> Result<()>
         },
     );
     startup_options.push_str(" -c shared_preload_libraries=pg_stat_statements");
+    // The queue tables carry per-table dead-row thresholds; check them every 15 s
+    // instead of once a minute.
+    startup_options.push_str(" -c autovacuum_naptime=15s");
     // Force a canonical timezone name to avoid startup/session failures on hosts
     // where "UTC" alias resolution is incomplete but "Etc/UTC" is available.
     startup_options.push_str(" -c timezone=Etc/UTC");

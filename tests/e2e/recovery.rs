@@ -262,6 +262,41 @@ args = {{ training = {training}, window = 8191, offset = {offset} }}
         self.event(json!({"checked":self.checks,"state":state,"produced":produced,"completed":completed,"durable_completed":saved_count}))
     }
 
+    /// Wait for a periodic checkpoint of at least 255 samples while the task
+    /// is still active.
+    async fn wait_periodic_checkpoint(&self) -> anyhow::Result<()> {
+        self.harness.wait_for("periodic checkpoint while task is active",Duration::from_secs(30),||async {
+            let (samples,state):(i64,String)=sqlx::query_as("SELECT (c.sampler_checkpoint->>'completed_samples')::bigint,t.state FROM run_sampler_checkpoints c JOIN run_tasks t ON t.id=c.task_id WHERE c.run_id=$1")
+                .bind(self.run).fetch_one(&self.harness.pool).await?;
+            anyhow::ensure!(state!="failed","task failed before periodic save");
+            Ok(samples>=255 && state=="active")
+        }).await
+    }
+
+    /// Wait for completion and require the exact sequence in the final
+    /// checkpoint, which is returned.
+    async fn finish_exactly(&mut self, failure: &str) -> anyhow::Result<JsonValue> {
+        wait_for_task_state(
+            &self.harness,
+            self.run,
+            "completed",
+            Duration::from_secs(120),
+        )
+        .await?;
+        self.check().await?;
+        let saved = self
+            .harness
+            .run_sampler_checkpoint(self.run)
+            .await?
+            .unwrap();
+        let checkpoint: SamplerAggregatorCheckpoint = serde_json::from_value(saved.clone())?;
+        anyhow::ensure!(
+            check_prefix(&checkpoint.observable_state.to_json()?, self.offset)? == SAMPLES as usize,
+            "{failure}"
+        );
+        Ok(saved)
+    }
+
     async fn replace(&mut self, node: &str) -> anyhow::Result<()> {
         self.harness.kill_child(node).await?;
         self.harness.expire_node(node).await?;
@@ -479,24 +514,9 @@ args = {{ training = {training}, window = 8191, offset = {offset} }}
         // Completion includes every remaining timed batch, unlike the small
         // progress checks between faults. Keep one bounded completion wait;
         // final invariants below still require the entire exact sequence.
-        wait_for_task_state(
-            &self.harness,
-            self.run,
-            "completed",
-            Duration::from_secs(120),
-        )
-        .await?;
-        self.check().await?;
         let saved = self
-            .harness
-            .run_sampler_checkpoint(self.run)
-            .await?
-            .unwrap();
-        let checkpoint: SamplerAggregatorCheckpoint = serde_json::from_value(saved.clone())?;
-        anyhow::ensure!(
-            check_prefix(&checkpoint.observable_state.to_json()?, self.offset)? == SAMPLES as usize,
-            "final exact sequence is incomplete"
-        );
+            .finish_exactly("final exact sequence is incomplete")
+            .await?;
         let sampler = &saved["sampler_snapshot"]["state"];
         anyhow::ensure!(
             sampler["produced"] == SAMPLES,
@@ -595,12 +615,7 @@ async fn periodic_checkpoints_recover_active_training_and_inference() -> anyhow:
         ),
     ] {
         let mut test = Recovery::new_with_checkpoint(17, training, policy).await?;
-        test.harness.wait_for("periodic checkpoint while task is active",Duration::from_secs(30),||async {
-            let (samples,state):(i64,String)=sqlx::query_as("SELECT (c.sampler_checkpoint->>'completed_samples')::bigint,t.state FROM run_sampler_checkpoints c JOIN run_tasks t ON t.id=c.task_id WHERE c.run_id=$1")
-                .bind(test.run).fetch_one(&test.harness.pool).await?;
-            anyhow::ensure!(state!="failed","task failed before periodic save");
-            Ok(samples>=255 && state=="active")
-        }).await?;
+        test.wait_periodic_checkpoint().await?;
         test.check().await?;
         let stages: i64 =
             sqlx::query_scalar("SELECT count(*) FROM run_stage_snapshots WHERE task_id=$1")
@@ -629,24 +644,9 @@ async fn periodic_checkpoints_recover_active_training_and_inference() -> anyhow:
         test.resume().await?;
         test.wait_progress(count + 17).await?;
         test.check().await?;
-        wait_for_task_state(
-            &test.harness,
-            test.run,
-            "completed",
-            Duration::from_secs(120),
-        )
-        .await?;
-        test.check().await?;
         let final_state = test
-            .harness
-            .run_sampler_checkpoint(test.run)
-            .await?
-            .unwrap();
-        let checkpoint: SamplerAggregatorCheckpoint = serde_json::from_value(final_state.clone())?;
-        anyhow::ensure!(
-            check_prefix(&checkpoint.observable_state.to_json()?, test.offset)? == SAMPLES as usize,
-            "periodic recovery lost or duplicated samples"
-        );
+            .finish_exactly("periodic recovery lost or duplicated samples")
+            .await?;
         anyhow::ensure!(
             final_state["sampler_snapshot"]["state"]["accepted"]
                 == if training { SAMPLES } else { 0 },
@@ -654,5 +654,57 @@ async fn periodic_checkpoints_recover_active_training_and_inference() -> anyhow:
         );
         test.harness.cleanup().await?;
     }
+    Ok(())
+}
+
+/// Two nodes can briefly want one run's sampler: a restarted node keeps its
+/// campaign placement while the scheduler hands the slot to another node.
+/// The node without the slot must leave the run alone and wait for it.
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires PostgreSQL and the Python process SDK"]
+async fn sampler_waits_for_a_held_slot_before_recovering() -> anyhow::Result<()> {
+    let policy = gammaboard::core::CheckpointPolicy {
+        interval_seconds: 0.,
+        interval_samples: 255,
+    };
+    let mut test = Recovery::new_with_checkpoint(41, false, policy).await?;
+    test.wait_periodic_checkpoint().await?;
+    test.harness.kill_child("s").await?;
+    test.harness.expire_node("s").await?;
+    // Stand in for a sampler that won the slot: a live node holding it. The
+    // dead sampler's slot is released as any claim would do first.
+    sqlx::query("UPDATE nodes SET active_run_id=NULL,active_role=NULL WHERE name='s'")
+        .execute(&test.harness.pool)
+        .await?;
+    sqlx::query("INSERT INTO nodes(name,uuid,lease_expires_at,active_run_id,active_role) VALUES('slot-holder','slot-holder',now()+interval '1 hour',$1,'sampler_aggregator')")
+        .bind(test.run).execute(&test.harness.pool).await?;
+    let (pool, task) = (test.harness.pool.clone(), test.task);
+    let state = || async {
+        Ok::<(i64, i64, i64, i64), anyhow::Error>(sqlx::query_as("SELECT t.performance_generation,t.nr_produced_samples,(SELECT count(*) FROM batches b WHERE b.task_id=t.id),(SELECT COALESCE(max(b.id),0) FROM batches b WHERE b.task_id=t.id) FROM run_tasks t WHERE t.id=$1")
+            .bind(task).fetch_one(&pool).await?)
+    };
+    let before = state().await?;
+    test.harness.start_node("s").await?;
+    test.resume().await?;
+    // A crash on the first attempt never logs a second one.
+    test.harness.wait_for("s retries while the slot is held", Duration::from_secs(30), || async {
+        let attempts: i64 = sqlx::query_scalar("SELECT count(*) FROM runtime_logs WHERE node_name='s' AND fields::text LIKE '%current sampler_aggregator%'")
+            .fetch_one(&test.harness.pool).await?;
+        Ok(attempts >= 2)
+    }).await?;
+    anyhow::ensure!(
+        state().await? == before,
+        "a node without the sampler slot rolled back the run"
+    );
+    sqlx::query("DELETE FROM nodes WHERE name='slot-holder'")
+        .execute(&test.harness.pool)
+        .await?;
+    let count = test.harness.run_sample_progress(test.run).await?.1;
+    test.wait_progress(count + 17).await?;
+    test.check().await?;
+    test.finish_exactly("recovery after the slot was released lost or duplicated samples")
+        .await?;
+    test.harness.cleanup().await?;
     Ok(())
 }

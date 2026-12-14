@@ -27,6 +27,31 @@ pub use process::ProcessEvaluatorParams;
 pub use symbolica_config::SymbolicaParams;
 pub use unit::{UnitEvaluatorParams, UnitObservablesParams};
 
+/// Side effects of building an evaluator; see [`EvaluatorConfig::build_with_report`].
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct BuildReport {
+    /// What native code did to the building thread's floating-point control
+    /// state. It has already been restored.
+    pub float_environment_change: Option<crate::utils::float_env::FpControlChange>,
+    /// Compiler-provenance warnings for the evaluator's physics state.
+    pub warnings: Vec<String>,
+}
+
+fn log_state_warnings_once(warnings: &[String]) {
+    use std::collections::BTreeSet;
+    use std::sync::{LazyLock, Mutex};
+    static LOGGED: LazyLock<Mutex<BTreeSet<String>>> = LazyLock::new(Default::default);
+    if warnings.is_empty() {
+        return;
+    }
+    let mut logged = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
+    for warning in warnings {
+        if logged.insert(warning.clone()) {
+            tracing::warn!("{warning}");
+        }
+    }
+}
+
 impl EvaluatorConfig {
     pub fn kind_str(&self) -> &'static str {
         match self {
@@ -37,7 +62,67 @@ impl EvaluatorConfig {
         }
     }
 
+    /// Loading compiled integrands must not switch this thread to flush-to-zero;
+    /// see [`crate::utils::float_env`].
     pub fn build(&self) -> Result<Box<dyn Evaluator>, EngineError> {
+        self.build_with_report().0
+    }
+
+    /// Build, restoring the thread's floating-point environment, and report what
+    /// native code changed together with warnings about the physics state's
+    /// compiler provenance. Each distinct warning is also logged once per process.
+    pub fn build_with_report(&self) -> (Result<Box<dyn Evaluator>, EngineError>, BuildReport) {
+        use crate::utils::float_env;
+        let (built, change) =
+            float_env::observe(&float_env::EVALUATOR_BUILD, || self.build_native());
+        let warnings = self.state_warnings(change.as_ref());
+        log_state_warnings_once(&warnings);
+        (
+            built,
+            BuildReport {
+                float_environment_change: change,
+                warnings,
+            },
+        )
+    }
+
+    /// Warnings about a GammaLoop state whose libraries change, or may change, the
+    /// floating-point environment. `build_change` is what building this
+    /// configuration did; without it only recorded provenance is assessed.
+    /// Reads metadata only; no library is loaded.
+    pub fn state_warnings(
+        &self,
+        build_change: Option<&crate::utils::float_env::FpControlChange>,
+    ) -> Vec<String> {
+        #[cfg(feature = "gammaloop")]
+        if let Self::Gammaloop { params } = self {
+            use crate::evaluation::gammaloop_provenance as provenance;
+            // Failures to describe the state are reported by the build or validation itself.
+            let Ok(description) = gammaloop_metadata::inspect(params) else {
+                return Vec::new();
+            };
+            let status =
+                provenance::read(&description.path, &description.reader.metadata().revision);
+            return provenance::assess(&description.path, &status, build_change)
+                .into_iter()
+                .collect();
+        }
+        let _ = build_change;
+        Vec::new()
+    }
+
+    fn build_native(&self) -> Result<Box<dyn Evaluator>, EngineError> {
+        // `FpControlGuard` restores only x86-64's MXCSR. Elsewhere a loaded library
+        // could leave flush-to-zero set (FPCR.FZ on aarch64) and break histogram
+        // moments, so the untested platforms are refused.
+        #[cfg(not(target_arch = "x86_64"))]
+        if matches!(self, Self::Gammaloop { .. } | Self::Symbolica { .. }) {
+            return Err(EngineError::build(format!(
+                "native GammaLoop and Symbolica evaluators require x86-64, not {}: \
+                 the floating-point environment guard covers only MXCSR",
+                std::env::consts::ARCH
+            )));
+        }
         match self {
             Self::Gammaloop { params } => {
                 Ok(Box::new(GammaLoopEvaluator::from_params(params.clone())?))
@@ -82,6 +167,17 @@ impl EvaluatorConfig {
         }
     }
 
+    /// Why building this configuration needs a fresh process, if it does: a
+    /// GammaLoop state cannot share a process with another one, whose symbols
+    /// may collide with its own. Reads metadata only.
+    pub fn process_restart_reason(&self) -> Result<Option<String>, EngineError> {
+        #[cfg(feature = "gammaloop")]
+        if let Self::Gammaloop { params } = self {
+            return GammaLoopEvaluator::process_restart_reason(params);
+        }
+        Ok(None)
+    }
+
     pub fn resolve_metadata(&self) -> Result<serde_json::Value, EngineError> {
         #[cfg(feature = "gammaloop")]
         if let Self::Gammaloop { params } = self {
@@ -99,6 +195,21 @@ impl EvaluatorConfig {
             return params.resolve_descriptor();
         }
         self.descriptor_for_domain(self.resolve_domain()?)
+    }
+
+    /// The descriptor known without spawning a process: GammaLoop reads its
+    /// saved metadata, and a process evaluator needs a discovered descriptor.
+    pub fn declared_descriptor(
+        &self,
+        domain: &Domain,
+    ) -> Result<Option<crate::EvaluatorDescriptor>, EngineError> {
+        match self {
+            Self::ProcessEvaluator { params } if params.descriptor.is_none() => Ok(None),
+            Self::ProcessEvaluator { params } => params.resolve_descriptor().map(Some),
+            #[cfg(feature = "gammaloop")]
+            Self::Gammaloop { .. } => self.resolve_descriptor().map(Some),
+            _ => self.descriptor_for_domain(domain.clone()).map(Some),
+        }
     }
 
     /// Reuse an already validated run domain when checking output capabilities.

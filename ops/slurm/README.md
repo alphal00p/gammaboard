@@ -250,6 +250,46 @@ python3 ops/slurm/slurm.py build gammaboard
 python3 ops/slurm/slurm.py up
 ```
 
+### Debian 13 (trixie) image
+
+The builder and runtime images are based on Debian 13 (trixie), with Rust
+1.99.0. Earlier images used Debian 12 (bookworm).
+
+- **Compiler.** g++ 12 → 14. GCC before 13 linked `crtfastmath.o` into every
+  `-ffast-math` shared library, so loading such a library set FTZ/DAZ in the
+  loading thread. That is the cause of the 2026-12-10 NLO "inconsistent histogram
+  moments" failures. Libraries compiled in the new image do not link it. The
+  image's `%test` fails on a g++ before 13.
+- **Existing states** still load: trixie's libstdc++ is newer than the one they
+  were built against. Their libraries still contain `crtfastmath.o`. GammaBoard
+  restores the floating-point environment after loading them and logs a warning,
+  and `gb local run validate` warns about their provenance. Regenerate a state
+  with `prepare-state.sbatch` to drop the risk. The regenerated state records
+  its compiler in `gammaboard.provenance`.
+- **New states** need a libstdc++ from GCC 14, so an image from before this
+  change cannot load them. Keep the state and the image that generated it
+  together.
+- **PostgreSQL** 15 → 17. A managed data directory initialized by an earlier
+  image does not start with the new image's server. `up` still accepts it,
+  because `preflight_database` checks only the model version, and the control
+  job then fails at database startup. To keep the data:
+
+  1. Back up while the old deployment is running:
+     `gb db backup --output /safe/path/gammaboard.dump`.
+  2. Run `down`, then `reset-db`. `reset-db` archives the old directory;
+     `reset-db --discard` deletes it instead.
+  3. Rebuild and run `up`, which starts a fresh PostgreSQL 17 database.
+  4. Restore the backup with `gb local db restore FILE --yes`, with the service
+     stopped, as described under offline database maintenance below.
+
+  This procedure has not yet been run on a cluster. Databases outside the image,
+  such as a hybrid deployment's control host, are not affected.
+- **Python** 3.11 → 3.13 inside the image (`libpython3.13`). Host-side
+  requirements for the Slurm helper are unchanged.
+- **Apptainer** inside the image stays at 1.5.0. It now uses the upstream
+  `trixie+` package, which depends on `libfuse3-4`, and its checksum is
+  verified. The generic package needs `libfuse3-3`, which trixie no longer has.
+
 Rebuilding keeps the helper, client and service together. `install-examples`
 refreshes the bundled run cards without changing database runs or private templates.
 Use `gb db backup --output FILE` for backups; perform [offline database maintenance](../../docs/local-cli.md#database-maintenance)

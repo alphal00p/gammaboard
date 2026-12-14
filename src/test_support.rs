@@ -49,7 +49,8 @@ pub(crate) struct RecordingStore {
     pub(crate) completed_ids: Arc<Mutex<Vec<i64>>>,
     pub(crate) cleanup_sizes: Arc<Mutex<std::collections::VecDeque<u64>>>,
     pub(crate) queue_count_errors: Arc<Mutex<std::collections::VecDeque<StoreError>>>,
-    pub(crate) work_notifications: Arc<Mutex<usize>>,
+    pub(crate) work_hints: Arc<Mutex<Vec<crate::core::WorkHint>>>,
+    pub(crate) result_waits: Arc<Mutex<Vec<std::time::Duration>>>,
     pub(crate) tasks: Arc<Vec<RunTask>>,
     pub(crate) current_accumulator: Option<JsonValue>,
     pub(crate) latest_stage_snapshot: Option<TaskStageSnapshot>,
@@ -94,8 +95,12 @@ impl crate::core::RunSpecStore for RecordingStore {
 
 #[async_trait]
 impl WorkQueueStore for RecordingStore {
-    async fn notify_work_available(&self, _run_id: i32) -> Result<(), StoreError> {
-        *self.work_notifications.lock().unwrap() += 1;
+    async fn notify_work_available(
+        &self,
+        _run_id: i32,
+        hint: crate::core::WorkHint,
+    ) -> Result<(), StoreError> {
+        self.work_hints.lock().unwrap().push(hint);
         Ok(())
     }
 
@@ -134,6 +139,7 @@ impl WorkQueueStore for RecordingStore {
         self.inserted.notify_one();
         Ok(InsertBatchesOutcome {
             batch_ids: batch_ids.to_vec(),
+            views: Vec::new(),
             metrics: InsertBatchesMetrics::default(),
         })
     }
@@ -182,6 +188,7 @@ impl WorkQueueStore for RecordingStore {
         _run_id: i32,
         _node_uuid: &str,
         _tracked_tokens: &[String],
+        _max_batch_reclaims: i32,
     ) -> Result<u64, StoreError> {
         unreachable!("unused in test")
     }
@@ -272,9 +279,22 @@ impl WorkQueueStore for RecordingStore {
         Ok(self.cleanup_sizes.lock().unwrap().pop_front().unwrap_or(0))
     }
 
-    async fn reclaim_abandoned_batches(&self, _run_id: i32) -> Result<u64, StoreError> {
+    async fn reclaim_abandoned_batches(
+        &self,
+        _run_id: i32,
+        _max_batch_reclaims: i32,
+    ) -> Result<u64, StoreError> {
         self.record_checkpoint_step("reclaim");
         Ok(0)
+    }
+
+    async fn await_results(
+        &self,
+        _run_id: i32,
+        window: std::time::Duration,
+    ) -> Result<(), StoreError> {
+        self.result_waits.lock().unwrap().push(window);
+        Ok(())
     }
 }
 
@@ -623,7 +643,11 @@ impl ControlPlaneStore for RecordingStore {
         unreachable!("unused in test")
     }
 
-    async fn node_shutdown_requested(&self, _node_uuid: &str) -> Result<bool, StoreError> {
+    async fn node_control_state(
+        &self,
+        _node_name: &str,
+        _node_uuid: &str,
+    ) -> Result<(bool, Option<AssignmentTarget>), StoreError> {
         unreachable!("unused in test")
     }
 

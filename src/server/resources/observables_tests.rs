@@ -19,7 +19,17 @@ fn complete_receiver_checkpoints_continue_and_reject_partial_or_unknown_versions
     let mut expected = original;
     restored.merge(samples(&[2., 4.])).unwrap();
     expected.merge(samples(&[2., 4.])).unwrap();
-    assert_eq!(restored.to_json().unwrap(), expected.to_json().unwrap());
+    // Whether settings write their defaults is a process-wide policy that other
+    // tests toggle, so compare the definition by identity, not by its JSON.
+    let comparable = |state: &AccumulatorState| {
+        let mut value = state.to_json().unwrap();
+        value["observable_receiver"]
+            .as_object_mut()
+            .unwrap()
+            .remove("definition");
+        value
+    };
+    assert_eq!(comparable(&restored), comparable(&expected));
     let mut partial = saved.clone();
     partial["observable_receiver"]["statistics"]["histograms"]
         .as_object_mut()

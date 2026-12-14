@@ -24,6 +24,8 @@ sample in each bin.
 | `observables.bins` | Bins per histogram; primarily controls layout/reduction size |
 | `observables.filled_bins_per_sample` | Occupied bins per histogram/sample; controls sparse output size |
 | `observables.vary_weights`, `observables.seed` | Deterministic variation of relative bin contributions, useful for compression comparisons |
+| `observables.weight_scale` | Finite positive factor on every bin weight (default 1); about 1e-155 gives subnormal squares, as in NLO tails |
+| `emulate_fast_math_library` | The build sets FTZ/DAZ on the building thread, as loading a library linked with `crtfastmath.o` does |
 | `fail_on_batch_nrs`, `fail_on_build` | Existing failure injection; batch numbers are local to each evaluator instance |
 
 Omit `observables` to disable them. Histogram counts must be positive, occupancy

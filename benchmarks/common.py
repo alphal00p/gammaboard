@@ -371,7 +371,7 @@ def pinned_command(cpus, command):
 
 
 def run_card(
-    batch_size, sampler_min_tick_time_ms=10, telemetry_interval_ms=250, max_generation_size=262144
+    batch_size, sampler_min_tick_time_ms=10, telemetry_interval_ms=2000, max_generation_size=262144
 ):
     return f"""name = "scaling-benchmark"
 [evaluator]

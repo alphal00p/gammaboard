@@ -530,6 +530,7 @@ where
                     output.children.len() == states.len()
                         && output.children.iter().zip(states).all(|(old, new)| {
                             old.child.result_source.as_ref() == Some(&new.result_source)
+                                && old.coefficient == new.coefficient
                         })
                         && match (output.combined_measurement.as_ref(), metrics) {
                             (Some(TaskMeasurementOutput::Completed { results }), Some(metrics)) => {
@@ -1325,6 +1326,49 @@ mod partial_result_tests {
         assert!(results[0].uncertainty.is_none());
         states[0].task_state = RunTaskState::Failed;
         assert!(combine_measurements(&states).is_some());
+    }
+
+    #[tokio::test]
+    async fn coefficient_edits_republish_even_when_the_sources_are_unchanged() {
+        let store = crate::test_support::RecordingStore::default();
+        let task: RunTask = serde_json::from_value(serde_json::json!({"id":10,"run_id":10,"name":"campaign","sequence_nr":1,"state":"active","nr_produced_samples":0,"nr_completed_samples":0,"created_at":"2026-11-25T00:00:00Z","task_toml":"","task":{"kind":"integration_campaign","children":[],"stop_condition":{"max_total_samples":100}}})).unwrap();
+        let runner = IntegrationCampaignRunner::new(store.clone(), 10, task);
+        let allocation = IntegrationCampaignAllocationSpec::default();
+        let mut states = vec![
+            super::tests::child(1, 1., 3., 0.4, 10),
+            super::tests::child(2, 2., 3., 0.4, 10),
+        ];
+        let metrics = combine_measurements(&states).unwrap();
+        let first = runner
+            .persist_derived_result(&states, Some(&metrics), None)
+            .await
+            .unwrap();
+        let previous = build_output(
+            &states,
+            &[],
+            10,
+            (1, 1),
+            Some(TaskMeasurementOutput::Completed {
+                results: metrics.clone(),
+            }),
+            first.clone(),
+            &allocation,
+        );
+        let unchanged = runner
+            .persist_derived_result(&states, Some(&metrics), Some(&previous))
+            .await
+            .unwrap();
+        assert_eq!(unchanged, first);
+        // Swapped coefficients keep the sources and the combined metrics, but
+        // the observables would weigh the children differently.
+        (states[0].coefficient, states[1].coefficient) = (2., 1.);
+        assert_eq!(combine_measurements(&states).unwrap(), metrics);
+        let edited = runner
+            .persist_derived_result(&states, Some(&metrics), Some(&previous))
+            .await
+            .unwrap();
+        assert_ne!(edited, first);
+        assert_eq!(store.result_snapshots.lock().unwrap().len(), 2);
     }
 }
 

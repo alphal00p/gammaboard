@@ -13,7 +13,7 @@ pub(super) async fn campaign_task(
     task: i64,
 ) -> Result<(String, RunTaskSpec), StoreError> {
     let row: Option<(String, Value, String, bool)> = sqlx::query_as(
-        "SELECT t.name,t.task,t.state,r.archived FROM run_tasks t JOIN runs r ON r.id=t.run_id WHERE t.id=$1 AND t.run_id=$2 FOR UPDATE OF t,r",
+        "SELECT t.name,t.task,t.state,r.archived FROM run_tasks t JOIN runs r ON r.id=t.run_id WHERE t.id=$1 AND t.run_id=$2 FOR NO KEY UPDATE OF t,r",
     )
     .bind(task)
     .bind(run)
@@ -290,7 +290,7 @@ async fn apply_rules(
     if rules.is_empty() {
         return Ok(json!({"updated":[],"skipped":[]}));
     }
-    let rows: Vec<TuningTask> = sqlx::query_as("SELECT t.id,t.name,t.task,t.state,r.spawn_label,r.integration_params FROM run_tasks t JOIN runs r ON r.id=t.run_id WHERE r.parent_task_id=$1 ORDER BY t.id FOR UPDATE OF t")
+    let rows: Vec<TuningTask> = sqlx::query_as("SELECT t.id,t.name,t.task,t.state,r.spawn_label,r.integration_params FROM run_tasks t JOIN runs r ON r.id=t.run_id WHERE r.parent_task_id=$1 ORDER BY t.id FOR NO KEY UPDATE OF t")
         .bind(task).fetch_all(&mut **tx).await?;
     let mut updated = vec![];
     let mut skipped = vec![];

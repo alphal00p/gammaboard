@@ -33,6 +33,15 @@ intermediate save. Explicit `quit -n` skips the final save. Export paths inside
 commands are not rewritten. Built-in JSON models are bundled; custom model paths
 resolve under `--cwd`. GammaLoop's optional UFO import feature is not enabled.
 
+After saving, the helper writes `gammaboard.provenance` into the state: the
+compiler's name and version, each integrand's compile command and flags, and a
+scan of the integrand libraries for `crtfastmath.o`. It prints a summary of these.
+When GCC before 13 compiled with fast-math flags, it also prints a warning: those
+libraries switch every thread that loads them to flush-to-zero. Install GCC 13 or
+later, or let GammaBoard restore the environment, which it does but which other
+hosts might not. A failed recording is reported but does not fail the preparation.
+See [compiler provenance](../../docs/gammaloop-observables.md#compiler-provenance-and-the-floating-point-environment).
+
 The recipe runs the single Cargo example `prepare_gammaloop`.
 
 `generation.toml` is a **GammaLoop generation recipe**, embedded by `main.rs`.

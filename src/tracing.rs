@@ -7,7 +7,7 @@ use std::{
     fmt,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 use tokio::sync::mpsc;
@@ -22,6 +22,19 @@ use tracing_subscriber::{
 };
 
 const DEFAULT_CHANNEL_CAPACITY: usize = 4_096;
+
+/// Runtime log events the DB sink has accepted and not yet written.
+static PENDING_RUNTIME_LOGS: AtomicUsize = AtomicUsize::new(0);
+
+/// Wait until the DB sink has written every event it accepted, at most `timeout`.
+/// For a process about to `exec`, which ends its background writer abruptly.
+pub async fn flush_runtime_logs(timeout: std::time::Duration) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    while PENDING_RUNTIME_LOGS.load(Ordering::Relaxed) > 0 && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
 const DEFAULT_DB_GAMMABOARD_LOG_LEVEL: &str = "info";
 const DEFAULT_DB_EXTERNAL_LOG_LEVEL: &str = "warn";
 
@@ -291,16 +304,19 @@ where
             fields: JsonValue::Object(fields),
         };
 
-        if let Err(err) = self.tx.try_send(record)
-            && matches!(err, mpsc::error::TrySendError::Full(_))
-        {
-            let dropped = self.dropped_events.fetch_add(1, Ordering::Relaxed) + 1;
-            if dropped.is_power_of_two() {
-                tracing::warn!(
-                    target: "telemetry",
-                    dropped_events = dropped,
-                    "runtime log channel is full; dropping log events"
-                );
+        // Counted before sending, so the writer never decrements first.
+        PENDING_RUNTIME_LOGS.fetch_add(1, Ordering::Relaxed);
+        if let Err(err) = self.tx.try_send(record) {
+            PENDING_RUNTIME_LOGS.fetch_sub(1, Ordering::Relaxed);
+            if matches!(err, mpsc::error::TrySendError::Full(_)) {
+                let dropped = self.dropped_events.fetch_add(1, Ordering::Relaxed) + 1;
+                if dropped.is_power_of_two() {
+                    tracing::warn!(
+                        target: "telemetry",
+                        dropped_events = dropped,
+                        "runtime log channel is full; dropping log events"
+                    );
+                }
             }
         }
     }
@@ -409,7 +425,9 @@ where
     S: RuntimeLogStore + Send + Sync + 'static,
 {
     while let Some(record) = rx.recv().await {
-        if let Err(err) = store.insert_runtime_log(&record).await {
+        let inserted = store.insert_runtime_log(&record).await;
+        PENDING_RUNTIME_LOGS.fetch_sub(1, Ordering::Relaxed);
+        if let Err(err) = inserted {
             tracing::warn!(
                 target: "telemetry",
                 error = %err,

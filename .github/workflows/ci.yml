@@ -7,6 +7,11 @@ on:
 permissions:
   contents: read
 
+# A newer push to the same branch or pull request supersedes the run in progress.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -29,8 +34,10 @@ jobs:
           --health-timeout 5s
           --health-retries 5
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@v7
+      - name: Check that CI and the flake pin the same Rust release
+        run: python3 scripts/check_rust_version.py
+      - uses: ./.github/actions/rust-toolchain
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
@@ -52,6 +59,7 @@ jobs:
               -d gammaboard_db -f "$migration"
           done
           cargo test --locked --test pg_store_integration -- --ignored
+          cargo test --locked --test batch_replay -- --ignored
           cargo test --locked --test cluster_store -- --ignored --test-threads=2
       - name: Test PostgreSQL dashboard read models
         # These PostgreSQL regressions live in the library, not the integration suites.
@@ -59,13 +67,13 @@ jobs:
           cargo test --locked --lib stores::queries::read::tests -- --ignored
           cargo test --locked --lib stores::traffic_tests -- --ignored
           cargo test --locked --lib server::task_panels::sample::tests::vector_publication_history_decodes_shared_and_explicit_outputs -- --ignored --exact
-          cargo test --locked --lib server::resources::tests::bounded_task_history_preserves_totals_windows_and_checkpoint_recovery -- --ignored --exact
+          cargo test --locked --lib server::resources::tests:: -- --ignored
           cargo test --locked --lib server::resources::observables_tests -- --ignored --test-threads=1
           cargo test --locked --lib server::resources::retention_tests -- --ignored
           cargo test --locked --lib stores::plot_history::tests::compact_history_covers_both_ends_and_resets_after_recovery -- --ignored --exact
           cargo test --locked --lib server::campaign::tests::campaign_views_read_existing_live_and_saved_children_without_new_snapshots -- --ignored --exact
           cargo test --locked --lib stores::campaign_resources::tests::publications_during_cold_reduction_survive_acknowledgement -- --ignored --exact
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
       - run: python -m pip install ./process_api/python
@@ -76,7 +84,7 @@ jobs:
         run: scripts/test_e2e.sh core
       - name: Preserve backend recovery evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: backend-e2e-evidence
           path: target/e2e
@@ -96,7 +104,7 @@ jobs:
             --output "$RUNNER_TEMP/benchmark-smoke"
       - name: Preserve benchmark smoke results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: benchmark-smoke
           path: |
@@ -110,8 +118,8 @@ jobs:
       matrix:
         features: [minimal, symbolica]
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/rust-toolchain
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
@@ -119,7 +127,7 @@ jobs:
           key: ${{ matrix.features }}
       # Plain python3 for the JSON fixture workers in the lib tests. The SDK-backed
       # process_api tests run once, in the rust job's `scripts/test_e2e.sh core`.
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
       - name: Check optional backend configuration
@@ -151,8 +159,8 @@ jobs:
       run:
         working-directory: dashboard
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version-file: dashboard/.nvmrc
           cache: npm
@@ -166,8 +174,8 @@ jobs:
   python:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
           cache: pip
@@ -209,9 +217,9 @@ jobs:
       matrix:
         python-version: ["3.11.8", "3.13"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/rust-toolchain
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip

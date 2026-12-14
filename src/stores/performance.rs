@@ -110,7 +110,8 @@ async fn record_once(
     let evaluator = role == "evaluator";
     let key = (task, role.to_owned(), worker.to_owned());
     let mut previous = PREVIOUS.lock().unwrap().get(&key).cloned();
-    for _ in 0..3 {
+    // A stale previous report and a relevel can each cost one attempt.
+    for _ in 0..4 {
         if !accepts(previous.as_ref(), metrics) {
             return Ok(());
         }
@@ -138,6 +139,16 @@ async fn record_once(
                 return Ok(());
             }
             Some("stale") => previous = Some(answer.0["previous"].clone()).filter(|p| !p.is_null()),
+            // The series must change shape first (coarser bins or a campaign
+            // fold), which waits for this task's other publishers. Then resend.
+            Some("relevel") => {
+                sqlx::query("SELECT relevel_task_performance($1,$2,$3)")
+                    .bind(task)
+                    .bind(answer["first"].as_i64())
+                    .bind(answer["last"].as_i64())
+                    .execute(traffic::write(pool))
+                    .await?;
+            }
             // Superseded generation, expired lease or out-of-order time.
             _ => return Ok(()),
         }

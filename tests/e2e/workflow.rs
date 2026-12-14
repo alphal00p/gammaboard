@@ -460,6 +460,8 @@ target_batch_eval_ms = 1.0
         }).await?;
         let progress = harness.run_sample_progress(run_id).await?;
         assert_eq!(progress, (1024, 1024));
+        // 64 consumed batches per run, from two evaluators.
+        wait_for_bounded_queue(&harness, run_id, Duration::from_secs(10)).await?;
         let diagnostics: JsonValue = sqlx::query_scalar("SELECT metrics->'engine_diagnostics' FROM sampler_aggregator_performance_latest WHERE run_id=$1 ORDER BY created_at DESC LIMIT 1")
             .bind(run_id).fetch_one(&harness.pool).await?;
         assert_eq!(diagnostics["synthetic"], true);
@@ -493,15 +495,17 @@ target_batch_eval_ms = 1.0
 #[ignore = "requires local postgres with CREATE DATABASE privilege"]
 async fn full_stack_training_retry_history_cannot_enter_sampling_task() -> anyhow::Result<()> {
     let mut harness = FullStackHarness::new().await?;
-    // Keep training rows just as reclaiming a claim does in production. This
-    // deliberately leaves more retained training samples than the next task's
-    // entire budget, reproducing the GL30 progress-constraint failure.
+    // Keep consumed training rows, as cleanup lagging behind the next task
+    // would. This deliberately leaves more retained training samples than the
+    // next task's entire budget, reproducing the GL30 progress-constraint failure.
     sqlx::raw_sql(
-        "CREATE FUNCTION retain_training_retry_history() RETURNS trigger LANGUAGE plpgsql AS $$
-         BEGIN IF NEW.requires_training_values THEN NEW.retry_count := 1; END IF; RETURN NEW; END $$;
-         CREATE TRIGGER retain_training_retry_history BEFORE INSERT ON batches
-         FOR EACH ROW EXECUTE FUNCTION retain_training_retry_history();",
-    ).execute(&harness.pool).await?;
+        "CREATE FUNCTION retain_training_rows() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN IF OLD.requires_training_values THEN RETURN NULL; END IF; RETURN OLD; END $$;
+         CREATE TRIGGER retain_training_rows BEFORE DELETE ON batches
+         FOR EACH ROW EXECUTE FUNCTION retain_training_rows();",
+    )
+    .execute(&harness.pool)
+    .await?;
     let name = "training-retry-history";
     let config = temp_config(
         r#"
@@ -553,8 +557,11 @@ max_batch_size = 16
     ).bind(run_id).fetch_all(&harness.pool).await?;
     assert_eq!(counts, vec![(128, 128), (64, 64)]);
     let retained: i64 = sqlx::query_scalar(
-        "SELECT sum(batch_size)::bigint FROM batches WHERE run_id=$1 AND requires_training_values AND retry_count>0"
-    ).bind(run_id).fetch_one(&harness.pool).await?;
+        "SELECT sum(batch_size)::bigint FROM batches WHERE run_id=$1 AND requires_training_values",
+    )
+    .bind(run_id)
+    .fetch_one(&harness.pool)
+    .await?;
     assert_eq!(retained, 128);
     let observable: JsonValue = sqlx::query_scalar(
         "SELECT read_publication(s.observable_state) FROM run_stage_snapshots s JOIN run_tasks t ON t.id=s.task_id
@@ -657,8 +664,9 @@ sampler = { config = { kind = "naive_monte_carlo", seed = 1234 } }
         assert!(seconds > 0.0);
         for lane in ["compute_seconds", "io_seconds"] {
             let occupied = last[lane].as_f64().unwrap() - first[lane].as_f64().unwrap();
+            // A fully occupied lane equals the elapsed time up to rounding.
             assert!(
-                occupied > 0.0 && occupied <= seconds,
+                occupied > 0.0 && occupied <= seconds * (1.0 + 1e-9),
                 "{collection} {lane}: {occupied}/{seconds}"
             );
         }
@@ -897,7 +905,9 @@ sampler = { config = { kind = "havana_inference" }, from_stage = "sample" }
         let eval=&roles.iter().find(|r|r["role"]=="evaluator").unwrap()["total"]["categories"];
         let sampler=&roles.iter().find(|r|r["role"]=="sampler_aggregator").unwrap()["total"]["categories"];
         let n=|row:&JsonValue,c:usize,v:usize|row[c][v].as_f64().unwrap();
-        assert!(n(eval,0,1)>0.);assert_eq!(n(eval,0,1),n(sampler,0,0));
+        assert!(n(eval,0,1)>0.);
+        // Byte totals are sums of per-window floats, so the two roles agree only to rounding.
+        assert!((n(eval,0,1)-n(sampler,0,0)).abs()<=1e-9*n(eval,0,1),"{} != {}",n(eval,0,1),n(sampler,0,0));
         assert!(n(eval,1,0)>0.);assert!(n(sampler,1,1)>=n(eval,1,0));
         assert!(n(eval,2,0)>0.);assert!(n(sampler,2,1)>=n(eval,2,0));
         assert!(n(sampler,3,0)>0.,"final checkpoint publication must be reported");

@@ -948,6 +948,28 @@ async fn campaign_parallel_quanta_keep_other_workers_and_recover_within_shared_c
 -> anyhow::Result<()> {
     for capped in [true, false] {
         let mut harness = FullStackHarness::new().await?;
+        // B's evaluators sleep in wall-clock time, while A's quantum, its drain and
+        // C's start need CPU. Under load B could finish its first quantum first, and
+        // then be rescheduled legitimately. So B's claims are held until C has
+        // started: a held claim updates no row and the evaluator simply retries.
+        sqlx::raw_sql(
+            "CREATE TABLE e2e_hold_slow_b (held boolean NOT NULL);
+             INSERT INTO e2e_hold_slow_b VALUES (true);
+             CREATE FUNCTION e2e_hold_slow_b_claims() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+                 IF OLD.status = 'pending' AND NEW.status = 'claimed'
+                    AND (SELECT held FROM e2e_hold_slow_b)
+                    AND EXISTS (SELECT 1 FROM runs WHERE id = NEW.run_id AND spawn_label = 'slow-b')
+                 THEN
+                     RETURN NULL;
+                 END IF;
+                 RETURN NEW;
+             END $$;
+             CREATE TRIGGER e2e_hold_slow_b_claims BEFORE UPDATE ON batches
+             FOR EACH ROW EXECUTE FUNCTION e2e_hold_slow_b_claims();",
+        )
+        .execute(&harness.pool)
+        .await?;
         let stop = if capped {
             "max_total_samples = 768"
         } else {
@@ -1026,10 +1048,22 @@ sampler = {{ config = {{ kind = "naive_monte_carlo", seed = {seed} }} }}
     }).await?;
         let after: Vec<(String,String)> = sqlx::query_as("SELECT n.name,n.active_role FROM nodes n JOIN runs r ON r.id=n.active_run_id WHERE r.parent_run_id=$1 AND r.spawn_label='slow-b' ORDER BY n.name")
         .bind(parent).fetch_all(&harness.pool).await?;
-        assert_eq!(
-            before, after,
-            "switching A to C must leave B's sampler and evaluators in place"
-        );
+        if before != after {
+            // The whole placement, so a failure shows where B's workers went.
+            let nodes: Vec<(String, Option<String>, Option<String>, Option<String>, Option<String>, bool)> = sqlx::query_as(
+                "SELECT n.name, d.spawn_label, n.desired_role, a.spawn_label, n.active_role, n.lease_expires_at > now() \
+                 FROM nodes n LEFT JOIN runs d ON d.id=n.desired_run_id LEFT JOIN runs a ON a.id=n.active_run_id ORDER BY n.name",
+            )
+            .fetch_all(&harness.pool)
+            .await?;
+            panic!(
+                "switching A to C must leave B's sampler and evaluators in place: {before:?} became {after:?}; \
+                 nodes (name, desired child, desired role, active child, active role, lease live): {nodes:?}"
+            );
+        }
+        sqlx::query("UPDATE e2e_hold_slow_b SET held = false")
+            .execute(&harness.pool)
+            .await?;
         // Lose B's sampler and an evaluator that holds a claimed batch at once.
         let sampler = before
             .iter()

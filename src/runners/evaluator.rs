@@ -51,6 +51,8 @@ pub struct EvaluatorRunner<S> {
     draining: bool,
     performance_snapshot_interval: Duration,
     last_snapshot_at: Instant,
+    /// At most one report publishes in the background; see `publish_performance`.
+    pending_report: Option<PendingReport>,
     epoch: String,
     report_task_id: Option<i64>,
     report_generation: i64,
@@ -65,6 +67,7 @@ pub struct EvaluatorRunner<S> {
     store: S,
     current_batch_transforms: Vec<Box<dyn crate::evaluation::BatchTransform>>,
     max_batch_retries: i32,
+    max_batch_reclaims: i32,
 }
 
 struct TaskRuntimeContext {
@@ -102,11 +105,27 @@ struct PopOutcome {
     wait_time_ms: f64,
 }
 
+/// Idle evaluators back off between empty claims, from `CLAIM_BACKOFF_MIN` up
+/// to about one claim per second; a work notification still claims at once.
+const CLAIM_BACKOFF_MIN_MS: u64 = 50;
+const CLAIM_BACKOFF_MAX_MS: u64 = 1000;
+/// Longest a tick waits for a claim before control polls and telemetry run;
+/// the claim request keeps waiting for work in the background.
+const CLAIM_TICK_WAIT: Duration = Duration::from_millis(100);
+
+/// Jittered so evaluators that went idle together do not poll in step.
+fn claim_backoff(empty_claims: u32) -> Duration {
+    let base = (CLAIM_BACKOFF_MIN_MS << empty_claims.min(5)).min(CLAIM_BACKOFF_MAX_MS);
+    Duration::from_millis(rand::random_range(base / 2..=base))
+}
+
 struct LatentPrefetchBuffer<S> {
     busy: BusyTime,
     run_id: i32,
     node_uuid: String,
     ready_batch: Option<BatchClaim>,
+    /// Consecutive claim requests that found no work.
+    empty_claims: u32,
     // Retained across a failed/ambiguous claim request; retries recover the same row.
     claim_token: Option<String>,
     pending_prefetch: Option<JoinHandle<Result<Option<BatchClaim>, StoreError>>>,
@@ -131,6 +150,7 @@ where
             node_uuid,
             busy,
             ready_batch: None,
+            empty_claims: 0,
             claim_token: None,
             pending_prefetch: None,
             _marker: std::marker::PhantomData,
@@ -147,15 +167,13 @@ where
             .as_ref()
             .is_some_and(|handle| handle.is_finished())
         {
-            self.finish_prefetch().await?;
+            self.finish_prefetch(None).await?;
         }
         let hit = self.ready_batch.is_some();
         let started = Instant::now();
         if self.ready_batch.is_none() {
             self.maybe_start_prefetch(store, draining);
-            if self.pending_prefetch.is_some() {
-                self.finish_prefetch().await?;
-            }
+            self.finish_prefetch(Some(CLAIM_TICK_WAIT)).await?;
         }
         let claimed = self.ready_batch.take();
         if claimed.as_ref().is_some_and(|batch| batch.allow_prefetch) {
@@ -188,20 +206,25 @@ where
         let run_id = self.run_id;
         let node_uuid = self.node_uuid.clone();
         let busy = self.busy.clone();
+        // A draining evaluator only settles a claim it may already hold.
+        let deadline = (!draining).then(|| claim_backoff(self.empty_claims));
         self.pending_prefetch = Some(tokio::spawn(async move {
             let claimed = {
                 let _io = busy.io();
                 store.claim_batch(run_id, &node_uuid, &token).await?
             };
-            if claimed.is_none() {
+            if claimed.is_none()
+                && let Some(deadline) = deadline
+            {
                 // Waiting for new work is idle time, not database I/O activity.
-                // A bounded, staggered safety retry covers missed hints and
-                // keeps control/telemetry responsive through long idle periods.
-                let deadline = Duration::from_millis(rand::random_range(50..=100));
-                if let Ok(result) =
-                    tokio::time::timeout(deadline, store.wait_for_work(run_id)).await
+                // The backed-off safety retry covers missed and skipped hints.
+                let deadline = tokio::time::Instant::now() + deadline;
+                while let Ok(hint) =
+                    tokio::time::timeout_at(deadline, store.wait_for_work(run_id)).await
                 {
-                    result?;
+                    if !hint?.should_claim(&node_uuid) {
+                        continue;
+                    }
                     // A hint should refill the background slot directly, even
                     // while the node is busy publishing telemetry or finishing
                     // its previous result. Keep the same idempotent claim token.
@@ -213,15 +236,32 @@ where
         }));
     }
 
-    async fn finish_prefetch(&mut self) -> Result<(), EvaluatorRunnerError> {
+    /// Wait for the claim request, at most `limit`. A request still waiting for
+    /// work stays pending and keeps its token.
+    async fn finish_prefetch(
+        &mut self,
+        limit: Option<Duration>,
+    ) -> Result<(), EvaluatorRunnerError> {
         let Some(handle) = self.pending_prefetch.as_mut() else {
             return Ok(());
         };
-        // Await by reference: cancellation must not detach the only request handle.
-        let outcome = handle.await;
+        // Await by reference: a timeout or cancellation must not detach the
+        // only request handle.
+        let outcome = match limit {
+            Some(limit) => match tokio::time::timeout(limit, &mut *handle).await {
+                Ok(outcome) => outcome,
+                Err(_) => return Ok(()),
+            },
+            None => handle.await,
+        };
         self.pending_prefetch = None;
         match outcome {
             Ok(Ok(claimed)) => {
+                self.empty_claims = if claimed.is_some() {
+                    0
+                } else {
+                    self.empty_claims.saturating_add(1)
+                };
                 self.ready_batch = claimed;
                 self.claim_token = None;
                 Ok(())
@@ -237,6 +277,11 @@ where
             }
         }
     }
+}
+
+struct PendingReport {
+    sequence: u64,
+    handle: JoinHandle<Result<(), StoreError>>,
 }
 
 struct ActiveBatch {
@@ -280,12 +325,69 @@ struct SubmitOutcome {
     submit_stall_time_ms: f64,
 }
 
+/// Fail a claimed batch, and its task once the batch has used up its retries.
+/// `None`: the claim was revoked meanwhile, so the failure is no longer ours.
+async fn record_batch_failure<S: EvaluatorWorkerStore>(
+    store: &S,
+    run_id: i32,
+    node_uuid: &str,
+    batch_id: i64,
+    claim_token: &str,
+    message: &str,
+    max_batch_retries: i32,
+) -> Result<Option<BatchFailOutcome>, StoreError> {
+    let outcome = match store
+        .fail_batch(batch_id, node_uuid, claim_token, message, max_batch_retries)
+        .await
+    {
+        Ok(outcome) => outcome,
+        Err(err) if err.is_batch_ownership_lost() => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    fail_exhausted_task(store, run_id, batch_id, outcome, message, max_batch_retries).await?;
+    Ok(Some(outcome))
+}
+
+async fn fail_exhausted_task<S: EvaluatorWorkerStore>(
+    store: &S,
+    run_id: i32,
+    batch_id: i64,
+    outcome: BatchFailOutcome,
+    message: &str,
+    max_batch_retries: i32,
+) -> Result<(), StoreError> {
+    if let BatchFailOutcome::PermanentlyFailed {
+        task_id,
+        retry_count,
+    } = outcome
+    {
+        let reason = format!(
+            "batch {batch_id} failed after {retry_count}/{max_batch_retries} retries: {message}"
+        );
+        store.fail_run_task(task_id, &reason).await?;
+        store.clear_desired_assignments_for_run(run_id).await?;
+    }
+    Ok(())
+}
+
+/// How an acknowledged submission ended.
+enum Submitted {
+    Accepted(SubmitOutcome),
+    /// The store refused the result itself. The batch was failed instead and
+    /// counts toward `max_batch_retries`, like an evaluation failure.
+    Rejected,
+}
+
 struct ResultSubmitBuffer<S> {
     busy: BusyTime,
+    run_id: i32,
     node_uuid: String,
+    max_batch_retries: i32,
     store: S,
     submission: Option<Arc<Submission>>,
-    pending_submit: Option<JoinHandle<Result<SubmitOutcome, StoreError>>>,
+    /// Attempts started for the current submission.
+    attempts: u32,
+    pending_submit: Option<JoinHandle<Result<Submitted, StoreError>>>,
 }
 
 impl<S> Drop for ResultSubmitBuffer<S> {
@@ -300,12 +402,21 @@ impl<S> ResultSubmitBuffer<S>
 where
     S: EvaluatorWorkerStore + Clone + Send + Sync + 'static,
 {
-    fn new(store: S, node_uuid: String, busy: BusyTime) -> Self {
+    fn new(
+        store: S,
+        run_id: i32,
+        node_uuid: String,
+        max_batch_retries: i32,
+        busy: BusyTime,
+    ) -> Self {
         Self {
+            run_id,
             node_uuid,
+            max_batch_retries,
             store,
             busy,
             submission: None,
+            attempts: 0,
             pending_submit: None,
         }
     }
@@ -317,6 +428,7 @@ where
     fn start_submit(&mut self, submission: Submission) {
         assert!(self.is_idle());
         self.submission = Some(Arc::new(submission));
+        self.attempts = 0;
         self.ensure_submit();
     }
 
@@ -330,21 +442,53 @@ where
         let store = self.store.clone();
         let node_uuid = self.node_uuid.clone();
         let busy = self.busy.clone();
+        let (run_id, max_batch_retries) = (self.run_id, self.max_batch_retries);
+        // A failed attempt may still have committed; the store checks first.
+        let attempt = crate::core::SubmitAttempt {
+            task_id: Some(submission.task_id),
+            retry: self.attempts > 0,
+        };
+        self.attempts += 1;
         self.pending_submit = Some(tokio::spawn(async move {
             let _io = busy.io();
             let started = Instant::now();
-            store
+            match store
                 .submit_shared_batch_results(
                     submission.batch_id,
                     &node_uuid,
                     &submission.claim_token,
                     submission.result.clone(),
                     submission.outcome.total_time_ms,
+                    attempt,
                 )
-                .await?;
+                .await
+            {
+                Ok(()) => {}
+                Err(err) if err.is_invalid_result() => {
+                    // Retrying the same payload fails the same way. A database
+                    // error below retains the submission, and repeating the
+                    // failure notification for the same claim is idempotent.
+                    let message = err.to_string();
+                    let outcome = record_batch_failure(
+                        &store,
+                        run_id,
+                        &node_uuid,
+                        submission.batch_id,
+                        &submission.claim_token,
+                        &message,
+                        max_batch_retries,
+                    )
+                    .await?;
+                    warn!(run_id, node_uuid=%node_uuid, batch_id=submission.batch_id,
+                        task_id=submission.task_id, error=%message, ?outcome,
+                        "evaluator result rejected by the store; batch failed");
+                    return Ok(Submitted::Rejected);
+                }
+                Err(err) => return Err(err),
+            }
             let mut outcome = submission.outcome.clone();
             outcome.submit_time_ms = started.elapsed().as_secs_f64() * 1000.0;
-            Ok(outcome)
+            Ok(Submitted::Accepted(outcome))
         }));
     }
 
@@ -376,9 +520,13 @@ where
         let result = handle.await;
         self.pending_submit = None;
         match result {
-            Ok(Ok(outcome)) => {
+            Ok(Ok(Submitted::Accepted(outcome))) => {
                 self.submission = None;
                 Ok(Some(outcome))
+            }
+            Ok(Ok(Submitted::Rejected)) => {
+                self.submission = None;
+                Ok(None)
             }
             Ok(Err(err)) if err.is_batch_ownership_lost() => {
                 info!(run_id, node_name, node_uuid=%self.node_uuid, error=%err,
@@ -457,12 +605,19 @@ where
             current_task_id: None,
             materializer: None,
             prefetch_buffer: LatentPrefetchBuffer::new(run_id, node_uuid.clone(), busy.clone()),
-            submit_buffer: ResultSubmitBuffer::new(store.clone(), node_uuid, busy.clone()),
+            submit_buffer: ResultSubmitBuffer::new(
+                store.clone(),
+                run_id,
+                node_uuid,
+                max_batch_retries,
+                busy.clone(),
+            ),
             active_batch: None,
             last_claim_reconciliation: Instant::now() - Duration::from_secs(1),
             draining: false,
             performance_snapshot_interval,
             last_snapshot_at: Instant::now(),
+            pending_report: None,
             epoch: uuid::Uuid::new_v4().to_string(),
             report_task_id: None,
             report_generation: 0,
@@ -477,7 +632,14 @@ where
             store,
             current_batch_transforms: Vec::new(),
             max_batch_retries,
+            max_batch_reclaims: 10,
         }
+    }
+
+    /// Lost claims at which a batch fails (`max_batch_reclaims`).
+    pub fn with_max_batch_reclaims(mut self, max_batch_reclaims: i32) -> Self {
+        self.max_batch_reclaims = max_batch_reclaims;
+        self
     }
 
     fn build_batch_transforms(
@@ -528,6 +690,9 @@ where
         } = self.load_task_context(task_id).await?;
 
         if evaluator_config != self.evaluator_config {
+            if let Some(reason) = evaluator_config.process_restart_reason()? {
+                return Err(StoreError::restart_process(reason).into());
+            }
             let evaluator = evaluator_config.build().map_err(|err| {
                 EvaluatorRunnerError::Store(StoreError::store(format!(
                     "failed to build evaluator for task {}: {err}",
@@ -624,7 +789,12 @@ where
         let _io = self.busy.io();
         let reclaimed = self
             .store
-            .release_untracked_claims(self.run_id, &self.prefetch_buffer.node_uuid, &tokens)
+            .release_untracked_claims(
+                self.run_id,
+                &self.prefetch_buffer.node_uuid,
+                &tokens,
+                self.max_batch_reclaims,
+            )
             .await?;
         self.last_claim_reconciliation = Instant::now();
         if reclaimed > 0 {
@@ -679,20 +849,15 @@ where
             }
             outcome
         };
-        if let BatchFailOutcome::PermanentlyFailed {
-            task_id,
-            retry_count,
-        } = outcome
-        {
-            let reason = format!(
-                "batch {batch_id} failed after {retry_count}/{} retries: {message}",
-                self.max_batch_retries
-            );
-            self.store.fail_run_task(task_id, &reason).await?;
-            self.store
-                .clear_desired_assignments_for_run(self.run_id)
-                .await?;
-        }
+        fail_exhausted_task(
+            &self.store,
+            self.run_id,
+            batch_id,
+            outcome,
+            &message,
+            self.max_batch_retries,
+        )
+        .await?;
         warn!(run_id=self.run_id, node_name=%self.node_name, batch_id, task_id,
             compute_time_ms, error=%message, ?outcome, "evaluator batch failed");
         self.active_batch = None;
@@ -971,9 +1136,13 @@ where
         } else {
             self.last_snapshot_at.elapsed() >= self.performance_snapshot_interval
         };
-        if !force && !due {
+        self.collect_report(false).await?;
+        // A report still publishing defers the next one rather than queueing it.
+        if !force && (!due || self.pending_report.is_some()) {
             return Ok(());
         }
+        // A forced report is final: it waits for its predecessor and its own commit.
+        self.collect_report(true).await?;
 
         let progress = self
             .store
@@ -993,13 +1162,43 @@ where
                     || p.active_task_generation != self.report_generation
             })
         {
-            self.publish_performance(completed_samples_total).await?;
+            // The old stream's last report lands before the new stream starts.
+            self.publish_performance(completed_samples_total, true)
+                .await?;
             let p = progress.as_ref().unwrap();
             self.reset_reporting(p.active_task_id, p.active_task_generation);
             // Runtime configuration can stay, but must observe a recovery generation.
             self.current_task_id = None;
         }
-        self.publish_performance(completed_samples_total).await
+        self.publish_performance(completed_samples_total, force)
+            .await
+    }
+
+    /// Take the background report's outcome once it finished, or wait for it.
+    /// Only a waited-for failure is returned: a dropped report costs nothing,
+    /// since every report carries cumulative counters and its own interval.
+    async fn collect_report(&mut self, wait: bool) -> Result<(), EvaluatorRunnerError> {
+        let Some(pending) = &self.pending_report else {
+            return Ok(());
+        };
+        if !wait && !pending.handle.is_finished() {
+            return Ok(());
+        }
+        let pending = self.pending_report.take().unwrap();
+        let error = match pending.handle.await {
+            Ok(Ok(())) => {
+                self.report_sequence = pending.sequence;
+                return Ok(());
+            }
+            Ok(Err(err)) => err,
+            Err(err) => StoreError::store(format!("performance report task failed: {err}")),
+        };
+        if wait {
+            return Err(error.into());
+        }
+        warn!(run_id=self.run_id, node_name=%self.node_name, %error,
+            "evaluator performance report failed; the next report covers its interval");
+        Ok(())
     }
 
     fn reset_reporting(&mut self, task: Option<i64>, generation: i64) {
@@ -1021,10 +1220,14 @@ where
         self.submit_buffer.busy = self.busy.clone();
     }
 
+    /// Telemetry never holds up evaluation: unless `wait`, the report publishes
+    /// in the background while the next batch evaluates.
     async fn publish_performance(
         &mut self,
         completed_samples_total: i64,
+        wait: bool,
     ) -> Result<(), EvaluatorRunnerError> {
+        debug_assert!(self.pending_report.is_none());
         let task_id = self.report_task_id;
         let snapshot = EvaluatorPerformanceSnapshot {
             run_id: self.run_id,
@@ -1111,13 +1314,23 @@ where
             rss_bytes: current_rss_bytes(),
         };
 
-        self.store
-            .record_evaluator_performance_snapshot(&snapshot)
-            .await
-            .map_err(EvaluatorRunnerError::Store)?;
-
-        self.report_sequence += 1;
+        let sequence = self.report_sequence + 1;
         self.last_snapshot_at = Instant::now();
+        if wait {
+            self.store
+                .record_evaluator_performance_snapshot(&snapshot)
+                .await
+                .map_err(EvaluatorRunnerError::Store)?;
+            self.report_sequence = sequence;
+            return Ok(());
+        }
+        let store = self.store.clone();
+        self.pending_report = Some(PendingReport {
+            sequence,
+            handle: tokio::spawn(async move {
+                store.record_evaluator_performance_snapshot(&snapshot).await
+            }),
+        });
         Ok(())
     }
 

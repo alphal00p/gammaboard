@@ -12,6 +12,10 @@ use tracing::{debug, info, warn};
 #[derive(Debug, Clone)]
 pub struct TaskControlLoopConfig {
     pub tick_interval: Duration,
+    /// Every node runs this loop, but only the leader does work. The others only
+    /// check whether they have become leader, and a leader is replaced only once
+    /// its 10 s lease lapses, so they need not ask twice a second.
+    pub follower_interval: Duration,
     pub error_retry_interval: Duration,
 }
 
@@ -19,6 +23,7 @@ impl Default for TaskControlLoopConfig {
     fn default() -> Self {
         Self {
             tick_interval: Duration::from_millis(500),
+            follower_interval: Duration::from_secs(2),
             error_retry_interval: Duration::from_secs(2),
         }
     }
@@ -29,7 +34,13 @@ pub struct TaskControlLoop<S> {
     config: TaskControlLoopConfig,
     node_name: String,
     node_uuid: String,
+    /// The leader's next sweep for queues of failed tasks.
+    next_sweep: tokio::time::Instant,
 }
+
+/// Failing a task discards its queue right after committing; only a crash in
+/// between leaves rows behind, so an occasional sweep is enough.
+const FAILED_QUEUE_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 
 impl<S> TaskControlLoop<S> {
     pub fn new(
@@ -43,6 +54,7 @@ impl<S> TaskControlLoop<S> {
             config,
             node_name,
             node_uuid,
+            next_sweep: tokio::time::Instant::now(),
         }
     }
 }
@@ -60,13 +72,18 @@ where
         + Sync
         + 'static,
 {
-    pub async fn run(self, mut shutdown: watch::Receiver<bool>) {
+    pub async fn run(mut self, mut shutdown: watch::Receiver<bool>) {
         loop {
             if *shutdown.borrow() {
                 break;
             }
             let sleep_for = match self.tick().await {
-                Ok(()) => self.config.tick_interval,
+                Ok(true) => self.config.tick_interval,
+                // Jitter keeps followers from polling in step.
+                Ok(false) => self
+                    .config
+                    .follower_interval
+                    .mul_f64(rand::random_range(0.75..=1.25)),
                 Err(err) => {
                     warn!(error = %err, "task control loop tick failed");
                     self.config.error_retry_interval
@@ -84,19 +101,31 @@ where
         info!("task control loop stopped");
     }
 
-    async fn tick(&self) -> Result<(), StoreError> {
+    /// Whether this node leads. Followers poll less often.
+    async fn tick(&mut self) -> Result<bool, StoreError> {
         if !self.is_current_leader().await? {
-            return Ok(());
+            return Ok(false);
         }
         let Some(_guard) = self.store.try_lock_task_control().await? else {
-            return Ok(());
+            return Ok(true);
         };
         // A newly registered lower-name node may take over, but must wait for
         // the previous tick to finish before reading children or task outputs.
         if !self.is_current_leader().await? {
-            return Ok(());
+            return Ok(false);
         }
         self.store.maintain_campaign_controls().await?;
+        let now = tokio::time::Instant::now();
+        if now >= self.next_sweep {
+            self.next_sweep = now + FAILED_QUEUE_SWEEP_INTERVAL;
+            let discarded = self.store.discard_failed_task_queues().await?;
+            if discarded > 0 {
+                warn!(
+                    discarded,
+                    "discarded leftover queued batches of failed tasks"
+                );
+            }
+        }
         let mut first_error = None;
         for run_id in self.store.get_control_plane_run_ids().await? {
             if let Err(err) = self.reconcile_run(run_id).await {
@@ -110,7 +139,7 @@ where
         }
         match first_error {
             Some(err) => Err(err),
-            None => Ok(()),
+            None => Ok(true),
         }
     }
 

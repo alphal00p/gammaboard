@@ -369,3 +369,104 @@ async fn bounded_task_history_preserves_totals_windows_and_checkpoint_recovery()
         .await
         .unwrap();
 }
+
+/// Role totals are what the workers reported. Each report here straddles a bin
+/// edge, and apportioning it to bins in floating point need not re-sum exactly.
+#[tokio::test]
+#[ignore = "requires an isolated migrated PostgreSQL database"]
+async fn task_role_totals_equal_reported_counters_across_bin_edges() {
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&std::env::var("GAMMABOARD_TEST_DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    let store = PgStore::new(pool);
+    let name = format!("perf-exact-{}", uuid::Uuid::new_v4());
+    let run: i32 = sqlx::query_scalar(
+        "INSERT INTO runs(name,point_spec,integration_params) VALUES($1,'{}','{}') RETURNING id",
+    )
+    .bind(&name)
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    let spec:RunTaskSpec=serde_json::from_value(json!({"kind":"sample","stop_condition":{"max_samples":100},"evaluator":{"config":{"kind":"unit"}},"sampler":{"config":{"kind":"naive_monte_carlo"}}})).unwrap();
+    let task = store
+        .append_run_tasks(
+            run,
+            &[RunTaskInput {
+                name: Some("sample".into()),
+                task: spec,
+            }],
+        )
+        .await
+        .unwrap()[0]
+        .id;
+    let ms = |t: i64| chrono::DateTime::from_timestamp_millis(t).unwrap();
+    let start = 1_000_000;
+    // The evaluator downloads exactly the input bytes the sampler uploaded.
+    let mut reported = Vec::new();
+    for role in ["evaluator", "sampler_aggregator"] {
+        let worker = format!("{name}-{role}");
+        sqlx::query("INSERT INTO nodes(name,uuid,lease_expires_at,active_run_id,active_role) VALUES($1,$1,now()+interval '1 day',$2,$3)").bind(&worker).bind(run).bind(role).execute(store.pool()).await.unwrap();
+        let (mut samples, mut bytes) = (0u64, 0u64);
+        for i in 1..=40i64 {
+            samples += (i as u64 * 5) % 7 + 1;
+            bytes += 1000 + 37 * i as u64;
+            let mut categories = vec![json!({"sent":0,"received":0,"reads":0,"writes":0}); 5];
+            let direction = if role == "evaluator" {
+                "received"
+            } else {
+                "sent"
+            };
+            categories[crate::database_traffic::INPUTS][direction] = json!(bytes);
+            let metrics = json!({"epoch":"e","node_uuid":worker,"task_id":task.to_string(),
+                "report_sequence":i,"task_generation":0,"epoch_started_at":ms(start-700),
+                "progress_baseline":0,"samples_evaluated":samples,"completed_samples_total":samples,
+                "database_traffic":{"epoch":"m","started_at":ms(start-700),"categories":categories}});
+            let report = crate::core::WorkerPerformanceSnapshot {
+                run_id: run,
+                node_name: worker.clone(),
+                metrics,
+                rss_bytes: None,
+            };
+            // One 2 s bin edge per report interval, split unevenly.
+            let at = ms(start + 2000 * i + (i * 389) % 1999 + 1);
+            crate::stores::performance::record_at(store.pool(), role, &report, Some(at))
+                .await
+                .unwrap();
+        }
+        reported.push((samples, bytes));
+    }
+    let history = performance::load(
+        &store,
+        run,
+        &RangeQuery {
+            task_id: Some(task),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let [evaluator, sampler] = history
+        .view
+        .lifetime
+        .each_ref()
+        .map(|v| crate::performance::series::traffic(v));
+    let inputs = crate::database_traffic::INPUTS;
+    let (samples, bytes) = reported[0];
+    assert_eq!(reported[1], reported[0]);
+    assert_eq!([evaluator.samples, sampler.samples], [samples as f64; 2]);
+    assert_eq!(evaluator.categories[inputs][1], bytes as f64);
+    assert_eq!(sampler.categories[inputs][0], bytes as f64);
+    assert_eq!(history.view.selected, history.view.lifetime);
+    sqlx::query("DELETE FROM nodes WHERE name LIKE $1")
+        .bind(format!("{name}-%"))
+        .execute(store.pool())
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM runs WHERE id=$1")
+        .bind(run)
+        .execute(store.pool())
+        .await
+        .unwrap();
+}

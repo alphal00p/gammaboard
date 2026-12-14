@@ -74,6 +74,11 @@ def parser():
         help="amortization: vary CPU cost inversely with batch size to target constant batch time",
     )
     cli.add_argument(
+        "--allow-inadequate",
+        action="store_true",
+        help="amortization: record a window whose accepted and evaluated progress disagree instead of failing (smoke)",
+    )
+    cli.add_argument(
         "--io-threads",
         type=int,
         nargs="+",

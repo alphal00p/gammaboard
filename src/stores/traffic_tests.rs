@@ -94,8 +94,16 @@ async fn encoded_traffic_retries_caches_and_recovery_are_accounted() {
     // neither erase resource usage nor register an uncommitted definition cache hit.
     sqlx::query(&format!("CREATE FUNCTION traffic_fail_{task}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.batch_id={} THEN RAISE EXCEPTION 'traffic retry'; END IF; RETURN NEW; END $$",ids[0])).execute(&pool).await.unwrap();
     sqlx::query(&format!("CREATE TRIGGER traffic_fail_{task} BEFORE INSERT ON batch_results FOR EACH ROW EXECUTE FUNCTION traffic_fail_{task}()" )).execute(&pool).await.unwrap();
+    let first = SubmitAttempt {
+        task_id: Some(task),
+        retry: false,
+    };
+    let retry = SubmitAttempt {
+        task_id: Some(task),
+        retry: true,
+    };
     assert!(
-        e.submit_shared_batch_results(ids[0], &name, &claim_a, result.clone(), 1.)
+        e.submit_shared_batch_results(ids[0], &name, &claim_a, result.clone(), 1., first)
             .await
             .is_err()
     );
@@ -105,23 +113,33 @@ async fn encoded_traffic_retries_caches_and_recovery_are_accounted() {
     .execute(&pool)
     .await
     .unwrap();
-    e.submit_shared_batch_results(ids[0], &name, &claim_a, result.clone(), 1.)
+    // The retry finds the claim still open and sends the result again.
+    e.submit_shared_batch_results(ids[0], &name, &claim_a, result.clone(), 1., retry)
         .await
         .unwrap();
     let sent = em.snapshot(task);
     assert_eq!(sent.categories[RESULTS].sent, 2 * result_size);
     assert_eq!(sent.categories[DEFINITIONS].sent, 2 * definition_size);
-    assert_eq!(sent.categories[DEFINITIONS].writes, 2);
-    e.submit_shared_batch_results(ids[0], &name, &claim_a, result.clone(), 1.)
+    // One statement per attempt: the definition rides with the result.
+    assert_eq!(sent.categories[RESULTS].writes, 2);
+    assert_eq!(sent.categories[DEFINITIONS].writes, 0);
+    e.submit_shared_batch_results(ids[0], &name, &claim_a, result.clone(), 1., retry)
         .await
         .unwrap();
+    // An acknowledgement retry only reads, and keeps the first accepted result.
+    let retried = em.snapshot(task);
     assert_eq!(
-        em.snapshot(task).categories[RESULTS].sent,
+        retried.categories[RESULTS].sent,
         sent.categories[RESULTS].sent
-    ); // acknowledgement retry reads only
-    assert!(em.snapshot(task).categories[RESULTS].reads > sent.categories[RESULTS].reads);
+    );
+    assert_eq!(retried.categories[RESULTS].writes, 2);
+    assert!(retried.categories[RESULTS].reads > sent.categories[RESULTS].reads);
+    assert_eq!(
+        retried.categories[DEFINITIONS].sent,
+        sent.categories[DEFINITIONS].sent
+    );
     e.claim_batch(run, &name, &claim_b).await.unwrap().unwrap();
-    e.submit_shared_batch_results(ids[1], &name, &claim_b, result.clone(), 1.)
+    e.submit_shared_batch_results(ids[1], &name, &claim_b, result.clone(), 1., first)
         .await
         .unwrap();
     assert_eq!(

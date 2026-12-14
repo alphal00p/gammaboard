@@ -10,7 +10,7 @@ pub mod target;
 pub mod tasks;
 pub mod traits;
 
-pub use batch_ids::next_batch_ids;
+pub use batch_ids::{next_batch_ids, raise_batch_id_floor};
 pub use errors::{EngineError, EngineResultExt, StoreError, StoreResultExt};
 pub use models::{
     AggregationPublication, AssignmentTarget, BatchClaim, BatchFailOutcome, BatchQueueCounts,
@@ -21,8 +21,8 @@ pub use models::{
     QueueBlocker, RegisteredNode, ResultSourceRef, RollingMetricSnapshot, RunSampleProgress,
     RunStageSnapshot, RuntimeLogEvent, SamplerAggregatorPerformanceSnapshot,
     SamplerPerformanceMetrics, SamplerQueueRollingAverages, SamplerQueueRuntimeMetrics,
-    SamplerWorkRollingAverages, WorkerBusyMetrics, WorkerPerformanceSnapshot, WorkerReportContext,
-    WorkerRole,
+    SamplerWorkRollingAverages, SubmitAttempt, WorkHint, WorkerBusyMetrics,
+    WorkerPerformanceSnapshot, WorkerReportContext, WorkerRole,
 };
 pub use run_spec::{
     AccumulatorConfig, AccumulatorMomentConfig, BatchTransformConfig, CapabilityRequirements,

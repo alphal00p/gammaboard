@@ -22,7 +22,9 @@ impl From<StoreError> for ServiceError {
             StoreError::Internal(message)
             | StoreError::Database(message)
             | StoreError::RetryActivation(message)
-            | StoreError::Serialization(message) => Self::Internal(message),
+            | StoreError::RestartProcess(message)
+            | StoreError::Serialization(message)
+            | StoreError::InvalidResult(message) => Self::Internal(message),
             StoreError::RetryableTransaction { sqlstate, message } => Self::Internal(format!(
                 "database transaction aborted ({sqlstate}): {message}"
             )),

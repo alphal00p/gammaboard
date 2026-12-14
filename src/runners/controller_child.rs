@@ -176,7 +176,21 @@ fn controller_assignment_updates(
         let mut activated = BTreeSet::new();
         // Keep samplers on children that are still selected, even when
         // priority order changes or another child leaves the selected set.
-        for (&node_name, assignment) in &reusable_assignments {
+        // A restarted node keeps its placement while the slot may already be
+        // reassigned; of two claimants keep the one running it, so the idle
+        // one moves on instead of the live sampler handing over.
+        let running = nodes
+            .iter()
+            .filter(|node| {
+                node.current_assignment
+                    .is_some_and(|current| current.role == WorkerRole::SamplerAggregator)
+                    && node.current_assignment == node.desired_assignment
+            })
+            .map(|node| node.name.as_str())
+            .collect::<BTreeSet<_>>();
+        let mut kept = reusable_assignments.iter().collect::<Vec<_>>();
+        kept.sort_by_key(|(name, _)| !running.contains(**name));
+        for (&node_name, assignment) in kept {
             if assignment.role == WorkerRole::SamplerAggregator
                 && selected_set.contains(&assignment.run_id)
                 && (activated.insert(assignment.run_id)
@@ -622,6 +636,19 @@ mod tests {
                 .iter()
                 .all(|u| u.expected.unwrap().run_id == 2 && u.desired.unwrap().run_id == 4)
         );
+    }
+
+    #[test]
+    fn duplicate_sampler_claim_keeps_the_running_sampler() {
+        // "a" was reassigned to the child while "b" restarted with its
+        // retained placement and won the runtime slot.
+        let mut running = node("b", WorkerRole::SamplerAggregator, 2);
+        running.current_assignment = running.desired_assignment;
+        let nodes = vec![node("a", WorkerRole::SamplerAggregator, 2), running];
+        let updates = controller_assignment_updates(&nodes, plan(1, vec![2, 3], vec![2]));
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].node_uuid, "a");
+        assert_eq!(updates[0].desired.as_ref().unwrap().run_id, 1);
     }
 
     #[test]

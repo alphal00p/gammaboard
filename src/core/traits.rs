@@ -8,8 +8,8 @@ use super::models::{
     RegisteredNode, RunSampleProgress, RunStageSnapshot, RuntimeLogEvent,
     SamplerAggregatorPerformanceSnapshot,
 };
-use crate::core::EvaluationBatch;
 use crate::core::SamplerAggregatorCheckpoint;
+use crate::core::{EvaluationBatch, SubmitAttempt, WorkHint};
 use crate::core::{RunSpec, RunTask, RunTaskInput, SamplerQueueTuning};
 use crate::evaluation::BatchResult;
 use crate::stores::read_models::{
@@ -55,6 +55,16 @@ pub trait ControlPlaneStore: Send + Sync {
         &self,
         _node_uuid: &str,
         _activity: &JsonValue,
+    ) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    /// Charge this node's CPU time since its last accounting to its active task.
+    /// Lease renewal does not do this, so renewal never waits on task rows.
+    async fn account_node_cpu_time(
+        &self,
+        _node_name: &str,
+        _node_uuid: &str,
     ) -> Result<(), StoreError> {
         Ok(())
     }
@@ -150,7 +160,13 @@ pub trait ControlPlaneStore: Send + Sync {
     async fn request_node_shutdown(&self, node_name: &str) -> Result<u64, StoreError>;
     async fn request_all_nodes_shutdown(&self) -> Result<u64, StoreError>;
     async fn request_idle_nodes_shutdown(&self) -> Result<u64, StoreError>;
-    async fn node_shutdown_requested(&self, node_uuid: &str) -> Result<bool, StoreError>;
+    /// The node's control poll: whether this registration was asked to shut down,
+    /// and the node's desired assignment, in one read.
+    async fn node_control_state(
+        &self,
+        node_name: &str,
+        node_uuid: &str,
+    ) -> Result<(bool, Option<AssignmentTarget>), StoreError>;
     async fn expire_node_lease(&self, node_uuid: &str) -> Result<(), StoreError>;
 
     async fn create_run(
@@ -188,13 +204,13 @@ pub trait WorkQueueStore: Send + Sync {
     }
 
     /// Signal that a refill is available. This is a hint; claims stay authoritative.
-    async fn notify_work_available(&self, _run_id: i32) -> Result<(), StoreError> {
+    async fn notify_work_available(&self, _run_id: i32, _hint: WorkHint) -> Result<(), StoreError> {
         Ok(())
     }
 
     /// Wait for a hint, not a claim. Callers must bound the wait and recheck the
     /// durable queue; stores without notifications use that bounded retry.
-    async fn wait_for_work(&self, _run_id: i32) -> Result<(), StoreError> {
+    async fn wait_for_work(&self, _run_id: i32) -> Result<WorkHint, StoreError> {
         std::future::pending().await
     }
 
@@ -239,6 +255,7 @@ pub trait WorkQueueStore: Send + Sync {
         run_id: i32,
         node_uuid: &str,
         tracked_tokens: &[String],
+        max_batch_reclaims: i32,
     ) -> Result<u64, StoreError>;
     async fn submit_batch_results(
         &self,
@@ -256,6 +273,7 @@ pub trait WorkQueueStore: Send + Sync {
         claim_token: &str,
         result: std::sync::Arc<BatchResult>,
         eval_time_ms: f64,
+        _attempt: SubmitAttempt,
     ) -> Result<(), StoreError> {
         self.submit_batch_results(batch_id, node_uuid, claim_token, &result, eval_time_ms)
             .await
@@ -318,7 +336,31 @@ pub trait WorkQueueStore: Send + Sync {
         up_to_batch_id: i64,
         limit: usize,
     ) -> Result<u64, StoreError>;
-    async fn reclaim_abandoned_batches(&self, run_id: i32) -> Result<u64, StoreError>;
+    /// Requeue claims of evaluators that stopped renewing their lease. A batch
+    /// whose claim was lost `max_batch_reclaims` times fails, and so does its task.
+    async fn reclaim_abandoned_batches(
+        &self,
+        run_id: i32,
+        max_batch_reclaims: i32,
+    ) -> Result<u64, StoreError>;
+    /// Return view batches to the shared section when their evaluator left or
+    /// has not claimed them within `max_age`. Returns how many moved.
+    async fn release_stale_views(
+        &self,
+        _run_id: i32,
+        _max_age: std::time::Duration,
+    ) -> Result<u64, StoreError> {
+        Ok(0)
+    }
+    /// The run's sampler waits for results: announce them for `window`.
+    /// Stores that always announce results need not record anything.
+    async fn await_results(
+        &self,
+        _run_id: i32,
+        _window: std::time::Duration,
+    ) -> Result<(), StoreError> {
+        Ok(())
+    }
 }
 
 /// Persists active-stage accumulator state and task-local persisted snapshots.
@@ -430,6 +472,11 @@ pub trait RunTaskStore: Send + Sync {
 
     async fn maintain_campaign_controls(&self) -> Result<(), StoreError> {
         Ok(())
+    }
+    /// Delete queued batches of failed tasks. Failing a task discards its queue
+    /// right after committing; this sweep covers a crash in between.
+    async fn discard_failed_task_queues(&self) -> Result<u64, StoreError> {
+        Ok(0)
     }
     async fn run_drain_requested(&self, _run: i32) -> Result<bool, StoreError> {
         Ok(false)

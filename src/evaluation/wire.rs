@@ -155,6 +155,30 @@ impl Decoder {
             Self::default()
         }
     }
+    /// Pins the stream to one sparse definition: the descriptor's, else the first
+    /// one received. Binary schemas and JSON contributions must both match it.
+    #[cfg(feature = "symbolica")]
+    fn pin_definition(
+        &mut self,
+        received: Option<&super::observables::ObservableBundleDefinition>,
+    ) -> Result<(), EngineError> {
+        if let Some(declared) = self.declared_schema.take() {
+            self.definition = Some(
+                serde_json::from_value(declared)
+                    .map_err(|e| fail(format!("invalid descriptor observable schema: {e}")))?,
+            );
+        }
+        match (&self.definition, received) {
+            (Some(pinned), Some(received)) if pinned != received => Err(fail(
+                "observable definition differs from the descriptor or an earlier response",
+            )),
+            (None, received) => {
+                self.definition = received.cloned();
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
     pub fn decode(
         &mut self,
         response: EvaluationResponse,
@@ -175,6 +199,10 @@ impl Decoder {
             }
             for sample in samples {
                 validate_received(request, &sample)?;
+                #[cfg(feature = "symbolica")]
+                if let Some(contribution) = &sample.observable_sample {
+                    self.pin_definition(Some(&contribution.definition))?;
+                }
                 emit(sample)?;
             }
             return Ok(());
@@ -184,39 +212,13 @@ impl Decoder {
         }
         #[cfg(feature = "symbolica")]
         if request.observables || response.observable_schema.is_some() {
-            if let (Some(declared), Some(actual)) =
-                (&self.declared_schema, &response.observable_schema)
-                && declared != actual
-                && serde_json::from_value::<super::observables::ObservableBundleDefinition>(
-                    declared.clone(),
-                )
-                .ok()
-                .zip(
-                    serde_json::from_value::<super::observables::ObservableBundleDefinition>(
-                        actual.clone(),
-                    )
-                    .ok(),
-                )
-                .is_none_or(|(a, b)| a != b)
-            {
-                return Err(fail("observable schema differs from descriptor"));
-            }
-            let schema = response
+            // Only sparse producers share a definition. Snapshot frames are self-contained.
+            let received = response
                 .observable_schema
-                .or_else(|| self.declared_schema.clone());
-            if let Some(schema) = schema {
-                // Only sparse producers share a definition. Snapshot frames are self-contained.
-                let definition = serde_json::from_value(schema).map_err(|e| fail(e.to_string()))?;
-                if self
-                    .definition
-                    .as_ref()
-                    .is_some_and(|old| old != &definition)
-                {
-                    return Err(fail("observable definition changed"));
-                }
-                self.definition = Some(definition);
-            }
-            self.declared_schema = None;
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|e| fail(e.to_string()))?;
+            self.pin_definition(received.as_ref())?;
         }
         #[cfg(not(feature = "symbolica"))]
         if response.observable_schema.is_some() || request.observables {
@@ -514,5 +516,49 @@ mod schema_tests {
                 )
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn json_contributions_must_match_the_declared_definition() {
+        use super::super::observables::*;
+        let declared = ObservableBundleDefinition::default();
+        let other = ObservableBundleDefinition::new(&serde_json::from_value(serde_json::json!({"quantities":{"x":{"type":"particle","pdgs":[1],"quantity":"Px"}},"observables":{"h":{"quantity":"x","x_min":0.,"x_max":1.,"n_bins":1}}})).unwrap()).unwrap();
+        let request = EvaluationRequest {
+            observables: true,
+            ..EvaluationRequest::values(vec!["real".into()])
+        };
+        let response = |definition: &ObservableBundleDefinition| {
+            let mut sample = SampleOutput::values(vec![2.]);
+            sample.observable_sample = Some(SampleContribution {
+                definition: definition.clone(),
+                sample: definition
+                    .worker()
+                    .prepare_sample(&Vec::<Vec<Event<f64>>>::new(), &1.0)
+                    .unwrap(),
+            });
+            EvaluationResponse {
+                samples: Some(vec![sample]),
+                ..Default::default()
+            }
+        };
+        let decode = |decoder: &mut Decoder, definition| {
+            decoder.decode(response(definition), &[], 1, &request, &mut |_| Ok(()))
+        };
+        let schema = serde_json::to_value(&declared).unwrap();
+        let mut decoder = Decoder::with_schema(Some(schema));
+        decode(&mut decoder, &declared).unwrap();
+        let error = decode(&mut decoder, &other).unwrap_err().to_string();
+        assert!(error.contains("differs from the descriptor"), "{error}");
+        assert!(
+            decode(
+                &mut Decoder::with_schema(Some(serde_json::to_value(&declared).unwrap())),
+                &other
+            )
+            .is_err()
+        );
+        // Without a descriptor schema, the first response pins the stream.
+        let mut decoder = Decoder::default();
+        decode(&mut decoder, &other).unwrap();
+        assert!(decode(&mut decoder, &declared).is_err());
     }
 }

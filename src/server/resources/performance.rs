@@ -177,7 +177,25 @@ async fn view(
     selection: [i64; 2],
     bounds: [i64; 2],
 ) -> Result<View, sqlx::Error> {
-    let lifetime = sums(tx, owner, "bins", None).await?;
+    let lifetime = match owner {
+        // Bins apportion each report across bin edges in floating point, so
+        // re-summing them need not return integer counters (samples, payload
+        // bytes) exactly. Worker accumulators add every accepted report whole.
+        Owner::Task(task) => {
+            let rows: Vec<(String, Vec<f64>)> = sqlx::query_as(
+                "SELECT role,perf_sum(total) FROM task_performance_workers WHERE task_id=$1 GROUP BY role",
+            )
+            .bind(task)
+            .fetch_all(&mut **tx)
+            .await?;
+            let mut out: [Vec<f64>; 2] = Default::default();
+            for (name, v) in rows {
+                out[role(&name)] = v;
+            }
+            out
+        }
+        Owner::Campaign(_) => sums(tx, owner, "bins", None).await?,
+    };
     let selected = if selection == bounds {
         lifetime.clone()
     } else {

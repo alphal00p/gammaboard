@@ -7,21 +7,18 @@ use crate::test_support::RecordingStore;
 #[tokio::test(start_paused = true)]
 async fn committed_round_wakes_early_without_unbounded_broadcasts_or_waits() {
     let store = RecordingStore::default();
-    let ready = Arc::new(Notify::new());
-    let committed = Arc::new(AtomicUsize::new(0));
-    let target = Arc::new(AtomicUsize::new(8));
-    let notifier = tokio::spawn(notify_committed_work(
-        store.clone(),
-        1,
-        ready.clone(),
-        committed.clone(),
-        target.clone(),
-    ));
-    let commit = |count| {
-        committed.fetch_add(count, Ordering::Release);
-        ready.notify_one();
+    let state = Arc::new(WorkHintState::default());
+    let (ready, target, evaluators) = (&state.ready, &state.target, &state.evaluators);
+    target.store(8, Ordering::Relaxed);
+    let notifier = tokio::spawn(notify_committed_work(store.clone(), 1, state.clone()));
+    let commit_views = |count, views: &[&str]| {
+        state.record(
+            count,
+            &mut views.iter().map(|view| view.to_string()).collect(),
+        )
     };
-    let hints = || *store.work_notifications.lock().unwrap();
+    let commit = |count| commit_views(count, &[]);
+    let hints = || store.work_hints.lock().unwrap().len();
     commit(4);
     tokio::task::yield_now().await;
     assert_eq!(hints(), 0, "wait for the rest of the initial worker round");
@@ -61,7 +58,92 @@ async fn committed_round_wakes_early_without_unbounded_broadcasts_or_waits() {
         4,
         "single-packet work wakes immediately after idle"
     );
+    // Until the evaluator count is known, every hint wakes everyone. Then a
+    // small refill asks only about twice its batches, plus a floor, to claim.
+    assert!(
+        store
+            .work_hints
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|hint| *hint == crate::core::WorkHint::ALL)
+    );
+    evaluators.store(128, Ordering::Relaxed);
+    tokio::time::advance(Duration::from_millis(2)).await;
+    commit(1);
+    tokio::task::yield_now().await;
+    assert_eq!(hints(), 5);
+    let last_hint = || store.work_hints.lock().unwrap().last().unwrap().clone();
+    let hint = last_hint();
+    assert_eq!(hint, crate::core::WorkHint::for_refill(1, 128, Vec::new()));
+    assert!((hint.claim_share - 10.0 / 128.0).abs() < 1e-12);
+    // Batches in views name their evaluators; only the rest are shared.
+    tokio::time::advance(Duration::from_millis(2)).await;
+    commit_views(3, &["b", "a", "b"]);
+    tokio::task::yield_now().await;
+    assert_eq!(hints(), 6);
+    let hint = last_hint();
+    assert_eq!(hint.views, ["a", "b"], "a view named once per hint");
+    assert_eq!(hint.claim_share, 0.0, "no shared batch, no extra claimers");
+    tokio::time::advance(Duration::from_millis(2)).await;
+    commit_views(3, &["c"]);
+    tokio::task::yield_now().await;
+    let hint = last_hint();
+    assert_eq!(hint.views, ["c"]);
+    assert!((hint.claim_share - 12.0 / 128.0).abs() < 1e-12);
     notifier.abort();
+}
+
+#[test]
+fn work_hint_shares_round_trip_and_default_to_everyone() {
+    use crate::core::WorkHint;
+    assert_eq!(WorkHint::for_refill(4, 12, Vec::new()), WorkHint::ALL);
+    assert_eq!(WorkHint::for_refill(64, 128, Vec::new()), WorkHint::ALL);
+    let share = WorkHint::for_refill(2, 128, Vec::new());
+    assert!((share.claim_share - 12.0 / 128.0).abs() < 1e-12);
+    let [payload] = share.payloads().try_into().unwrap();
+    let parsed = WorkHint::from_payload(&payload);
+    assert!((parsed.claim_share - share.claim_share).abs() < 1e-6);
+    assert!(parsed.views.is_empty());
+    assert_eq!(WorkHint::ALL.payloads(), [""]);
+    // The empty payload is a full share; malformed hints wake everyone too.
+    for payload in [
+        "",
+        "claim=",
+        "claim=nan",
+        "claim=0",
+        "claim=-1",
+        "claim=1.5",
+        "claim=0.5;views=",
+        "claim=0.5;other=x",
+        "claim=0.5;views=a;views=b",
+        "other",
+    ] {
+        assert_eq!(WorkHint::from_payload(payload), WorkHint::ALL, "{payload}");
+    }
+    assert!(WorkHint::ALL.should_claim("anyone"));
+
+    // Named views always claim; with nothing shared, nobody else does.
+    let named = WorkHint::for_refill(0, 128, vec!["a".into(), "b".into()]);
+    let [payload] = named.payloads().try_into().unwrap();
+    assert_eq!(payload, "claim=0.000000;views=a,b");
+    let parsed = WorkHint::from_payload(&payload);
+    assert_eq!(parsed, named);
+    assert!(parsed.should_claim("a") && parsed.should_claim("b"));
+    assert!((0..100).all(|_| !parsed.should_claim("c")));
+
+    // Long view lists are split below PostgreSQL's 8000-byte payload limit,
+    // and only the first part carries the shared claim share.
+    let views: Vec<String> = (0..400).map(|i| format!("{i:036}")).collect();
+    let many = WorkHint::for_refill(3, 1000, views.clone());
+    let payloads = many.payloads();
+    assert_eq!(payloads.len(), 3);
+    assert!(payloads.iter().all(|payload| payload.len() < 8000));
+    let parts: Vec<_> = payloads.iter().map(|p| WorkHint::from_payload(p)).collect();
+    assert!((parts[0].claim_share - many.claim_share).abs() < 1e-6);
+    assert!(parts[1..].iter().all(|part| part.claim_share == 0.0));
+    let rejoined: Vec<String> = parts.into_iter().flat_map(|part| part.views).collect();
+    assert_eq!(rejoined, views);
 }
 
 fn latent_batch_with_weight(weight: f64) -> EvaluationBatch {
@@ -99,6 +181,7 @@ fn recording_queue(store: RecordingStore) -> SamplerQueue<RecordingStore> {
             max_concurrent_insert_tasks: 2,
             completed_batch_fetch_limit: 16,
             max_batch_retries: 3,
+            max_batch_reclaims: 10,
         },
         SamplerQueueCheckpoint {
             batch_size_current: 128,
@@ -109,12 +192,52 @@ fn recording_queue(store: RecordingStore) -> SamplerQueue<RecordingStore> {
 }
 
 #[tokio::test]
+async fn result_waits_are_requested_only_while_batches_are_out_and_renewed_near_expiry() {
+    let store = RecordingStore::default();
+    let mut queue = recording_queue(store.clone());
+    let requests = || store.result_waits.lock().unwrap().len();
+    async fn settle(queue: &mut SamplerQueue<RecordingStore>) {
+        if let Some(task) = queue.result_wait_task.take() {
+            task.await.unwrap();
+        }
+    }
+    // Nothing produced yet, so nothing to wait for.
+    queue.waiting_for_results();
+    settle(&mut queue).await;
+    assert_eq!(requests(), 0);
+
+    queue.checkpoint.last_produced_batch_id = Some(10);
+    let revision = queue.result_revision.load(Ordering::Relaxed);
+    queue.waiting_for_results();
+    settle(&mut queue).await;
+    assert_eq!(requests(), 1);
+    // Results committed before the request took effect were not announced.
+    assert!(queue.result_revision.load(Ordering::Relaxed) > revision);
+
+    // A waiting sampler renews only when the window is nearly over.
+    queue.waiting_for_results();
+    settle(&mut queue).await;
+    assert_eq!(requests(), 1);
+    queue.result_wait_until = Some(Instant::now() + Duration::from_millis(50));
+    queue.waiting_for_results();
+    settle(&mut queue).await;
+    assert_eq!(requests(), 2);
+
+    // Once every produced batch was taken, it stops asking.
+    queue.fetch_cursor = Some(10);
+    queue.result_wait_until = None;
+    queue.waiting_for_results();
+    settle(&mut queue).await;
+    assert_eq!(requests(), 2);
+}
+
+#[tokio::test]
 async fn committed_work_target_covers_prefetch_but_not_more_than_the_queued_work() {
     for (packets, expected) in [(1, 1), (8, 8), (100, 16)] {
         let mut queue = recording_queue(RecordingStore::default());
         queue.cached_active_evaluator_count = Some(8);
         queue.ingest(vec![latent_batch_with_weight(1.0); packets], false);
-        assert_eq!(queue.work_hint_target.load(Ordering::Relaxed), expected);
+        assert_eq!(queue.work_hint.target.load(Ordering::Relaxed), expected);
         queue.flush().await.unwrap();
     }
 }
@@ -413,7 +536,7 @@ async fn concurrent_insert_tasks_keep_batch_ids_in_production_order() {
         "second insert commits first"
     );
     tokio::time::timeout(Duration::from_secs(2), async {
-        while *store.work_notifications.lock().unwrap() == 0 {
+        while store.work_hints.lock().unwrap().is_empty() {
             tokio::task::yield_now().await;
         }
     })
@@ -422,15 +545,15 @@ async fn concurrent_insert_tasks_keep_batch_ids_in_production_order() {
     commit_first.notify_one();
     queue.flush().await.expect("queue flush");
     tokio::time::timeout(Duration::from_secs(2), async {
-        while *store.work_notifications.lock().unwrap() < 2 {
+        while store.work_hints.lock().unwrap().len() < 2 {
             tokio::task::yield_now().await;
         }
     })
     .await
     .unwrap();
-    let notifications = *store.work_notifications.lock().unwrap();
+    let notifications = store.work_hints.lock().unwrap().len();
     queue.flush().await.unwrap();
-    assert_eq!(*store.work_notifications.lock().unwrap(), notifications);
+    assert_eq!(store.work_hints.lock().unwrap().len(), notifications);
 
     let recorded = store.recorded_inserts();
     assert_eq!(recorded.len(), 2);
