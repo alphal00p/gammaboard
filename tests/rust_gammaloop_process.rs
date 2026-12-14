@@ -413,7 +413,7 @@ mod group_mean {
     use gammaboard::{
         AccumulatorConfig, Batch, BatchResult, Domain, EvalBatchOptions, EvaluationRequest,
         Evaluator, EvaluatorBatch, EvaluatorConfig, ObservableTrainingProjection, Point,
-        SampleOutput, evaluate_requested,
+        SampleOutput, TrainingProjection, evaluate_requested,
     };
     use serde_json::json;
     use std::collections::BTreeMap;
@@ -925,10 +925,12 @@ mod group_mean {
                 .expect("native histograms")
                 .snapshot_bundle()?;
             let a = stats.histograms["graph_re"].bins[0].sum_weights;
-            let b = stats.histograms["integral_re"].bins[0].sum_weights;
+            // The fixture has one graph, so graph_re and integral_re carry
+            // identical fills. The imaginary histogram makes a swapped lookup visible.
+            let b = stats.histograms["integral_im"].bins[0].sum_weights;
             ensure!(
-                a != 0.0 && b != 0.0,
-                "nonzero fills are needed in both histograms"
+                a != 0.0 && b != 0.0 && a != b,
+                "distinct nonzero fills are needed in both histograms"
             );
             expected.push((a + coefficient * b, a.abs() + (coefficient * b).abs()));
             let xs = coordinates
@@ -942,7 +944,7 @@ mod group_mean {
         args["observable_components"] = json!({
             "contrast": {
                 "observable": "graph_re",
-                "bins": [[0, 1.0], [{"observable":"integral_re", "bin":0},coefficient]]
+                "bins": [[0, 1.0], [{"observable":"integral_im", "bin":0},coefficient]]
             }
         });
         args["training_projection"] = json!({"component":"contrast"});
@@ -957,7 +959,14 @@ mod group_mean {
                 params: GroupMeanParams::new(NonZeroUsize::new(VIEWS).unwrap(), child)?,
             }
             .build()?;
-            for mode in [AccumulatorConfig::scalar(), AccumulatorConfig::Gammaloop] {
+            for mode in [
+                AccumulatorConfig::scalar(),
+                AccumulatorConfig::vector(
+                    vec!["contrast".into()],
+                    TrainingProjection::component("contrast"),
+                ),
+                AccumulatorConfig::Gammaloop,
+            ] {
                 let result = evaluator.eval_batch(
                     &packed,
                     &mode,
