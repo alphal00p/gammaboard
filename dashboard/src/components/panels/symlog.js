@@ -28,6 +28,8 @@ export const symlog = (value, linthresh) => {
   return x < 0 ? -magnitude : magnitude;
 };
 
+const MAX_LOG10 = Math.log10(Number.MAX_VALUE);
+
 /** Inverse of `symlog`, using a logarithmic fallback when `expm1` overflows. */
 export const symexp = (scaled, linthresh) => {
   const y = numeric(scaled);
@@ -36,7 +38,11 @@ export const symexp = (scaled, linthresh) => {
   let magnitude = linthresh * Math.expm1(absY * Math.LN10);
   if (!Number.isFinite(magnitude)) {
     const log10Mag = Math.log10(linthresh) + absY;
-    magnitude = log10Mag <= 308.25 ? Math.pow(10, log10Mag) : Infinity;
+    if (log10Mag <= MAX_LOG10 + 1e-12) {
+      magnitude = Math.min(Number.MAX_VALUE, Math.pow(10, Math.min(log10Mag, MAX_LOG10)));
+    } else {
+      magnitude = Infinity;
+    }
   }
   return y < 0 ? -magnitude : magnitude;
 };

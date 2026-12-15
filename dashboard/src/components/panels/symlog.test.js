@@ -52,6 +52,12 @@ describe("symlog", () => {
     expect(Math.abs(Math.log10(huge) - 300)).toBeLessThan(1e-10);
     const negHuge = symexp(symlog(-1e300, 1e-300), 1e-300);
     expect(Number.isFinite(negHuge) && negHuge < 0).toBe(true);
+    for (const extreme of [1.79e308, -1.79e308, Number.MAX_VALUE, -Number.MAX_VALUE]) {
+      const roundTripped = symexp(symlog(extreme, 1e-300), 1e-300);
+      expect(Number.isFinite(roundTripped)).toBe(true);
+      expect(Math.sign(roundTripped)).toBe(Math.sign(extreme));
+      expect(Math.abs(Math.log10(Math.abs(roundTripped)) - Math.log10(Math.abs(extreme)))).toBeLessThan(1e-10);
+    }
   });
 });
 
