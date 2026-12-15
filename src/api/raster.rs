@@ -6,9 +6,7 @@
 use crate::{
     PgStore,
     api::ApiError,
-    core::{
-        AggregationStore, Linspace, RunReadStore, RunTask, RunTaskSpec, RunTaskState, RunTaskStore,
-    },
+    core::{Linspace, RunReadStore, RunTask, RunTaskSpec, RunTaskState, RunTaskStore},
     evaluation::{AccumulatorState, FullVectorAccumulatorState},
     sampling::sampler_aggregator::canonical_raster_values,
 };
@@ -68,18 +66,22 @@ pub struct RasterExport {
     pub values: BTreeMap<String, Vec<Option<f64>>>,
 }
 
+/// Upper bound on total exported numeric entries (`points * (components + optional coords)`)
+/// to prevent unbounded memory allocation on malformed or oversized raster exports.
+const MAX_RASTER_EXPORT_ENTRIES: usize = 25_000_000;
+
 impl RasterExport {
     /// Orders `rows` of a raster `task`, or an empty grid before its first result.
     /// Point coordinates repeat what the axes define, so large planes may omit them.
     ///
     /// # Errors
-    /// Rejects tasks without raw raster output and rows that do not fit the task.
+    /// Rejects tasks without raw raster output, oversized exports, and rows that do not fit the task.
     pub fn new(
         task: &RunTask,
         rows: Option<&FullVectorAccumulatorState>,
         with_coordinates: bool,
     ) -> Result<Self, ApiError> {
-        let (accumulator, offset, discrete, axes, coordinates) = match &task.task {
+        let (accumulator, offset, discrete, shape): (_, _, _, Vec<usize>) = match &task.task {
             RunTaskSpec::PlotLine {
                 geometry,
                 accumulator,
@@ -88,16 +90,7 @@ impl RasterExport {
                 accumulator,
                 &geometry.offset,
                 &geometry.discrete,
-                vec![RasterAxis::new(
-                    "t",
-                    &geometry.direction,
-                    &geometry.linspace,
-                )],
-                with_coordinates.then(|| {
-                    (0..geometry.nr_points())
-                        .map(|i| geometry.point_at(i))
-                        .collect()
-                }),
+                vec![geometry.linspace.count],
             ),
             RunTaskSpec::Image {
                 geometry,
@@ -107,15 +100,7 @@ impl RasterExport {
                 accumulator,
                 &geometry.offset,
                 &geometry.discrete,
-                vec![
-                    RasterAxis::new("s", &geometry.v_vector, &geometry.v_linspace),
-                    RasterAxis::new("t", &geometry.u_vector, &geometry.u_linspace),
-                ],
-                with_coordinates.then(|| {
-                    (0..geometry.nr_points())
-                        .map(|i| geometry.point_at(i))
-                        .collect()
-                }),
+                vec![geometry.v_linspace.count, geometry.u_linspace.count],
             ),
             other => {
                 return Err(ApiError::BadRequest(format!(
@@ -126,12 +111,53 @@ impl RasterExport {
             }
         };
         let components = accumulator.components();
-        let shape = axes
-            .iter()
-            .map(|axis| axis.values.len())
-            .collect::<Vec<_>>();
-        let total = shape.iter().product::<usize>();
         let width = components.len();
+        let total = shape
+            .iter()
+            .try_fold(1usize, |acc, &dim| acc.checked_mul(dim))
+            .ok_or_else(|| {
+                ApiError::BadRequest(format!(
+                    "raster dimensions {:?} for task '{}' overflow point count",
+                    shape, task.name
+                ))
+            })?;
+        let per_point_entries =
+            width.saturating_add(if with_coordinates { offset.len() } else { 0 });
+        let total_entries = total.checked_mul(per_point_entries);
+        if total_entries.is_none_or(|entries| entries > MAX_RASTER_EXPORT_ENTRIES) {
+            return Err(ApiError::BadRequest(format!(
+                "raster export for task '{}' ({total} points, {width} components{}) exceeds the {MAX_RASTER_EXPORT_ENTRIES}-entry limit{}",
+                task.name,
+                if with_coordinates {
+                    format!(", {} coordinates/point", offset.len())
+                } else {
+                    String::new()
+                },
+                if with_coordinates {
+                    "; retry with --omit-coordinates"
+                } else {
+                    ""
+                }
+            )));
+        }
+        let (axes, coordinates) = match &task.task {
+            RunTaskSpec::PlotLine { geometry, .. } => (
+                vec![RasterAxis::new(
+                    "t",
+                    &geometry.direction,
+                    &geometry.linspace,
+                )],
+                with_coordinates.then(|| (0..total).map(|i| geometry.point_at(i)).collect()),
+            ),
+            RunTaskSpec::Image { geometry, .. } => (
+                vec![
+                    RasterAxis::new("s", &geometry.v_vector, &geometry.v_linspace),
+                    RasterAxis::new("t", &geometry.u_vector, &geometry.u_linspace),
+                ],
+                with_coordinates.then(|| (0..total).map(|i| geometry.point_at(i)).collect()),
+            ),
+            _ => unreachable!("checked above"),
+        };
         let flat = rows.map_or(&[][..], |rows| &rows.values_row_major);
         let evaluated = flat.len() / width;
         if rows.is_some_and(|rows| rows.components != components)
@@ -214,7 +240,9 @@ pub async fn raster_export(
             candidates.push(stage.observable_state);
         }
         if task.state == RunTaskState::Active
-            && let Some(current) = store.load_current_accumulator(run_id).await?
+            && let Some(current) = store
+                .load_current_accumulator_for_task(run_id, task_id)
+                .await?
         {
             candidates.push(decode(&current)?);
         }
@@ -445,6 +473,27 @@ pub(crate) mod tests {
             },
         ] {
             assert!(RasterExport::new(&line, Some(&rows), true).is_err());
+        }
+    }
+
+    #[test]
+    fn oversized_raster_export_is_rejected_before_allocation() {
+        let huge = task(
+            r#"
+kind = "image"
+accumulator = { components = ["real", "imag"] }
+[geometry]
+offset = [0.0, 0.0]
+u_vector = [1.0, 0.0]
+v_vector = [0.0, 1.0]
+u_linspace = { start = 0.0, stop = 1.0, count = 100000 }
+v_linspace = { start = 0.0, stop = 1.0, count = 100000 }
+"#,
+            RunTaskState::Pending,
+        );
+        for with_coordinates in [true, false] {
+            let err = RasterExport::new(&huge, None, with_coordinates).unwrap_err();
+            assert!(matches!(err, ApiError::BadRequest(_)), "{err}");
         }
     }
 }

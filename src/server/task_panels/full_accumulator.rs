@@ -395,11 +395,28 @@ fn point((x, y): (f64, f64)) -> PlotPoint {
 }
 
 fn reordered_line_scalar_points(xs: &[f64], values: &[f64]) -> Vec<PlotPoint> {
-    xs.iter()
+    let mut points = Vec::new();
+    let mut after_gap = false;
+    for (x, value) in xs
+        .iter()
         .copied()
         .zip(canonical_raster_values(values.iter().copied(), xs.len()))
-        .filter_map(|(x, value)| Some(point((x, value?))))
-        .collect()
+    {
+        match value {
+            Some(y) if y.is_finite() => {
+                let mut pt = point((x, y));
+                if after_gap && !points.is_empty() {
+                    pt.break_before = Some(true);
+                }
+                points.push(pt);
+                after_gap = false;
+            }
+            _ => {
+                after_gap = true;
+            }
+        }
+    }
+    points
 }
 
 fn reorder_scalar_values(values: &[f64], total: usize) -> Vec<f64> {
@@ -458,5 +475,20 @@ mod tests {
             LineDisplayMode::Auto,
             &PlotAccumulatorKind::Components(components)
         ));
+    }
+
+    #[test]
+    fn missing_line_samples_insert_segment_break() {
+        let xs = [0.0, 1.0, 2.0, 3.0, 4.0];
+        // Partial prefix of 3 samples leaves gaps in canonical grid order.
+        let points = reordered_line_scalar_points(&xs, &[10.0, 20.0, 30.0]);
+        assert_eq!(points.len(), 3);
+        assert!(
+            points
+                .iter()
+                .skip(1)
+                .any(|pt| pt.break_before == Some(true))
+        );
+        assert_eq!(points[0].break_before, None);
     }
 }

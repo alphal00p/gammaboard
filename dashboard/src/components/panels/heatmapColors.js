@@ -50,14 +50,20 @@ const branchColor = ([near, middle, far], t) =>
   t <= 0.5 ? mixRgb(near, middle, t * 2) : mixRgb(middle, far, (t - 0.5) * 2);
 
 /** Blue below zero, red above, darker with size up to `limit`; only zero itself is neutral. */
-export const signedColorForValue = (scaled, limit) => {
+export const signedColorForValue = (scaled, limit, rawValue = null) => {
   if (!Number.isFinite(scaled)) return invalidRgb;
-  if (scaled === 0) return zeroRgb;
+  if (scaled === 0) {
+    if (rawValue !== null && rawValue !== undefined && Number.isFinite(rawValue) && rawValue !== 0) {
+      return rawValue < 0 ? negativeRgb[0] : positiveRgb[0];
+    }
+    return zeroRgb;
+  }
   return branchColor(scaled < 0 ? negativeRgb : positiveRgb, limit > 0 ? Math.abs(scaled) / limit : 1);
 };
 
 /** The legend of `signedColorForValue` from `low` to `high`, which include zero. */
 export const signedLegendGradient = (low, high, limit) => {
+  if (low === high || limit === 0) return zeroHex;
   const percent = (scaled) => `${(100 * (scaled - low)) / (high - low)}%`;
   const stops = [];
   const add = (scaled) => stops.push(`rgb(${signedColorForValue(scaled, limit).join(",")}) ${percent(scaled)}`);
@@ -83,6 +89,5 @@ export const buildSignedHeatmapScale = (scaledValues, invalidIndices = null) => 
     low = Math.min(low, value);
     high = Math.max(high, value);
   });
-  if (low === high) high = 1;
   return { low, high, limit: Math.max(-low, high) };
 };

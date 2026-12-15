@@ -1027,11 +1027,23 @@ impl TaskPreflightContext {
         if let Some(effective_evaluator) = effective_evaluator.as_ref() {
             self.validate_evaluator_domain(effective_evaluator)?;
         }
-        // These rasters feed the evaluator directly, so a slice that does not fit
-        // its domain is already known to fail in the sampler.
+        // These rasters feed the evaluator directly, so a slice that does not select
+        // a concrete leaf of its domain is already known to fail in the sampler.
         match &task.task {
-            RunTaskSpec::Image { geometry, .. } => geometry.validate_domain(&self.run_domain),
-            RunTaskSpec::PlotLine { geometry, .. } => geometry.validate_domain(&self.run_domain),
+            RunTaskSpec::Image { geometry, .. } => geometry
+                .validate_domain(&self.run_domain)
+                .map_err(|err| err.to_string())
+                .and_then(|()| {
+                    self.run_domain
+                        .validate_point_parts(&geometry.discrete, &geometry.offset)
+                }),
+            RunTaskSpec::PlotLine { geometry, .. } => geometry
+                .validate_domain(&self.run_domain)
+                .map_err(|err| err.to_string())
+                .and_then(|()| {
+                    self.run_domain
+                        .validate_point_parts(&geometry.discrete, &geometry.offset)
+                }),
             _ => Ok(()),
         }
         .map_err(|err| ApiError::BadRequest(format!("task '{task_name}': {err}")))?;

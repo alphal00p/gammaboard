@@ -40,13 +40,18 @@ describe("symlog", () => {
     expect(symlogTicks(-1, 1, linthresh)).toEqual([]);
   });
 
-  test("symexp inverts it", () => {
+  test("symexp inverts it, including extreme decades", () => {
     for (const linthresh of [1e-12, 0.5, 1e6])
       for (const value of [0, 1e-9, -3e-4, 7, -1e11]) {
         const back = symexp(symlog(value, linthresh), linthresh);
         // Rounding is relative to the threshold inside the linear region.
         expect(Math.abs(back - value)).toBeLessThanOrEqual(1e-12 * Math.max(Math.abs(value), linthresh));
       }
+    const huge = symexp(symlog(1e300, 1e-300), 1e-300);
+    expect(Number.isFinite(huge)).toBe(true);
+    expect(Math.abs(Math.log10(huge) - 300)).toBeLessThan(1e-10);
+    const negHuge = symexp(symlog(-1e300, 1e-300), 1e-300);
+    expect(Number.isFinite(negHuge) && negHuge < 0).toBe(true);
   });
 });
 

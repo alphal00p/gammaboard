@@ -94,6 +94,29 @@ pub(crate) async fn get_run_current_accumulator(
     .map(|row| row.flatten().map(|v| v.0))
 }
 
+pub(crate) async fn get_run_current_accumulator_for_task(
+    pool: &PgPool,
+    run_id: i32,
+    task_id: i64,
+) -> Result<Option<JsonValue>, sqlx::Error> {
+    sqlx::query_scalar::<_, Option<traffic::JsonPayload<JsonValue, { traffic::PUBLICATIONS }>>>(
+        r#"
+        SELECT read_publication(r.current_observable)
+        FROM runs r
+        JOIN run_tasks t
+            ON t.run_id = r.id
+           AND t.id = $2
+           AND t.state = 'active'
+        WHERE r.id = $1
+        "#,
+    )
+    .bind(run_id)
+    .bind(task_id)
+    .fetch_optional(traffic::read(pool))
+    .await
+    .map(|row| row.flatten().map(|v| v.0))
+}
+
 pub(crate) async fn get_run_sampler_checkpoint(
     pool: &PgPool,
     run_id: i32,

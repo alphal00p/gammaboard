@@ -99,6 +99,23 @@ impl PgStore {
         }
     }
 
+    pub(crate) async fn load_current_accumulator_for_task(
+        &self,
+        run_id: i32,
+        task_id: i64,
+    ) -> Result<Option<JsonValue>, StoreError> {
+        self.measured(
+            Some(task_id),
+            crate::database_traffic::PUBLICATIONS,
+            async {
+                queries::get_run_current_accumulator_for_task(&self.pool, run_id, task_id)
+                    .await
+                    .map_err(map_sqlx)
+            },
+        )
+        .await
+    }
+
     /// Fence this store's durable sampler writes: queue inserts and cleanup,
     /// aggregation publications, checkpoints, checkpoint recovery, drain
     /// acknowledgements and the task's progress and completion. A write whose

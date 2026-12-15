@@ -54,17 +54,23 @@ test("signed colours separate zero, both signs and invalid pixels at any size", 
   expect(brightness).toEqual([...brightness].sort((left, right) => right - left));
   expect(color(1e9)).toEqual(color(1e6));
   for (const missing of [NaN, null, undefined, Infinity]) expect(color(missing)).toEqual([255, 0, 255]);
+  // Tiny nonzero raw values whose symlog underflows to 0 keep their sign when rawValue is supplied.
+  const underflowNeg = signedColorForValue(0, 10, -1e-300);
+  const underflowPos = signedColorForValue(0, 10, 1e-300);
+  expect(underflowNeg[2]).toBeGreaterThan(underflowNeg[0]);
+  expect(underflowPos[0]).toBeGreaterThan(underflowPos[2]);
 });
 
 test("signed limits always contain zero and skip masked pixels", () => {
   expect(buildSignedHeatmapScale([2, 5, NaN, -9], new Set([3]))).toEqual({ low: 0, high: 5, limit: 5 });
   expect(buildSignedHeatmapScale([-3, 2])).toEqual({ low: -3, high: 2, limit: 3 });
-  for (const flat of [[], [0, 0], [NaN]]) expect(buildSignedHeatmapScale(flat)).toEqual({ low: 0, high: 1, limit: 1 });
+  for (const flat of [[], [0, 0], [NaN]]) expect(buildSignedHeatmapScale(flat)).toEqual({ low: 0, high: 0, limit: 0 });
 });
 
-test("the signed legend steps from blue to red exactly at zero", () => {
+test("the signed legend steps from blue to red exactly at zero and stays neutral for all-zero data", () => {
   const gradient = signedLegendGradient(-1, 3, 3);
   expect(gradient).toContain("#9dc8f7 25%, #f7b3ad 25%");
   expect(gradient).toMatch(/rgb\(95,15,18\) 100%\)$/);
   expect(signedLegendGradient(0, 4, 4)).not.toContain("#9dc8f7");
+  expect(signedLegendGradient(0, 0, 0)).toBe("#f4f4f2");
 });

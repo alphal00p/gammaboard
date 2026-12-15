@@ -80,15 +80,17 @@ const heatmapMetricLabel = (metricLabel) =>
   typeof metricLabel === "string" && metricLabel.trim() ? metricLabel.trim() : "value";
 
 const heatmapTooltipValueLines = (value, metricLabel) => {
+  if (value == null || value === "") return ["value: n/a"];
   const numeric = Number(value);
   if (!Number.isFinite(numeric)) return ["value: n/a"];
   return [`${heatmapMetricLabel(metricLabel)}: ${formatScientific(numeric, 6)}`];
 };
 
 const complexTooltipValueLines = (re, im, metricLabel = null) => {
+  if (re == null || re === "" || im == null || im === "") return ["value: n/a"];
   const real = Number(re);
   const imag = Number(im);
-  if (!Number.isFinite(real) || !Number.isFinite(im)) return ["value: n/a"];
+  if (!Number.isFinite(real) || !Number.isFinite(imag)) return ["value: n/a"];
   const label = typeof metricLabel === "string" && metricLabel.trim() ? metricLabel.trim() : "complex value";
   return [
     `${label} re: ${formatScientific(real, 6)}`,
@@ -139,10 +141,13 @@ const HeatmapScaleLegend = ({ zmin, zmax, metricLabel = null }) => {
 const SignedLogLegend = ({ low, high, limit, linthresh, metricLabel = null }) => {
   // The data limits are labelled exactly; nearby decades would overlap them.
   const height = high - low;
-  const decades = symlogTicks(low, high, linthresh, 8).filter(
-    (tick) => tick === 0 || (high - tick > 0.07 * height && tick - low > 0.07 * height),
-  );
-  const ticks = [...new Set([low, ...decades, high])];
+  const degenerate = height <= 0 || limit === 0;
+  const decades = degenerate
+    ? []
+    : symlogTicks(low, high, linthresh, 8).filter(
+        (tick) => tick === 0 || (high - tick > 0.07 * height && tick - low > 0.07 * height),
+      );
+  const ticks = degenerate ? [0] : [...new Set([low, ...decades, high])];
   return (
     <Box sx={{ display: "grid", gap: 0.75 }}>
       <Typography variant="caption" color="text.secondary" sx={{ lineHeight: 1.15 }}>
@@ -164,7 +169,7 @@ const SignedLogLegend = ({ low, high, limit, linthresh, metricLabel = null }) =>
               variant="caption"
               sx={{
                 position: "absolute",
-                bottom: `${(100 * (tick - low)) / height}%`,
+                bottom: degenerate ? "50%" : `${(100 * (tick - low)) / height}%`,
                 left: 0,
                 transform: "translateY(50%)",
                 lineHeight: 1,
@@ -291,7 +296,7 @@ const ScalarImageHeatmapPanel = ({
             : colorMode === "complex_phase" && boundedImagValues
               ? complexPhaseColorForValue(boundedValues[sourceIndex], boundedImagValues[sourceIndex], complexMaxMagnitude)
               : signed
-                ? signedColorForValue(signed.values[sourceIndex], signed.limit)
+                ? signedColorForValue(signed.values[sourceIndex], signed.limit, boundedValues[sourceIndex])
                 : heatmapColorForValue(boundedValues[sourceIndex], zmin, zmax);
           image.data[targetIndex] = rgb[0];
           image.data[targetIndex + 1] = rgb[1];
