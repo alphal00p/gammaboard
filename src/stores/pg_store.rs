@@ -8,14 +8,16 @@ mod run_admission;
 mod run_spec;
 mod runtime_log;
 
+use super::SamplerFence;
 use super::queries;
 use crate::Domain;
 use crate::core::SamplerAggregatorCheckpoint;
 use crate::core::{
     AggregationStore, AssignmentTarget, BatchClaim, BatchQueueCounts, CompletedBatch,
-    ControlPlaneStore, EvaluatorPerformanceSnapshot, RegisteredNode, RunSampleProgress,
-    RunStageSnapshot, RunTask, RunTaskInput, RunTaskStore, SamplerAggregatorPerformanceSnapshot,
-    StoreError, WorkQueueStore, WorkerRole, generated_task_name,
+    ControlPlaneStore, EvaluatorPerformanceSnapshot, NodeLeaseRenewal, RegisteredNode,
+    RunSampleProgress, RunStageSnapshot, RunTask, RunTaskInput, RunTaskStore,
+    SamplerAggregatorPerformanceSnapshot, StoreError, WorkQueueStore, WorkerRole,
+    generated_task_name,
 };
 use crate::core::{EvaluationBatch, SubmitAttempt, WorkHint};
 use crate::core::{IntegrationParams, RunSpec, SamplerQueueTuning, canonical_task_toml};
@@ -49,6 +51,9 @@ pub struct PgStore {
     registered_schemas: RegisteredSchemas,
     queue_encoder:
         std::sync::Arc<std::sync::Mutex<crate::evaluation::accumulator_payload::QueueEncoder>>,
+    /// Set on a sampler_aggregator role store: its durable sampler writes are
+    /// fenced on the role still owning the run (see [`SamplerFence`]).
+    sampler_fence: Option<std::sync::Arc<SamplerFence>>,
 }
 
 /// Claims and wakeups share one connection. PgListener only repairs connections
@@ -90,7 +95,39 @@ impl PgStore {
             schemas: Default::default(),
             registered_schemas: Default::default(),
             queue_encoder: Default::default(),
+            sampler_fence: None,
         }
+    }
+
+    /// Fence this store's durable sampler writes: queue inserts and cleanup,
+    /// aggregation publications, checkpoints, checkpoint recovery, drain
+    /// acknowledgements and the task's progress and completion. A write whose
+    /// role no longer owns the run fails with `RetryActivation` and changes
+    /// nothing. Stores without a fence, such as benchmarks and the control
+    /// plane, write unconditionally.
+    pub fn with_sampler_fence(mut self, fence: SamplerFence) -> Self {
+        self.sampler_fence = Some(std::sync::Arc::new(fence));
+        self
+    }
+
+    /// Verify the sampler fence, if any, at the start of `conn`'s transaction.
+    pub(super) async fn check_sampler_fence(
+        &self,
+        conn: &mut sqlx::PgConnection,
+    ) -> Result<(), StoreError> {
+        match self.sampler_fence.as_deref() {
+            Some(fence) => fence.check(conn).await.map_err(map_fenced),
+            None => Ok(()),
+        }
+    }
+
+    /// Begin a transaction for a sampler write, fenced on a sampler role store.
+    async fn begin_sampler_write(
+        &self,
+    ) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, StoreError> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        self.check_sampler_fence(&mut tx).await?;
+        Ok(tx)
     }
 
     pub fn with_traffic(mut self, meter: crate::database_traffic::Meter) -> Self {
@@ -249,6 +286,17 @@ fn store_err(message: impl Into<String>) -> StoreError {
     StoreError::store(message)
 }
 
+/// A lost sampler fence restores the role from its durable checkpoint once it
+/// owns the run again; the write itself is never retried in place.
+fn map_fenced(error: sqlx::Error) -> StoreError {
+    match error {
+        sqlx::Error::Protocol(message) if message == queries::SAMPLER_FENCE_ERROR => {
+            StoreError::retry_activation(message)
+        }
+        error => map_sqlx(error),
+    }
+}
+
 fn map_insert_error(error: sqlx::Error) -> StoreError {
     // Only explicit server rejection is safe to replay. In particular, an I/O
     // error during COMMIT (or SQLSTATE 40003) remains an uncertain outcome.
@@ -260,7 +308,21 @@ fn map_insert_error(error: sqlx::Error) -> StoreError {
             message: error.to_string(),
         };
     }
-    map_sqlx(error)
+    map_fenced(error)
+}
+
+/// Identity rejections cannot be repaired by retrying a heartbeat.
+fn map_node_announcement(err: sqlx::Error) -> StoreError {
+    match &err {
+        sqlx::Error::Database(error)
+            if error.code().as_deref() == Some("P0001")
+                && error.message()
+                    == "worker deployment/build identity does not match the active deployment" =>
+        {
+            StoreError::invalid_input(error.message())
+        }
+        _ => map_sqlx(err),
+    }
 }
 
 pub(crate) fn map_sqlx(err: sqlx::Error) -> StoreError {
@@ -486,9 +548,57 @@ impl ControlPlaneStore for PgStore {
         node_uuid: &str,
         capabilities: &crate::core::NodeCapabilities,
     ) -> Result<(), StoreError> {
-        queries::announce_node(&self.pool, node_name, node_uuid, capabilities)
+        let registered = queries::announce_node(&self.pool, node_name, node_uuid, capabilities)
             .await
-            .map_err(map_sqlx)
+            .map_err(map_node_announcement)?;
+        if !registered {
+            return Err(StoreError::invalid_input(format!(
+                "node name '{node_name}' is already owned by another live node uuid or reserved for replacement"
+            )));
+        }
+        Ok(())
+    }
+
+    async fn renew_node_lease(
+        &self,
+        node_name: &str,
+        node_uuid: &str,
+        capabilities: &crate::core::NodeCapabilities,
+    ) -> Result<NodeLeaseRenewal, StoreError> {
+        let capabilities = serde_json::to_value(capabilities)?;
+        queries::renew_node_lease(&self.pool, node_name, node_uuid, &capabilities)
+            .await
+            .map_err(map_node_announcement)?
+            .ok_or_else(|| StoreError::invalid_input(format!(
+                "node '{node_name}' no longer owns this registration or has a replacement pending"
+            )))
+    }
+
+    async fn activate_desired_assignment(
+        &self,
+        node_uuid: &str,
+        target: AssignmentTarget,
+    ) -> Result<(), StoreError> {
+        let result =
+            queries::activate_assignment(&self.pool, node_uuid, target.role, target.run_id, true)
+                .await;
+        match result {
+            Ok(rows) if rows.rows_affected() == 1 => Ok(()),
+            Ok(_) => Err(StoreError::retry_activation(
+                "lease or desired assignment changed",
+            )),
+            Err(sqlx::Error::Database(db))
+                if db.code().as_deref() == Some("23505")
+                    && db.constraint() == Some("idx_nodes_current_sampler_run") =>
+            {
+                // The expiry sweep skips locked rows. A previous owner can
+                // therefore still hold the unique slot until the next poll.
+                Err(StoreError::retry_activation(
+                    "previous sampler is still active",
+                ))
+            }
+            Err(error) => Err(map_sqlx(error)),
+        }
     }
 
     async fn set_current_assignment(
@@ -1016,6 +1126,7 @@ impl WorkQueueStore for PgStore {
         self.measured(Some(task_id), crate::database_traffic::INPUTS, async {
             queries::insert_batches(
                 &self.pool,
+                self.sampler_fence.as_deref(),
                 run_id,
                 task_id,
                 requires_training_values,
@@ -1405,9 +1516,27 @@ impl WorkQueueStore for PgStore {
         limit: usize,
     ) -> Result<u64, StoreError> {
         self.measured(None, crate::database_traffic::RESULTS, async {
-            queries::cleanup_consumed_completed_batches(&self.pool, run_id, up_to_batch_id, limit)
+            if self.sampler_fence.is_none() {
+                return queries::cleanup_consumed_completed_batches(
+                    &self.pool,
+                    run_id,
+                    up_to_batch_id,
+                    limit,
+                )
                 .await
-                .map_err(map_sqlx)
+                .map_err(map_sqlx);
+            }
+            let mut tx = self.begin_sampler_write().await?;
+            let deleted = queries::cleanup_consumed_completed_batches(
+                &mut *tx,
+                run_id,
+                up_to_batch_id,
+                limit,
+            )
+            .await
+            .map_err(map_sqlx)?;
+            tx.commit().await.map_err(map_sqlx)?;
+            Ok(deleted)
         })
         .await
     }
@@ -1517,13 +1646,14 @@ impl AggregationStore for PgStore {
         status: &JsonValue,
     ) -> Result<(), StoreError> {
         self.measured(None, crate::database_traffic::PUBLICATIONS, async {
+            let mut tx = self.begin_sampler_write().await?;
             sqlx::query("UPDATE runs SET checkpoint_status=checkpoint_status || $2 WHERE id=$1")
                 .bind(run_id)
                 .bind(traffic::publication(status))
-                .execute(traffic::write(&self.pool))
+                .execute(traffic::write(&mut *tx))
                 .await
                 .map_err(map_sqlx)?;
-            Ok(())
+            tx.commit().await.map_err(map_sqlx)
         })
         .await
     }
@@ -1649,7 +1779,7 @@ impl AggregationStore for PgStore {
                 if delta_batches_completed < 0 {
                     return Ok(());
                 }
-                let mut tx = self.pool.begin().await?;
+                let mut tx = self.begin_sampler_write().await?;
                 let current = crate::stores::publications::write(
                     &mut tx,
                     run_id,
@@ -1702,15 +1832,21 @@ impl AggregationStore for PgStore {
             Some(checkpoint.task_id),
             crate::database_traffic::PUBLICATIONS,
             async {
-                match queries::upsert_run_sampler_checkpoint(&self.pool, run_id, checkpoint, stage)
-                    .await
+                match queries::upsert_run_sampler_checkpoint(
+                    &self.pool,
+                    self.sampler_fence.as_deref(),
+                    run_id,
+                    checkpoint,
+                    stage,
+                )
+                .await
                 {
                     Err(sqlx::Error::Protocol(message))
                         if message == "checkpoint belongs to an abandoned task generation" =>
                     {
                         Err(StoreError::retry_activation(message))
                     }
-                    other => other.map_err(map_sqlx),
+                    other => other.map_err(map_fenced),
                 }
             },
         )
@@ -1724,15 +1860,17 @@ impl AggregationStore for PgStore {
         nr_completed_samples: i64,
         sampler_runner_uptime_ms: f64,
     ) -> Result<(), StoreError> {
+        let mut tx = self.begin_sampler_write().await?;
         queries::update_run_sample_progress(
-            &self.pool,
+            &mut *tx,
             run_id,
             nr_produced_samples,
             nr_completed_samples,
             sampler_runner_uptime_ms,
         )
         .await
-        .map_err(map_sqlx)
+        .map_err(map_sqlx)?;
+        tx.commit().await.map_err(map_sqlx)
     }
 
     async fn save_run_stage_snapshot(&self, snapshot: &RunStageSnapshot) -> Result<(), StoreError> {
@@ -1788,11 +1926,13 @@ impl RunTaskStore for PgStore {
         )
     }
     async fn acknowledge_run_drain(&self, run: i32, revision: i64) -> Result<(), StoreError> {
+        let mut tx = self.begin_sampler_write().await?;
         sqlx::query("UPDATE run_drain_requests SET acknowledged=true WHERE run_id=$1 AND id=$2")
             .bind(run)
             .bind(revision)
-            .execute(traffic::write(&self.pool))
+            .execute(traffic::write(&mut *tx))
             .await?;
+        tx.commit().await?;
         Ok(())
     }
     async fn campaign_drain_targets(&self, task: i64) -> Result<Vec<i32>, StoreError> {
@@ -1899,14 +2039,16 @@ impl RunTaskStore for PgStore {
         nr_produced_samples: i64,
         nr_completed_samples: i64,
     ) -> Result<(), StoreError> {
+        let mut tx = self.begin_sampler_write().await?;
         queries::update_run_task_progress(
-            &self.pool,
+            &mut tx,
             task_id,
             nr_produced_samples,
             nr_completed_samples,
         )
         .await
-        .map_err(map_sqlx)
+        .map_err(map_sqlx)?;
+        tx.commit().await.map_err(map_sqlx)
     }
 
     async fn set_run_task_spawn_origin(
@@ -1920,9 +2062,11 @@ impl RunTaskStore for PgStore {
     }
 
     async fn complete_run_task(&self, task_id: i64) -> Result<(), StoreError> {
-        queries::complete_run_task(&self.pool, task_id)
+        let mut tx = self.begin_sampler_write().await?;
+        queries::complete_run_task(&mut tx, task_id)
             .await
-            .map_err(map_sqlx)
+            .map_err(map_sqlx)?;
+        tx.commit().await.map_err(map_sqlx)
     }
 
     async fn persist_task_measurement_output(
@@ -1930,9 +2074,11 @@ impl RunTaskStore for PgStore {
         task_id: i64,
         output: &crate::core::TaskMeasurementOutput,
     ) -> Result<(), StoreError> {
-        queries::persist_task_measurement_output(&self.pool, task_id, output)
+        let mut tx = self.begin_sampler_write().await?;
+        queries::persist_task_measurement_output(&mut tx, task_id, output)
             .await
-            .map_err(map_sqlx)
+            .map_err(map_sqlx)?;
+        tx.commit().await.map_err(map_sqlx)
     }
 
     async fn persist_task_controller_output(
@@ -1946,9 +2092,17 @@ impl RunTaskStore for PgStore {
     }
 
     async fn fail_run_task(&self, task_id: i64, reason: &str) -> Result<(), StoreError> {
-        queries::fail_run_task(&self.pool, task_id, reason)
+        let mut tx = self.begin_sampler_write().await?;
+        let failed = queries::fail_run_task_in_transaction(&mut tx, task_id, reason)
             .await
-            .map_err(map_sqlx)
+            .map_err(map_sqlx)?;
+        tx.commit().await.map_err(map_sqlx)?;
+        if failed {
+            queries::discard_failed_task_batches(&self.pool, task_id)
+                .await
+                .map_err(map_sqlx)?;
+        }
+        Ok(())
     }
 }
 

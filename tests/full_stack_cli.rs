@@ -66,5 +66,9 @@ mod contracts;
 #[path = "e2e/recovery.rs"]
 mod recovery;
 
+#[cfg(unix)]
+#[path = "e2e/lease_stall.rs"]
+mod lease_stall;
+
 #[path = "e2e/stratification.rs"]
 mod stratification;

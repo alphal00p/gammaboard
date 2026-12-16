@@ -160,6 +160,7 @@ fn encode_batch_inputs_copy_binary(
 
 pub(crate) async fn insert_batches(
     pool: &PgPool,
+    fence: Option<&super::SamplerFence>,
     run_id: i32,
     task_id: i64,
     requires_training_values: bool,
@@ -197,6 +198,9 @@ pub(crate) async fn insert_batches(
         crate::utils::pipeline_trace::Span::new("insert_begin", task_id, batch_ids[0], 0);
     let mut tx = pool.begin().await?;
     drop(begin_trace);
+    if let Some(fence) = fence {
+        fence.check(&mut tx).await?;
+    }
     let sizes: Vec<i32> = batches
         .iter()
         .map(|batch| batch.samples.nr_samples as i32)
@@ -1008,12 +1012,15 @@ pub(crate) async fn fetch_completed_batches(
     Ok(completed)
 }
 
-pub(crate) async fn cleanup_consumed_completed_batches(
-    pool: &PgPool,
+pub(crate) async fn cleanup_consumed_completed_batches<'e, E>(
+    executor: E,
     run_id: i32,
     up_to_batch_id: i64,
     limit: usize,
-) -> Result<u64, sqlx::Error> {
+) -> Result<u64, sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = Postgres>,
+{
     if up_to_batch_id <= 0 || limit == 0 {
         return Ok(0);
     }
@@ -1055,7 +1062,7 @@ pub(crate) async fn cleanup_consumed_completed_batches(
     .bind(run_id)
     .bind(up_to_batch_id)
     .bind(limit as i64)
-    .execute(traffic::write(pool))
+    .execute(traffic::write(executor))
     .await?;
 
     Ok(result.rows_affected())

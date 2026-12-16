@@ -19,6 +19,11 @@ use crate::stores::read_models::{
 };
 use async_trait::async_trait;
 use serde_json::Value as JsonValue;
+use std::time::Duration;
+
+/// The store and worker use one lease grant and one upper bound for recovery.
+pub(crate) const NODE_LEASE: Duration = Duration::from_secs(10);
+pub(crate) const NODE_INTENT_RETENTION: Duration = Duration::from_secs(15 * 60);
 
 /// Loads immutable run configuration.
 #[async_trait]
@@ -33,6 +38,15 @@ pub struct RunParentMetadata {
     pub task_id: Option<i64>,
     pub spawn_kind: String,
     pub spawn_label: Option<String>,
+}
+
+/// Whether a worker can continue from its in-memory role after a heartbeat.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeLeaseRenewal {
+    /// The previous lease was live.
+    Continuous,
+    /// The worker must reacquire its role from durable state.
+    Recovered,
 }
 
 /// Desired-state control-plane operations for node assignments and run steering.
@@ -98,6 +112,27 @@ pub trait ControlPlaneStore: Send + Sync {
         node_uuid: &str,
         capabilities: &NodeCapabilities,
     ) -> Result<(), StoreError>;
+    /// Heartbeat after initial registration. A store with replaceable identities
+    /// must reject a superseded UUID, even after its successor has gone offline.
+    async fn renew_node_lease(
+        &self,
+        node_name: &str,
+        node_uuid: &str,
+        capabilities: &NodeCapabilities,
+    ) -> Result<NodeLeaseRenewal, StoreError> {
+        self.announce_node(node_name, node_uuid, capabilities)
+            .await?;
+        Ok(NodeLeaseRenewal::Continuous)
+    }
+    /// Claim the role only if this live worker is still assigned to it.
+    async fn activate_desired_assignment(
+        &self,
+        node_uuid: &str,
+        target: AssignmentTarget,
+    ) -> Result<(), StoreError> {
+        self.set_current_assignment(node_uuid, target.role, target.run_id)
+            .await
+    }
     async fn set_current_assignment(
         &self,
         node_uuid: &str,

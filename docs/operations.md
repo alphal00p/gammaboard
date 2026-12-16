@@ -32,11 +32,19 @@ help and configuration details.
 
 ## Manage work
 
-Workers belong to a root run's pool; controllers place them among children.
+Workers belong to a root run's pool. Controllers place them among children.
 Assigning or pausing a child resolves to its root family. `gb run pause RUN`
-checkpoints work and retains pool membership; `gb run start RUN` re-enables live
-members. Unassigning or stopping a worker releases its membership. Expired workers
-are not live capacity; launch history records attempts, not current health.
+checkpoints work and retains pool membership. `gb run start RUN` re-enables
+live members and retained standalone assignments during a brief lapse.
+Unassigning or stopping a worker releases its membership.
+
+An expired lease immediately removes the process from live capacity. For
+ordinary runs, GammaBoard retains the intended assignment for up to 15 minutes
+so a worker with the same name and UUID can recover after a database stall.
+The worker must claim its role again before it can resume work. An explicit
+pause, unassignment or replacement still takes effect during this interval.
+Campaign pools, pending launches and workers saved for restart keep their
+own reservation rules.
 
 Graceful instance shutdown marks live workers **Saved for restart**, preserving
 launch recipes and intended assignments. Workers stopped separately are not marked.
@@ -59,9 +67,19 @@ worker identity, skip ineligible rows and report individual failures. Stale rows
 cannot modify replacement processes or pending launches. Registration consumes the
 restoration marker. Launch reservations are tracked per worker.
 
-Assigning a fresh sampler can release
-an expired sampler reservation with no pending launch, including its restoration
-intent. Live workers and queued launches retain their slots.
+Auto-assignment accounts for pending launches. For a standalone run, assigning a
+fresh sampler releases the expired sampler's reservation and restoration marker
+unless a launch is pending. Without an evaluator cap, returning evaluators keep
+their places during the recovery window. With a cap, a start releases only the
+offline evaluator reservations above that limit, keeping them in UUID order.
+Live workers and queued launches retain their slots.
+
+After a heartbeat gap, the worker abandons the old role and rereads its
+assignment. With the default timings it does this six seconds after the last
+successful heartbeat was sent. A synchronous evaluation may finish later.
+The worker retries a database outage for up to ten minutes after registration.
+A replacement registration, pending relaunch or incompatible build ends
+recovery for that process.
 
 ## Edit and duplicate
 

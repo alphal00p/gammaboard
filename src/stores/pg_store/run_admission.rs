@@ -1,9 +1,118 @@
 //! Atomic admission of a complete worker group and retry-safe creation identities.
 use super::*;
 use crate::core::{RunReadStore, RunSpecStore};
+use crate::stores::queries::{CONTROLLER_POOL, can_resume};
+use serde::Deserialize;
 use serde_json::{Value, json};
+use sqlx::PgConnection;
 
 const RECORD_START: &str = "INSERT INTO gammaboard_run_starts(run_id) VALUES($1) ON CONFLICT(run_id) DO UPDATE SET started_at=now()";
+/// Node row `n` as a [`RegisteredNode`].
+const NODE: &str = r#"jsonb_build_object(
+    'name',n.name,'uuid',n.uuid,'capabilities',n.capabilities,'last_seen',n.last_seen,
+    'pool_assignment',CASE WHEN n.pool_run_id IS NULL THEN NULL ELSE jsonb_build_object('run_id',n.pool_run_id,'role',n.pool_role) END,
+    'desired_assignment',CASE WHEN n.desired_run_id IS NULL THEN NULL ELSE jsonb_build_object('run_id',n.desired_run_id,'role',n.desired_role) END,
+    'current_assignment',CASE WHEN n.active_run_id IS NULL THEN NULL ELSE jsonb_build_object('run_id',n.active_run_id,'role',n.active_role) END)"#;
+
+/// How admission treats a row of the run's pool. Admission decides from, and
+/// locks, only that pool and idle workers. A lease is checked when its row is
+/// read, not at transaction start, since admission may have waited for locks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Presence {
+    /// Live capacity, re-enabled when paused.
+    Live,
+    /// Expired, but its queued launch keeps its slot until the worker registers.
+    Launching,
+    /// Expired standalone worker, possibly saved for restoration. A new sampler
+    /// supersedes the old one. Evaluator reservations survive up to the cap.
+    Lapsed,
+    /// Stopping, or expired with controller intent: neither
+    /// capacity nor replaced.
+    Held,
+}
+
+/// A row of the run's pool as admission reads it.
+#[derive(Deserialize)]
+struct PoolRow {
+    node: RegisteredNode,
+    presence: Presence,
+    resumable: bool,
+}
+
+impl PoolRow {
+    /// Selects node rows `n` with their [`Presence`].
+    fn select() -> String {
+        format!(
+            "SELECT jsonb_build_object('node',{NODE},'resumable',{},'presence',CASE
+                WHEN n.lease_expires_at>clock_timestamp()
+                    THEN CASE WHEN n.shutdown_requested_at IS NULL THEN 'live' ELSE 'held' END
+                WHEN worker_launch_pending(n.name,n.launch_request_id,n.last_seen) THEN 'launching'
+                WHEN {CONTROLLER_POOL} THEN 'held'
+                ELSE 'lapsed' END) FROM nodes n",
+            can_resume()
+        )
+    }
+
+    /// Reads the pool of `run` from a snapshot, without locking it.
+    async fn read(connection: &mut PgConnection, run: i32) -> anyhow::Result<Vec<Self>> {
+        let rows = sqlx::query_scalar(&format!(
+            "{} WHERE n.pool_run_id=$1 ORDER BY n.uuid",
+            Self::select()
+        ))
+        .bind(run)
+        .fetch_all(connection)
+        .await?;
+        Self::decode(rows)
+    }
+
+    /// Locks every row of the pool of `run`, live or not, in uuid order, then
+    /// reads exactly those rows at their latest state. Until admission commits,
+    /// none of them can renew, be swept or leave the pool.
+    async fn lock(connection: &mut PgConnection, run: i32) -> anyhow::Result<Vec<Self>> {
+        let locked: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM nodes WHERE pool_run_id=$1 ORDER BY uuid FOR NO KEY UPDATE",
+        )
+        .bind(run)
+        .fetch_all(&mut *connection)
+        .await?;
+        let rows = sqlx::query_scalar(&format!(
+            "{} WHERE n.name=ANY($1) ORDER BY n.uuid",
+            Self::select()
+        ))
+        .bind(&locked)
+        .fetch_all(connection)
+        .await?;
+        Self::decode(rows)
+    }
+
+    fn decode(rows: Vec<Value>) -> anyhow::Result<Vec<Self>> {
+        Ok(rows
+            .into_iter()
+            .map(serde_json::from_value)
+            .collect::<Result<_, _>>()?)
+    }
+
+    /// Release only conflicting reservations. The pool is in UUID order, so
+    /// a partially filled cap keeps the same workers on a repeated start.
+    fn replaced(pool: &[Self], sampler_claimed: bool, spare_evaluators: usize) -> Vec<&str> {
+        let mut keep = spare_evaluators;
+        pool.iter()
+            .filter(|row| row.presence == Presence::Lapsed)
+            .filter_map(|row| {
+                match row.node.pool_assignment?.role {
+                    WorkerRole::SamplerAggregator if !sampler_claimed => return None,
+                    WorkerRole::Evaluator if keep > 0 => {
+                        keep -= 1;
+                        return None;
+                    }
+                    _ => {}
+                }
+                Some(row.node.name.as_str())
+            })
+            .collect()
+    }
+}
 
 impl PgStore {
     pub fn with_creation_request(&self, key: String, payload: Value) -> Self {
@@ -53,7 +162,10 @@ impl PgStore {
             .ok_or_else(|| anyhow::anyhow!("run spec missing"))?;
         let tasks = self.list_run_tasks(id).await?;
         let mut tx = self.pool.begin().await?;
+        // Lock order: admission lock, run row, the run's whole pool, then idle workers.
         super::super::connection_budget::lock(&mut tx).await?;
+        // NO KEY UPDATE serializes admissions of this run but still admits the
+        // foreign-key checks of its workers, which may hold their own node rows.
         let archived: bool =
             sqlx::query_scalar("SELECT archived FROM runs WHERE id=$1 FOR NO KEY UPDATE")
                 .bind(id)
@@ -67,29 +179,6 @@ impl PgStore {
         {
             return Ok(json!({"run_id":id,"start":{"state":"started","already_completed":true}}));
         }
-        let nodes:Vec<Value>=sqlx::query_scalar(r#"SELECT jsonb_build_object(
-            'name',name,'uuid',uuid,'capabilities',capabilities,'last_seen',last_seen,
-            'pool_assignment',CASE WHEN pool_run_id IS NULL THEN NULL ELSE jsonb_build_object('run_id',pool_run_id,'role',pool_role) END,
-            'desired_assignment',CASE WHEN desired_run_id IS NULL THEN NULL ELSE jsonb_build_object('run_id',desired_run_id,'role',desired_role) END,
-            'current_assignment',CASE WHEN active_run_id IS NULL THEN NULL ELSE jsonb_build_object('run_id',active_run_id,'role',active_role) END)
-            FROM nodes WHERE lease_expires_at>now() AND shutdown_requested_at IS NULL ORDER BY uuid FOR UPDATE"#)
-            .fetch_all(&mut *tx).await?;
-        let nodes = nodes
-            .into_iter()
-            .map(serde_json::from_value::<RegisteredNode>)
-            .collect::<Result<Vec<_>, _>>()?;
-        let existing = nodes
-            .iter()
-            .filter_map(|n| n.pool_assignment)
-            .filter(|a| a.run_id == id)
-            .fold((0, 0), |(s, e), a| match a.role {
-                WorkerRole::SamplerAggregator => (s + 1, e),
-                WorkerRole::Evaluator => (s, e + 1),
-            });
-        anyhow::ensure!(
-            cap.is_none_or(|limit| existing.1 <= limit),
-            "run already has more evaluators than the requested cap"
-        );
         let (max_samplers, min_evaluators) = tasks
             .iter()
             .find(|t| t.state != crate::RunTaskState::Completed)
@@ -105,27 +194,67 @@ impl PgStore {
                 _ => None,
             })
             .unwrap_or((1, 1));
-        if existing.0 > 0
-            && existing.1 >= existing.0 * min_evaluators
-            && nodes.iter().any(|n| {
-                n.pool_assignment.is_some_and(|a| a.run_id == id) && n.desired_assignment.is_some()
-            })
-        {
-            sqlx::query(RECORD_START).bind(id).execute(&mut *tx).await?;
-            tx.commit().await?;
-            return Ok(
-                json!({"run_id":id,"start":{"state":"started","already_started":true,"assignments":[]}}),
+        let complete = |(samplers, evaluators): (usize, usize)| {
+            samplers > 0 && evaluators >= samplers * min_evaluators
+        };
+        // Recognize a started pool from a snapshot: locking it would wait for its own
+        // queue traffic. The second pass locks the whole pool and decides again, so
+        // no lapsed owner can renew between its replacement and its release.
+        let (mut pool, mut existing) = (Vec::new(), (0, 0));
+        for lock in [false, true] {
+            pool = if lock {
+                PoolRow::lock(&mut tx, id).await?
+            } else {
+                PoolRow::read(&mut tx, id).await?
+            };
+            // Queued launches keep their slots; expired workers are not capacity.
+            existing = pool
+                .iter()
+                .filter(|row| matches!(row.presence, Presence::Live | Presence::Launching))
+                .filter_map(|row| row.node.pool_assignment)
+                .fold((0, 0), |(s, e), a| match a.role {
+                    WorkerRole::SamplerAggregator => (s + 1, e),
+                    WorkerRole::Evaluator => (s, e + 1),
+                });
+            anyhow::ensure!(
+                cap.is_none_or(|limit| existing.1 <= limit),
+                "run already has more evaluators than the requested cap"
             );
+            // Every live member needs a placement: a sampler that missed a resume
+            // would otherwise leave a reportedly started run stalled.
+            if complete(existing)
+                && cap.is_none_or(|limit| {
+                    PoolRow::replaced(&pool, false, limit - existing.1).is_empty()
+                })
+                && pool
+                    .iter()
+                    .filter(|row| row.resumable)
+                    .all(|row| row.node.desired_assignment.is_some())
+            {
+                sqlx::query(RECORD_START).bind(id).execute(&mut *tx).await?;
+                tx.commit().await?;
+                return Ok(
+                    json!({"run_id":id,"start":{"state":"started","already_started":true,"assignments":[]}}),
+                );
+            }
         }
-        let free = nodes
-            .iter()
-            .filter(|n| {
-                n.pool_assignment.is_none()
-                    && n.desired_assignment.is_none()
-                    && n.current_assignment.is_none()
-            })
-            .cloned()
-            .collect::<Vec<_>>();
+        // A complete pool claims no idle worker and only re-enables its members.
+        // Otherwise idle workers are locked too, but never workers busy elsewhere.
+        let free = if complete(existing) {
+            Vec::new()
+        } else {
+            let rows: Vec<Value> = sqlx::query_scalar(&format!(
+                "SELECT {NODE} FROM nodes n WHERE n.lease_expires_at>clock_timestamp() \
+                 AND n.shutdown_requested_at IS NULL AND n.pool_run_id IS NULL \
+                 AND n.desired_run_id IS NULL AND n.active_run_id IS NULL \
+                 ORDER BY n.uuid FOR NO KEY UPDATE"
+            ))
+            .fetch_all(&mut *tx)
+            .await?;
+            rows.into_iter()
+                .map(serde_json::from_value::<RegisteredNode>)
+                .collect::<Result<Vec<_>, _>>()?
+        };
         let (samplers, evaluators) = crate::api::nodes::plan_auto_roles(
             &free,
             &spec.integration_params.sampler_requirements,
@@ -137,11 +266,16 @@ impl PgStore {
         if existing.0 + samplers.len() == 0
             || existing.1 + evaluators.len() < (existing.0 + samplers.len()).max(1) * min_evaluators
         {
+            let (live, draining): (i64, i64) = sqlx::query_as(
+                "SELECT count(*),count(*) FILTER (WHERE pool_run_id IS NULL AND active_run_id IS NOT NULL)
+                 FROM nodes WHERE lease_expires_at>clock_timestamp() AND shutdown_requested_at IS NULL",
+            )
+            .fetch_one(&mut *tx)
+            .await?;
             return Ok(
                 json!({"run_id":id,"start":{"state":"blocked","error":{"code":"workers_unavailable","retryable":true,
                 "message":"Waiting for a complete compatible worker group to become idle; no workers were claimed."},
-                "availability":{"live":nodes.len(),"idle":free.len(),
-                "draining":nodes.iter().filter(|n|n.pool_assignment.is_none() && n.current_assignment.is_some()).count(),
+                "availability":{"live":live,"idle":free.len(),"draining":draining,
                 "compatible_idle_samplers":free.iter().filter(|n|crate::api::nodes::capabilities_satisfy(&n.capabilities,&spec.integration_params.sampler_requirements)).count(),
                 "compatible_idle_evaluators":free.iter().filter(|n|crate::api::nodes::capabilities_satisfy(&n.capabilities,&spec.integration_params.evaluator_requirements)).count(),"assigned_samplers":existing.0,"assigned_evaluators":existing.1,
                 "sampler_requirements":spec.integration_params.sampler_requirements,"evaluator_requirements":spec.integration_params.evaluator_requirements}}}),
@@ -158,8 +292,25 @@ impl PgStore {
                 assignments.push(json!({"worker":node.name,"role":role}));
             }
         }
-        sqlx::query("UPDATE nodes SET desired_run_id=pool_run_id,desired_role=pool_role,updated_at=now() WHERE pool_run_id=$1 AND desired_run_id IS NULL AND lease_expires_at>now() AND shutdown_requested_at IS NULL")
-            .bind(id).execute(&mut *tx).await?;
+        // The pool is still locked. A late heartbeat can only reclaim a slot
+        // that the new assignment leaves free, including after restoration.
+        let spare = cap.unwrap_or(usize::MAX) - existing.1 - evaluators.len();
+        let replaced = PoolRow::replaced(&pool, !samplers.is_empty(), spare);
+        sqlx::query(
+            "UPDATE nodes SET pool_run_id=NULL,pool_role=NULL,desired_run_id=NULL,desired_role=NULL,
+             active_run_id=NULL,active_role=NULL,resume_requested=false,updated_at=now() WHERE name=ANY($1)",
+        )
+        .bind(&replaced)
+        .execute(&mut *tx)
+        .await?;
+        // Cover brief lapses too, excluding the reservations just released.
+        let disabled = pool
+            .iter()
+            .filter(|row| row.resumable && row.node.desired_assignment.is_none())
+            .map(|row| row.node.name.as_str())
+            .collect::<Vec<_>>();
+        sqlx::query("UPDATE nodes SET desired_run_id=pool_run_id,desired_role=pool_role,updated_at=now() WHERE name=ANY($1) AND pool_run_id IS NOT NULL")
+            .bind(&disabled).execute(&mut *tx).await?;
         super::super::connection_budget::check_worker_connection_budget(&mut tx, 0).await?;
         sqlx::query(RECORD_START).bind(id).execute(&mut *tx).await?;
         tx.commit().await?;

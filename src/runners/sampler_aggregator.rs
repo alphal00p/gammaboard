@@ -137,6 +137,17 @@ pub enum RunnerError {
     Store(#[from] StoreError),
 }
 
+/// Store failures keep their classification (database, fenced writes, retried
+/// activation) for the node supervisor; engine failures are internal errors.
+impl From<RunnerError> for StoreError {
+    fn from(error: RunnerError) -> Self {
+        match error {
+            RunnerError::Store(error) => error,
+            error => StoreError::store(error.to_string()),
+        }
+    }
+}
+
 pub struct SamplerAggregatorRunner<S> {
     epoch: String,
     epoch_started_at: chrono::DateTime<chrono::Utc>,
