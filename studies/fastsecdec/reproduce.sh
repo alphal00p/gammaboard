@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 package="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-root="$(cd "$package/../../.." && pwd)"
+root="$(cd "$package/../.." && pwd)"
 output=""
 forward=()
 while (($#)); do

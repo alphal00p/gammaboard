@@ -37,3 +37,6 @@ references. Templates become database runs only when explicitly created.
 [The performance baseline](baseline.md) lists current reference numbers. The remaining
 [validation records](validation/README.md) keep their original revisions and settings;
 use the guides above for current behavior.
+
+[Studies](../studies/README.md) rerun the experiments behind published results and
+regenerate their tables and figures.

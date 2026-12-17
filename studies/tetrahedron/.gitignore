@@ -1,0 +1,8 @@
+.venv/
+# Only the recorded data of the published run is kept; `./reproduce.sh
+# --plot-only` regenerates the summary, tables and figure from it.
+results/*
+!results/full/
+results/full/*
+!results/full/repetitions.jsonl
+!results/full/provenance.json

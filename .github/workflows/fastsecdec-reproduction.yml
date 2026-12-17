@@ -32,7 +32,7 @@ jobs:
           REPRO_SAMPLES: ${{ inputs.samples }}
           CARGO_BUILD_JOBS: '2'
         run: |
-          process_api/examples/fastsecdec/reproduce.sh \
+          studies/fastsecdec/reproduce.sh \
             --samples "$REPRO_SAMPLES" --output "$RUNNER_TEMP/fastsecdec-results"
       - name: Preserve reproduction evidence
         if: always()

@@ -1,0 +1,29 @@
+{
+  "config": {
+    "repetitions": 100,
+    "train_samples": 1048576,
+    "inference_samples": 131072,
+    "base_seed": 20261217
+  },
+  "sessions": [
+    {
+      "started_utc": "2026-12-17T10:47:50Z",
+      "source_revision": "73b6af40323bcbfcd885069e5c730a91b65afb36",
+      "uncommitted_changes": [
+        "?? paper/"
+      ],
+      "service_build": {
+        "build_id": "0.3.0:73b6af40323bcbfcd885069e5c730a91b65afb36:symbolica",
+        "features": [
+          "symbolica"
+        ],
+        "git_revision": "73b6af40323bcbfcd885069e5c730a91b65afb36",
+        "model_version": 22,
+        "version": "0.3.0"
+      },
+      "postgresql": "pg_ctl (PostgreSQL) 17.9",
+      "python": "3.13.12",
+      "platform": "Linux-6.18.45-x86_64-with-glibc2.42"
+    }
+  ]
+}

@@ -1,0 +1,5 @@
+# A few small repetitions that exercise the whole pipeline; not a measurement.
+repetitions = 4
+train_samples = 32768
+inference_samples = 8192
+base_seed = 1

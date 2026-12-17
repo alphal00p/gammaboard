@@ -12,7 +12,7 @@ process protocol and SDK as real integrations.
 | [Rust evaluator](rust_evaluator/README.md) | The Rust SDK on a nested, ragged domain | Rust; optionally Apptainer |
 | [Rust sampler](../rust/examples/uniform_sampler.rs) | The Rust SDK sampler trait with exact snapshot recovery | Rust |
 | [Rust GammaLoop wrapper](rust_gammaloop/README.md) | Native/process comparison, complex values and observable bundles | GammaLoop-enabled wrapper; values-only host needs no GammaLoop |
-| [FastSecDec](fastsecdec/README.md) | Native sector kernels, padded/explicit dimensions, analytic checks and portable result archives | Pinned Rust + Python + PostgreSQL |
+| [FastSecDec](../../studies/fastsecdec/README.md) | Native sector kernels, padded/explicit dimensions, analytic checks and portable result archives | Pinned Rust + Python + PostgreSQL |
 
 From the repository root, install the Python SDK in the environment used by the
 workers:

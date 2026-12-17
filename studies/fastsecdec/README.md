@@ -11,7 +11,7 @@ GammaLoop or Symbolica features; the external worker has its own algebra stack.
 From a full GammaBoard Git checkout, with the native prerequisites below installed:
 
 ```bash
-cd process_api/examples/fastsecdec
+cd studies/fastsecdec
 ./reproduce.sh --output "$PWD/results/paper"
 ```
 

@@ -17,7 +17,7 @@ import time
 import tomllib
 
 PACKAGE = Path(__file__).resolve().parent
-ROOT = PACKAGE.parents[2]
+ROOT = PACKAGE.parents[1]
 COMPONENTS = ['eps_m2', 'eps_m1', 'eps_0']
 
 
@@ -143,7 +143,7 @@ allow_loopback_origins = true
     # Source hashes remain authoritative even before a paper release is committed.
     relevant = [ROOT/'Cargo.toml', ROOT/'Cargo.lock', ROOT/'build.rs']
     for folder in ['src','crates/gb/src','migrations','resources/templates','process_api/python/src',
-                   'process_api/python/native','process_api/rust/src','process_api/examples/rust_gammaloop/src','process_api/examples/fastsecdec/src']:
+                   'process_api/python/native','process_api/rust/src','process_api/examples/rust_gammaloop/src','studies/fastsecdec/src']:
         relevant.extend(p for p in (ROOT/folder).rglob('*') if p.is_file() and '__pycache__' not in p.parts and p.suffix != '.so')
     relevant.extend([ROOT/'process_api/python/Cargo.toml', ROOT/'process_api/python/Cargo.lock',
                      PACKAGE/'Cargo.toml', PACKAGE/'Cargo.lock', PACKAGE/'reproduce.py', PACKAGE/'run.toml.in',

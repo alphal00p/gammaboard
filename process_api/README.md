@@ -230,7 +230,7 @@ inconclusive required check, `130` interrupted.
 
 ## Working examples
 
-- [FastSecDec reference integration](examples/fastsecdec/README.md): a standalone,
+- [FastSecDec reference integration](../studies/fastsecdec/README.md): a standalone,
   Git-pinned Rust adapter with both sector coordinate modes, analytic numerical
   checks, and a reproduction script that owns and cleans up its instance.
 
