@@ -139,6 +139,33 @@ python -m benchmarks amortization --workers 1 --wait 16 --target-batch-seconds 0
 CPU groups are disjoint but the host is not reserved exclusively. Use `--help`
 for targeted overrides; explicit settings must fit the machine.
 
+## Two-node scaling
+
+The frontier on one host stops at the cores the evaluators share. To show where
+the pipeline itself saturates, `--evaluator-launcher` starts the evaluators on
+another machine and leaves this one to PostgreSQL, the service and the sampler:
+
+```bash
+sbatch --account=... --export=ALL,GAMMABOARD_BINARY=/path/to/gammaboard benchmarks/scaling.sbatch
+```
+
+[scaling.sbatch](../benchmarks/scaling.sbatch) asks for two exclusive nodes and
+runs the dense frontier of [scaling.toml](../benchmarks/scaling.toml): 16 to 2048
+mock evaluators at 5 µs, 200 µs and 5 ms per sample, feedback off and on, three
+repetitions. The database is created on the first node's local scratch and
+discarded; results go to `results/scaling-<job>` on the shared filesystem. The
+evaluators only sleep, so one machine holds all of them; the report lists the
+busiest evaluator machine's CPU use per configuration (`evaluator_host_cpu_busy`)
+to confirm it. `--nodes=3` splits the evaluators over two machines as a
+cross-check. The curves measure pipeline capacity, not parallel CPU efficiency.
+
+Without SLURM, an empty launcher runs the evaluators on this host over TCP:
+
+```bash
+python -m benchmarks frontier --dense --suite benchmarks/scaling.toml --workers 16 64 \
+    --database-host 127.0.0.1 --evaluator-launcher '' --output results/scaling-local
+```
+
 ## Interpret results
 
 **Frontier:** the standalone command runs zero-delay evaluator doublings from 1

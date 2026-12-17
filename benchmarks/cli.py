@@ -54,7 +54,26 @@ def parser():
     )
     cli.add_argument("--suite", type=Path, default=ROOT / "benchmarks/frontier.toml")
     cli.add_argument(
-        "--max-evaluators", type=int, help="frontier count cap (default 512; quick 64)"
+        "--max-evaluators",
+        type=int,
+        help="frontier count cap (default the suite's largest; quick 64)",
+    )
+    cli.add_argument(
+        "--dense",
+        action="store_true",
+        help="frontier: every evaluator count of the suite at one batch size per delay",
+    )
+    cli.add_argument(
+        "--evaluator-launcher",
+        action="append",
+        default=[],
+        metavar="COMMAND",
+        help="frontier: command prefix that runs the evaluators on another machine, "
+        "e.g. 'srun --nodelist=NODE ...'; repeat to split them over machines",
+    )
+    cli.add_argument(
+        "--database-host",
+        help="frontier: this machine's address as seen by --evaluator-launcher machines",
     )
     cli.add_argument(
         "--workers", type=int, nargs="+", help="explicit frontier or amortization evaluator counts"
@@ -158,10 +177,12 @@ def frontier_suite(args):
     if count < 3:
         raise ValueError("frontier requires at least three physical cores")
     maximum = (
-        args.max_evaluators if args.max_evaluators is not None else (64 if args.quick else 512)
+        args.max_evaluators
+        if args.max_evaluators is not None
+        else (64 if args.quick else max(suite["workers"]))
     )
-    if not 1 <= maximum <= 512:
-        raise ValueError("--max-evaluators must be 1..512")
+    if not 1 <= maximum <= 2048:
+        raise ValueError("--max-evaluators must be 1..2048")
     suite["workers"] = args.workers or ([1, 4, 16, maximum] if args.quick else suite["workers"])
     if args.workers and (
         len(args.workers) != len(set(args.workers))

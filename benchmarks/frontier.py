@@ -7,6 +7,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shlex
 import statistics
 import subprocess
 import time
@@ -79,7 +80,7 @@ def validate(suite):
     buffers = suite.get("database_shared_buffers", "256MB")
     if not isinstance(buffers, str) or not re.fullmatch(r"[1-9][0-9]*(MB|GB)", buffers):
         raise ValueError("database_shared_buffers must be a positive size in MB or GB")
-    for name, low, high, integral in [("eval_us", 0, 100000, False), ("workers", 1, 512, True)]:
+    for name, low, high, integral in [("eval_us", 0, 100000, False), ("workers", 1, 2048, True)]:
         values = suite[name]
         if (
             not values
@@ -103,7 +104,7 @@ def validate(suite):
         ("max_batch_size", 16, 16777216),
         ("max_generation_size", 16, 16777216),
         ("sample_memory_budget", 1024, 2147483648),
-        ("infrastructure_cores", 2, 16),
+        ("infrastructure_cores", 2, 256),
         ("measurement_seconds", 6, 120),
         ("max_batch_seconds", 0.1, 30),
         ("sampler_min_tick_time_ms", 0, 100),
@@ -131,13 +132,13 @@ def validate(suite):
         not isinstance(large, dict)
         or set(large) != {"workers", "seconds"}
         or type(large["workers"]) is not int
-        or not 1 <= large["workers"] <= 512
+        or not 1 <= large["workers"] <= 2048
         or type(large["seconds"]) not in (int, float)
         or not math.isfinite(large["seconds"])
         or not suite["measurement_seconds"] <= large["seconds"] <= 120
     ):
         raise ValueError(
-            "large_fleet_measurement must be {workers = 1..512, seconds = measurement_seconds..120}"
+            "large_fleet_measurement must be {workers = 1..2048, seconds = measurement_seconds..120}"
         )
     return suite
 
@@ -536,6 +537,16 @@ def summarize(records):
                 batches_per_second=statistics.median(r["batches_per_second"] for r in group),
                 rss_bytes=max(r["rss_bytes"] for r in group),
                 window_load_1m=window_load_1m(group),
+                evaluator_hosts_busy=max(
+                    (
+                        busy
+                        for r in group
+                        for busy in (r.get("window_load_average") or {}).get(
+                            "evaluator_hosts_busy", []
+                        )
+                    ),
+                    default=None,
+                ),
             )
         )
     envelope = []
@@ -783,8 +794,9 @@ class LiveRun:
         )
 
     def observe(self, duration):
-        """One telemetry window and the host load average at both of its ends."""
-        start = os.getloadavg()
+        """One telemetry window, the host load average at both of its ends and,
+        for evaluators on other machines, how busy those machines' CPUs were."""
+        start, cpu = os.getloadavg(), self.session.evaluator_host_cpu()
         measured = self.session.cli(
             "run",
             "performance",
@@ -797,7 +809,12 @@ class LiveRun:
             "60s",
             timeout=duration + 20,
         )
-        return measured, dict(start=list(start), end=list(os.getloadavg()))
+        load = dict(start=list(start), end=list(os.getloadavg()))
+        if cpu:
+            load["evaluator_hosts_busy"] = bench.busy_fractions(
+                cpu, self.session.evaluator_host_cpu()
+            )
+        return measured, load
 
 
 class Measurements:
@@ -862,22 +879,32 @@ def execute(args):
     if args.budget:
         suite["budget_seconds"] = args.budget
         validate(suite)
-    design = getattr(args, "design", None) or ("explicit" if args.points else "sparse")
+    design = getattr(args, "design", None) or (
+        "explicit" if args.points else "dense" if args.dense else "sparse"
+    )
     points = (
         [Point(**p) for p in json.loads(args.points.read_text())]
         if args.points
         else dense_points(suite) if design == "dense" else sparse_points(suite)
     )
     validate_points(points, suite)
+    launchers = [shlex.split(launcher) for launcher in args.evaluator_launcher]
+    if bool(launchers) != bool(args.database_host):
+        raise ValueError("--evaluator-launcher and --database-host go together")
     repetitions = suite.get("repetitions", 1)
     candidates = bench.physical_cpus()
     if getattr(args, "cpu_limit", None):
         candidates = bench.idle_cpus(candidates, args.cpu_limit)
     loads = bench.core_loads(candidates)
     workers = sorted(suite["workers"])
-    infrastructure, evaluator_cpus = worker_cpus(
-        candidates, loads, workers, suite["infrastructure_cores"], suite.get("evaluator_cores")
-    )
+    if launchers:
+        # The evaluators run elsewhere; this machine is all infrastructure.
+        infrastructure = bench.by_load(candidates, loads)[: suite["infrastructure_cores"]]
+        evaluator_cpus = []
+    else:
+        infrastructure, evaluator_cpus = worker_cpus(
+            candidates, loads, workers, suite["infrastructure_cores"], suite.get("evaluator_cores")
+        )
     sampler_count = suite.get("sampler_io_threads", 1)
     if sampler_count >= len(infrastructure):
         raise ValueError("infrastructure cores must cover sampler I/O threads plus a database core")
@@ -914,6 +941,8 @@ def execute(args):
         suite=suite,
         workers=workers,
         evaluator_cpus=evaluator_cpus,
+        evaluator_launchers=launchers,
+        database_host=args.database_host,
         sampler_cpu=infrastructure[0],
         sampler_cpus=sampler_cpus,
         database_cpus=database_cpus,
@@ -933,7 +962,12 @@ def execute(args):
             if line.startswith("model name")
         ),
         rate_source="sampler accepted-sample delta / sampler monotonic telemetry interval",
-        scope=f"Shared host; batch sleeps simulate evaluation latency without CPU arithmetic. Evaluator processes share {len(set(evaluator_cpus))} physical cores; no core reservation or exclusive-host ceiling claim.",
+        scope="Batch sleeps simulate evaluation latency without CPU arithmetic. "
+        + (
+            f"Database, service and sampler have {len(infrastructure)} cores of this machine; all evaluator processes run on {len(launchers)} other machine(s). Pipeline capacity, not parallel CPU efficiency."
+            if launchers
+            else f"Shared host. Evaluator processes share {len(set(evaluator_cpus))} physical cores; no core reservation or exclusive-host ceiling claim."
+        ),
         load_average=os.getloadavg(),
     )
     bench.write_json(output / "manifest.json", manifest)
@@ -954,9 +988,12 @@ def execute(args):
             database_directory=args.database_directory,
             keep_instance=(args.keep_instance / args.command) if args.keep_instance else None,
             shared_buffers=suite.get("database_shared_buffers", "256MB"),
+            host=args.database_host,
         ) as session:
             session.single_run = len(points) == 1
             session.start_pinned_workers(evaluator_cpus, sampler_cpus)
+            if launchers:
+                session.start_remote_evaluators(launchers, max(workers))
             measurements = Measurements(session, output, suite, workers)
             jobs = [
                 (repeat, point)

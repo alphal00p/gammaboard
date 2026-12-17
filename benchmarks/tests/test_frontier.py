@@ -63,7 +63,7 @@ class FrontierTests(unittest.TestCase):
             ("eval_us", [float("nan")]),
             ("eval_us", [-1]),
             ("workers", [1, 1]),
-            ("workers", [1024]),
+            ("workers", [4096]),
             ("modes", ["inference"]),
             ("budget_seconds", 0),
             ("unknown", 4),
@@ -96,7 +96,7 @@ class FrontierTests(unittest.TestCase):
             dict(workers=64),
             dict(workers=64, seconds=24, extra=1),
             dict(workers=0, seconds=24),
-            dict(workers=513, seconds=24),
+            dict(workers=2049, seconds=24),
             dict(workers=64.0, seconds=24),
             dict(workers=True, seconds=24),
             dict(workers=64, seconds=11),  # shorter than measurement_seconds
@@ -119,15 +119,46 @@ class FrontierTests(unittest.TestCase):
         from types import SimpleNamespace
 
         calls = []
-        session = SimpleNamespace(cli=lambda *args, **kw: calls.append(args) or {"valid": True})
+        session = SimpleNamespace(
+            cli=lambda *args, **kw: calls.append(args) or {"valid": True},
+            evaluator_host_cpu=lambda: [],
+        )
         live = f.LiveRun(session, Path("unused"), self.suite, "materialized", 0.0)
         live.run = 7
-        loads = iter([(10.0, 11.0, 12.0), (20.0, 21.0, 22.0)])
+        loads = iter([(10.0, 11.0, 12.0), (20.0, 21.0, 22.0)] * 2)
         with patch.object(f.os, "getloadavg", lambda: next(loads)):
             measured, load = live.observe(24)
-        self.assertEqual(measured, {"valid": True})
-        self.assertEqual(load, dict(start=[10.0, 11.0, 12.0], end=[20.0, 21.0, 22.0]))
-        self.assertIn("24s", calls[0])
+            self.assertEqual(measured, {"valid": True})
+            self.assertEqual(load, dict(start=[10.0, 11.0, 12.0], end=[20.0, 21.0, 22.0]))
+            self.assertIn("24s", calls[0])
+            # Evaluators on two other machines: busy share of each machine's CPU time.
+            readings = iter([[(100, 1000), (0, 500)], [(150, 1200), (450, 1000)]])
+            session.evaluator_host_cpu = lambda: next(readings)
+            _, load = live.observe(24)
+        self.assertEqual(load["evaluator_hosts_busy"], [0.25, 0.9])
+
+    def test_remote_evaluators_are_split_evenly_and_reach_the_database_by_address(self):
+        from unittest.mock import MagicMock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp)
+            session = f.bench.Session(
+                Path("/bin/gammaboard"), output, 600, 150, database_directory=tmp, host="node-a"
+            )
+            self.assertIn('listen_addresses="127.0.0.1,node-a"', session.instance.read_text())
+            worker = tomllib.loads(session.worker_instance.read_text())
+            self.assertEqual(
+                worker["database"],
+                dict(mode="external", url="postgresql://postgres@node-a:5550/gammaboard_db"),
+            )
+            session.cli = lambda *args, **kw: []
+            session.wait_registered = MagicMock()
+            with patch.object(f.bench.subprocess, "Popen") as popen:
+                session.start_remote_evaluators([["srun", "-w", "b"], ["srun", "-w", "c"]], 5)
+            commands = [call.args[0] for call in popen.call_args_list]
+            self.assertEqual([c[:3] for c in commands], [["srun", "-w", "b"], ["srun", "-w", "c"]])
+            self.assertEqual([c[-2:] for c in commands], [["bench-e-0", "3"], ["bench-e-1", "2"]])
+            session.wait_registered.assert_called_once_with(5, 61.25)
 
     def test_summary_and_report_show_window_load_only_where_read(self):
         from benchmarks import frontier_plots

@@ -38,6 +38,11 @@ def report(directory):
                 repetitions=winner["trials"],
                 batches_per_second=winner["batches_per_second"],
                 host_load_1m=load_text(winner["window_load_1m"]),
+                **(
+                    {}
+                    if winner.get("evaluator_hosts_busy") is None
+                    else dict(evaluator_host_cpu_busy=f'{winner["evaluator_hosts_busy"]:.0%}')
+                ),
             )
         )
         bench.write_json(

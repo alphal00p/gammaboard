@@ -157,11 +157,14 @@ class Session:
         worker_environments=None,
         worker_arguments=None,
         database_name="gammaboard_db",
+        host=None,
     ):
         """A private deployment: API on 4000+offset, PostgreSQL on 5400+offset.
 
         worker_environments/worker_arguments map a pinned worker's name to extra
         environment variables / global service arguments (before `node run`).
+        host is this machine's address for evaluators on other machines (see
+        start_remote_evaluators); `output` must then be on a filesystem they share.
         """
         self.binary, self.output, self.offset = binary, output, offset
         self.deadline = time.monotonic() + budget - 90  # Reserve graceful worker/database shutdown.
@@ -192,13 +195,29 @@ data_dir={json.dumps(str(self.directory/"resources/db/postgres"))}
 socket_dir={json.dumps(str(self.directory/"socket"))}
 [database.tuning]
 max_connections={max_connections}
+listen_addresses={json.dumps(",".join(dict.fromkeys(["127.0.0.1", host or "127.0.0.1"])))}
 {f'shared_buffers={json.dumps(shared_buffers)}' if shared_buffers else ''}
 [server]
 api_port={4000+offset}
 dashboard_dir={json.dumps(str(ROOT/"dashboard/build"))}
 ''')
+        if host:
+            # Remote evaluators reach only the database; their files stay below `output`.
+            self.worker_instance = output / "worker-instance.toml"
+            self.worker_instance.write_text(f'''name="benchmark-worker"
+[paths]
+state_dir={json.dumps(str(output/"evaluators/control"))}
+log_dir={json.dumps(str(output/"evaluators/logs"))}
+temp_dir={json.dumps(str(output/"evaluators/tmp"))}
+template_dir={json.dumps(str(ROOT/"resources/templates"))}
+resource_roots=[{json.dumps(str(output/"evaluators/resources"))}]
+[database]
+mode="external"
+url={json.dumps(f"postgresql://postgres@{host}:{5400+offset}/{database_name}")}
+''')
         self.infrastructure_cpus = infrastructure_cpus
         self.workers = []
+        self.launchers = []
         self.worker_environments = worker_environments or {}
         self.worker_arguments = worker_arguments or {}
 
@@ -356,14 +375,76 @@ dashboard_dir={json.dumps(str(ROOT/"dashboard/build"))}
                         env={**os.environ, **self.worker_environments.get(name, {})},
                     )
                 )
-        deadline = min(self.deadline, time.monotonic() + 60)
+        self.wait_registered(len(nodes), 60)
+
+    def wait_registered(self, count, seconds):
+        deadline = min(self.deadline, time.monotonic() + seconds)
         while time.monotonic() < deadline:
             if any(worker.poll() is not None for worker in self.workers):
-                raise RuntimeError("a pinned worker exited; inspect its log")
-            if len(self.cli("worker", "list")) == len(nodes):
+                raise RuntimeError("a worker process exited; inspect its log")
+            if len(self.cli("worker", "list")) == count:
                 return
             time.sleep(0.25)
-        raise TimeoutError("pinned worker registration timed out")
+        raise TimeoutError("worker registration timed out")
+
+    def start_remote_evaluators(self, launchers, count):
+        """Start `count` evaluators, split evenly over the launchers' machines.
+
+        A launcher is a command prefix that runs its arguments, unchanged, on
+        another machine (`srun --nodelist=...`); an empty one runs them here.
+        Each launcher starts one shell that owns its share of the fleet.
+        """
+        registered = len(self.cli("worker", "list"))
+        logs = self.output / "evaluators"
+        logs.mkdir()
+        self.launchers = launchers
+        for index, launcher in enumerate(launchers):
+            share = count // len(launchers) + (index < count % len(launchers))
+            with (logs / f"launcher-{index}.log").open("w") as log:
+                self.workers.append(
+                    subprocess.Popen(
+                        [*launcher, "sh", "-c", EVALUATOR_FLEET, "fleet", self.binary,
+                         self.worker_instance, logs, f"bench-e-{index}", str(share)],
+                        cwd=ROOT,
+                        stdin=subprocess.DEVNULL,
+                        stdout=log,
+                        stderr=subprocess.STDOUT,
+                        start_new_session=True,
+                    )
+                )
+        self.wait_registered(registered + count, 60 + count / 4)
+
+    def evaluator_host_cpu(self):
+        """(busy, total) CPU time counters of every launcher's machine."""
+        counters = []
+        for launcher in self.launchers:
+            line = subprocess.run(
+                [*launcher, "head", "-n1", "/proc/stat"],
+                capture_output=True, text=True, timeout=60, check=True,
+            ).stdout.split()
+            values = [int(value) for value in line[1:9]]
+            counters.append((sum(values) - values[3] - values[4], sum(values)))
+        return counters
+
+
+def busy_fractions(start, end):
+    """Fraction of CPU time spent busy between two evaluator_host_cpu readings."""
+    return [
+        (busy - busy0) / (total - total0)
+        for (busy0, total0), (busy, total) in zip(start, end)
+    ]
+
+
+# Arguments: service binary, worker instance, log directory, name prefix, count.
+EVALUATOR_FLEET = """
+export TOKIO_WORKER_THREADS=1
+for i in $(seq 1 "$5"); do
+    name=$(printf '%s-%04d' "$4" "$i")
+    "$1" --instance "$2" --json node run --name "$name" \\
+        --capability bench_evaluator=1 >"$3/$name.log" 2>&1 &
+done
+wait
+"""
 
 
 def pinned_command(cpus, command):
