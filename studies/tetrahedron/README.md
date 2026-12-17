@@ -67,7 +67,7 @@ budgets are passed through their `replacements`.
 | --- | --- |
 | [experiment.py](experiment.py) | Runs the repetitions on GammaBoard and records them |
 | [analysis.py](analysis.py) | Reference integrals, prediction, statistics, bootstrap; no GammaBoard code |
-| [report.py](report.py) | Writes the summary, table and figure |
+| [report.py](report.py) | Writes the summary, table and figures |
 | [test_analysis.py](test_analysis.py) | Tests of the analysis, seeds and card handling |
 
 `results/<config>/` contains the files below. The repository keeps the first
@@ -79,7 +79,8 @@ two for the published run; `./reproduce.sh --plot-only` writes the others.
 | `provenance.json` | Configuration, source revision, service build, PostgreSQL and Python versions of every session |
 | `summary.json` | Every statistic with 68% and 95% bootstrap intervals, reference integrals, stratum diagnostics |
 | `table.tex` | The LaTeX table |
-| `figure.pdf`, `figure.png` | The figure |
+| `figure.pdf`, `figure.png` | The estimates of every repetition |
+| `geometry.pdf`, `geometry.png` | The curve in output space, coloured by stratum, with the stratum centres |
 
 ## Analysis
 

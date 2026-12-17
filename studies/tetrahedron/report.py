@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Write the summary, the LaTeX table and the figure from the recorded repetitions."""
+"""Write the summary, the LaTeX table and the figures from the recorded repetitions."""
 import argparse
 import json
 from pathlib import Path
@@ -79,6 +79,44 @@ def figure(data, output):
     plt.close(figure)
 
 
+# One colour per stratum, in the order of analysis.CENTERS.
+STRATUM_COLOURS = ("#257de0", "#f47230", "#00b894", "#7c5cd6")
+
+
+def geometry(output):
+    """The curve f(t) in output space, coloured by stratum, with the stratum centres."""
+    plt.rcParams.update({"font.size": 8, "mathtext.fontset": "cm", "axes.linewidth": 0.6})
+    figure = plt.figure(figsize=(3.4, 3.2))
+    axis = figure.add_subplot(projection="3d", computed_zorder=False)
+    corner = np.array([-1.0, 1.0])
+    for a in corner:  # the cube that contains the curve
+        for b in corner:
+            for line in ((corner, [a, a], [b, b]), ([a, a], corner, [b, b]), ([a, a], [b, b], corner)):
+                axis.plot(*line, color="0.75", linewidth=0.5)
+    # Equal steps in t: the curve rests near the centres and crosses between them quickly.
+    t = np.linspace(0, 1, 4001)
+    curve = analysis.integrand(t)
+    strata = analysis.stratum(curve)
+    dots = analysis.integrand((np.arange(512) + 0.5) / 512)
+    for index, (centre, colour) in enumerate(zip(analysis.CENTERS, STRATUM_COLOURS)):
+        inside = np.where(strata == index, 1.0, np.nan)[:, None]
+        axis.plot(*(curve * inside).T, color=colour, linewidth=0.7, alpha=0.6)
+        axis.scatter(*dots[analysis.stratum(dots) == index].T, s=7, color=colour, alpha=0.5, linewidths=0, depthshade=False)
+        axis.scatter(*centre, s=110, facecolor="none", edgecolor=colour, linewidth=1.0, depthshade=False)
+    axis.set(xlabel="$x$", ylabel="$y$", zlabel="$z$", xlim=(-1, 1), ylim=(-1, 1), zlim=(-1, 1),
+             xticks=(-1, 0, 1), yticks=(-1, 0, 1), zticks=(-1, 0, 1))
+    axis.set_box_aspect((1, 1, 1), zoom=0.9)
+    axis.tick_params(pad=-2, labelsize=7)
+    for name in "xyz":
+        getattr(axis, f"{name}axis").labelpad = -6
+        getattr(axis, f"{name}axis").pane.set_alpha(0)
+    axis.grid(False)
+    axis.view_init(elev=24, azim=-48)
+    figure.savefig(output / "geometry.pdf", bbox_inches="tight", pad_inches=0.12)
+    figure.savefig(output / "geometry.png", dpi=300, bbox_inches="tight", pad_inches=0.12)
+    plt.close(figure)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("config", type=Path)
@@ -92,7 +130,8 @@ def main():
     (args.results / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     (args.results / "table.tex").write_text(table(summary["statistics"]))
     figure(data, args.results)
-    print(f"wrote summary.json, table.tex, figure.pdf and figure.png to {args.results}")
+    geometry(args.results)
+    print(f"wrote summary.json, table.tex, figure.* and geometry.* to {args.results}")
 
 
 if __name__ == "__main__":
