@@ -689,7 +689,7 @@ async fn sampler_waits_for_a_held_slot_before_recovering() -> anyhow::Result<()>
     test.resume().await?;
     // A crash on the first attempt never logs a second one.
     test.harness.wait_for("s retries while the slot is held", Duration::from_secs(30), || async {
-        let attempts: i64 = sqlx::query_scalar("SELECT count(*) FROM runtime_logs WHERE node_name='s' AND fields::text LIKE '%current sampler_aggregator%'")
+        let attempts: i64 = sqlx::query_scalar("SELECT count(*) FROM runtime_logs WHERE node_name='s' AND fields::text LIKE '%previous sampler is still active%'")
             .fetch_one(&test.harness.pool).await?;
         Ok(attempts >= 2)
     }).await?;
