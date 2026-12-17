@@ -448,7 +448,7 @@ pub(crate) async fn activate_next_run_task(
 }
 
 pub(crate) async fn update_run_task_progress(
-    pool: &PgPool,
+    connection: &mut PgConnection,
     task_id: i64,
     nr_produced_samples: i64,
     nr_completed_samples: i64,
@@ -466,7 +466,7 @@ pub(crate) async fn update_run_task_progress(
     .bind(task_id)
     .bind(nr_produced_samples)
     .bind(nr_completed_samples)
-    .execute(traffic::write(pool))
+    .execute(traffic::write(connection))
     .await?;
     Ok(())
 }
@@ -516,9 +516,11 @@ async fn flush_task_cpu_time(
     Ok(())
 }
 
-pub(crate) async fn complete_run_task(pool: &PgPool, task_id: i64) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    flush_task_cpu_time(&mut tx, task_id).await?;
+pub(crate) async fn complete_run_task(
+    connection: &mut PgConnection,
+    task_id: i64,
+) -> Result<(), sqlx::Error> {
+    flush_task_cpu_time(connection, task_id).await?;
     sqlx::query(
         r#"
         UPDATE run_tasks
@@ -532,14 +534,13 @@ pub(crate) async fn complete_run_task(pool: &PgPool, task_id: i64) -> Result<(),
         "#,
     )
     .bind(task_id)
-    .execute(traffic::write(&mut *tx))
+    .execute(traffic::write(connection))
     .await?;
-    tx.commit().await?;
     Ok(())
 }
 
 pub(crate) async fn persist_task_measurement_output(
-    pool: &PgPool,
+    connection: &mut PgConnection,
     task_id: i64,
     output: &TaskMeasurementOutput,
 ) -> Result<(), sqlx::Error> {
@@ -557,7 +558,7 @@ pub(crate) async fn persist_task_measurement_output(
     )
     .bind(task_id)
     .bind(output)
-    .execute(traffic::write(pool))
+    .execute(traffic::write(connection))
     .await?;
     Ok(())
 }
@@ -581,20 +582,6 @@ pub(crate) async fn persist_task_controller_output(
     .bind(output)
     .execute(traffic::write(pool))
     .await?;
-    Ok(())
-}
-
-pub(crate) async fn fail_run_task(
-    pool: &PgPool,
-    task_id: i64,
-    reason: &str,
-) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    let failed = fail_run_task_in_transaction(&mut tx, task_id, reason).await?;
-    tx.commit().await?;
-    if failed {
-        discard_failed_task_batches(pool, task_id).await?;
-    }
     Ok(())
 }
 

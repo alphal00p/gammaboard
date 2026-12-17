@@ -49,6 +49,6 @@ pub use tasks::{
     TaskMeasurementOutput, TaskMeasurementSpec, canonical_task_toml, generated_task_name,
 };
 pub use traits::{
-    AggregationStore, ControlPlaneStore, EvaluatorWorkerStore, RunReadStore, RunSpecStore,
-    RunTaskStore, RuntimeLogStore, SamplerWorkerStore, WorkQueueStore,
+    AggregationStore, ControlPlaneStore, EvaluatorWorkerStore, NodeLeaseRenewal, RunReadStore,
+    RunSpecStore, RunTaskStore, RuntimeLogStore, SamplerWorkerStore, WorkQueueStore,
 };

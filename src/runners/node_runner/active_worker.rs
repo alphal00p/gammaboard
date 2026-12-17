@@ -1,4 +1,4 @@
-use crate::core::{ControlPlaneStore, StoreError, WorkerRole};
+use crate::core::{AssignmentTarget, ControlPlaneStore, StoreError, WorkerRole};
 use tracing::warn;
 
 #[derive(Clone)]
@@ -29,13 +29,23 @@ impl<S: ControlPlaneStore + Clone + Send + Sync + 'static> ActiveWorker<S> {
 
     pub(super) async fn mark_active_with_log(&self) -> Result<(), StoreError> {
         self.store
-            .set_current_assignment(&self.node_uuid, self.role, self.run_id)
+            .activate_desired_assignment(
+                &self.node_uuid,
+                AssignmentTarget {
+                    role: self.role,
+                    run_id: self.run_id,
+                },
+            )
             .await
     }
 
-    pub(super) async fn mark_inactive_with_log(&self) {
+    /// A failed clear is retried by the supervisor before it reconciles again.
+    #[must_use]
+    pub(super) async fn mark_inactive_with_log(&self) -> bool {
         if let Err(err) = self.store.clear_current_assignment(&self.node_uuid).await {
             warn!("failed to clear current node assignment: {err}");
+            return false;
         }
+        true
     }
 }

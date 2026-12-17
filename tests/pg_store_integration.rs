@@ -13,6 +13,8 @@ static TEST_LOCK: Mutex<()> = Mutex::const_new(());
 
 #[path = "pg_store_integration/pipeline.rs"]
 mod pipeline;
+#[path = "pg_store_integration/run_admission.rs"]
+mod run_admission;
 
 #[tokio::test]
 #[ignore = "requires an isolated postgres database with project migrations applied"]

@@ -5,7 +5,7 @@ use super::{
 use crate::core::StoreResultExt;
 
 use crate::core::{
-    AggregationStore, BatchTransformConfig, ControlPlaneStore, RunStageSnapshot, RunTask,
+    AggregationStore, BatchTransformConfig, ControlPlaneStore, RunSpec, RunStageSnapshot, RunTask,
     RunTaskStore, StoreError, WorkQueueStore,
 };
 use crate::runners::{
@@ -13,6 +13,7 @@ use crate::runners::{
     stage_context::{HAVANA_HANDOFF_REQUIRED_ERROR, resolve_stage_context},
 };
 use crate::services::stage::resolve_task_source_snapshot;
+use crate::stores::SamplerFence;
 use tracing::{Instrument, debug, error, info, warn};
 
 impl<S: NodeRunnerStore> NodeRunner<S> {
@@ -143,6 +144,10 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
         self.reset_reconcile_backoff();
 
         self.stop_current().await;
+        if self.stale_current_record {
+            // Do not activate another role until the prior release is confirmed.
+            return Ok(());
+        }
 
         let Some((target, runner)) = self.build_reconciled_runner(desired_target).await? else {
             return Ok(());
@@ -290,19 +295,29 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
             target.role,
             target.run_id,
         );
-        worker.mark_active_with_log().await?;
+        // Losing the reply does not tell us whether the claim committed.
+        self.stale_current_record = true;
+        if let Err(err) = worker.mark_active_with_log().await {
+            if matches!(target.role, crate::core::WorkerRole::SamplerAggregator) {
+                // `build_sampler_runner` activated the role before reading
+                // durable state; the assignment changed since, so release it.
+                self.stale_current_record = !worker.mark_inactive_with_log().await;
+            }
+            return Err(err);
+        }
         self.active_runner = Some(ActiveRoleRunner {
             target,
             worker,
             context_span,
             runner,
         });
+        self.stale_current_record = false;
         self.note_role_started();
         Ok(())
     }
 
     async fn build_runner_for_target(
-        &self,
+        &mut self,
         target: AssignmentTarget,
     ) -> Result<Option<Box<dyn RoleRunner>>, StoreError> {
         match target.role {
@@ -414,7 +429,7 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
     }
 
     async fn build_sampler_runner(
-        &self,
+        &mut self,
         target: AssignmentTarget,
     ) -> Result<Option<Box<dyn RoleRunner>>, StoreError> {
         // Two nodes can briefly want one run's sampler: a restarted node keeps
@@ -440,10 +455,14 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
             target.role,
             target.run_id,
         );
+        // Take the run's sampler slot before reading checkpoints or snapshots.
+        // A previous owner then fails its sampler fence; checkpoint recovery
+        // waits for its in-flight writes and rejects a checkpoint they changed.
+        self.stale_current_record = true;
         worker.mark_active_with_log().await?;
         let built = self.build_claimed_sampler_runner(target).await;
         if !matches!(built, Ok(Some(_))) {
-            worker.mark_inactive_with_log().await;
+            self.stale_current_record = !worker.mark_inactive_with_log().await;
         }
         built
     }
@@ -477,10 +496,35 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
             .await?;
         let run_id = target.run_id;
 
-        let Some(mut task) = self.load_active_sampler_task(&role_store, run_id).await? else {
+        let Some(task) = self.load_active_sampler_task(&role_store, run_id).await? else {
             return Ok(None);
         };
 
+        let fence = SamplerFence {
+            node_name: self.node_name.clone(),
+            node_uuid: self.node_uuid.clone(),
+            run_id,
+            task_id: task.id,
+            generation: task.performance_generation,
+        };
+        self.prepare_sampler_runner(
+            spec,
+            role_store.with_sampler_fence(fence.clone()),
+            task,
+            fence,
+        )
+        .await
+    }
+
+    /// Build the sampler of an active role whose store is fenced by `fence`.
+    async fn prepare_sampler_runner(
+        &self,
+        spec: RunSpec,
+        mut role_store: crate::PgStore,
+        mut task: RunTask,
+        mut fence: SamplerFence,
+    ) -> Result<Option<Box<dyn RoleRunner>>, StoreError> {
+        let run_id = fence.run_id;
         role_store.select_database_task(task.id);
         crate::runners::activity::context(run_id, task.id);
         crate::runners::activity::set("initializing runtime");
@@ -601,6 +645,9 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
                 .load_run_task(task.id)
                 .await?
                 .ok_or_else(|| StoreError::store("task disappeared during recovery"))?;
+            // Recovery advanced the generation: it fences the previous instance.
+            fence.generation = task.performance_generation;
+            role_store = role_store.with_sampler_fence(fence);
         }
         let run_progress = role_store
             .load_run_sample_progress(run_id)
@@ -663,10 +710,9 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
         )?;
 
         if needs_initial_checkpoint {
-            runner
-                .save_initial_checkpoint()
-                .await
-                .map_err(|err| StoreError::store(err.to_string()))?;
+            // Keep the database and ownership error classes. Transient
+            // checkpoint failures must not consume the role's failure budget.
+            runner.save_initial_checkpoint().await?;
         }
         info!("sampler-aggregator worker started");
         Ok(Some(Box::new(runner)))
@@ -754,6 +800,6 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
         if let Err(err) = active_runner.runner.stop().await {
             warn!("failed to stop role runner cleanly: {err}");
         }
-        active_runner.worker.mark_inactive_with_log().await;
+        self.stale_current_record = !active_runner.worker.mark_inactive_with_log().await;
     }
 }

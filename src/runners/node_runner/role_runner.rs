@@ -1,5 +1,4 @@
 use crate::core::StoreError;
-use crate::core::StoreResultExt;
 use crate::runners::{EvaluatorRunner, EvaluatorRunnerError, RunnerError, SamplerAggregatorRunner};
 use async_trait::async_trait;
 use std::time::Duration;
@@ -49,10 +48,7 @@ impl<S: crate::core::SamplerWorkerStore + Clone + Send + Sync + 'static> RoleRun
                 if done {
                     // Completion performs database I/O too. Preserve store errors
                     // so the supervisor applies the same retry policy as sampling.
-                    self.complete_task().await.map_err(|err| match err {
-                        RunnerError::Store(err) => err,
-                        err => StoreError::store(err.to_string()),
-                    })?;
+                    self.complete_task().await?;
                     return Ok(true);
                 }
                 Ok(false)
@@ -63,21 +59,24 @@ impl<S: crate::core::SamplerWorkerStore + Clone + Send + Sync + 'static> RoleRun
                 Err(err)
             }
             Err(err) => {
-                self.fail_task(&err.to_string()).await.store_err()?;
-                match err {
-                    RunnerError::Store(err) => Err(err),
-                    err => Err(StoreError::store(err.to_string())),
+                if let Err(fail_err) = self.fail_task(&err.to_string()).await {
+                    // A role that lost its sampler fence cannot fail the task:
+                    // restore the role instead of failing the run.
+                    let fail_err = StoreError::from(fail_err);
+                    if fail_err.is_retry_activation() {
+                        return Err(fail_err);
+                    }
+                    return Err(StoreError::store(fail_err.to_string()));
                 }
+                Err(err.into())
             }
         }
     }
 
     async fn stop(&mut self) -> Result<(), StoreError> {
-        match SamplerAggregatorRunner::persist_state(self).await {
-            Ok(()) => Ok(()),
-            Err(RunnerError::Store(err)) => Err(err),
-            Err(err) => Err(StoreError::store(err.to_string())),
-        }
+        SamplerAggregatorRunner::persist_state(self)
+            .await
+            .map_err(StoreError::from)
     }
 
     fn min_tick_time(&self) -> Duration {

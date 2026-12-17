@@ -3,25 +3,54 @@
 //! A `node run` process is role-agnostic. Desired role/run comes from DB.
 //! The supervisor loop polls desired assignment, reconciles one in-process role runner,
 //! and ticks it until desired assignment changes or the role finishes.
+//!
+//! # Lease contract
+//!
+//! A background task renews the node lease every `announce_interval`, measured
+//! between send times, and abandons an attempt after `announce_timeout`. A
+//! renewal sent at `t` that succeeds extends the lease to at least
+//! `t + lease_duration` (`announce_node`). The active role may run until
+//! `t + lease_duration - lease_stop_margin` for the latest such `t`. Renewals
+//! are sequential, so the next one is sent by `t + max(announce_interval,
+//! announce_timeout)`; the configuration requires that it can still succeed
+//! before the deadline, so a role stops only when a renewal fails or times out.
+//! A discontinuity invalidates the in-memory role. At the next poll the
+//! supervisor drops it without a final checkpoint. Synchronous work cannot be
+//! preempted, so a later heartbeat must never hide an intervening lapse.
+//! Database ownership checks protect writes already in flight.
+//!
+//! The node then only keeps renewing. Once a renewal succeeds again, it re-reads
+//! shutdown requests, clears the abandoned role's current-assignment record and
+//! reconciles its desired assignment afresh, so a role restarts only while it is
+//! still desired. The node exits with an error when no renewal succeeds within
+//! `lease_recovery_timeout` of the last success, or when a renewal fails with a
+//! non-database error.
 
 mod active_worker;
 mod reconcile;
 mod role_runner;
+#[cfg(test)]
+mod tests;
 
+use crate::core::traits::{NODE_INTENT_RETENTION, NODE_LEASE};
 use crate::core::{
-    AggregationStore, AssignmentTarget, ControlPlaneStore, NodeCapabilities, RunReadStore,
-    RunSpecStore, RunTaskStore, StoreError, WorkQueueStore, WorkerRole,
+    AggregationStore, AssignmentTarget, ControlPlaneStore, NodeCapabilities, NodeLeaseRenewal,
+    RunReadStore, RunSpecStore, RunTaskStore, StoreError, WorkQueueStore, WorkerRole,
 };
+use crate::runners::activity::{self, CURRENT};
 use crate::runners::{TaskControlLoop, TaskControlLoopConfig, role_db_pool_size};
 use crate::stores::init_pg_store;
 use rand::Rng;
-use std::time::{Duration, Instant};
-use tokio::{
-    sync::{mpsc, watch},
-    task::JoinHandle,
-    time::sleep,
-};
-use tracing::{Instrument, info, warn};
+use std::future;
+use std::pin::Pin;
+use std::time::Duration;
+use tokio::signal;
+#[cfg(unix)]
+use tokio::signal::unix::{self, SignalKind};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use tokio::time::{self, Instant, Sleep};
+use tracing::{Instrument, Level, Span, debug, error, info, span, warn};
 use uuid::Uuid;
 
 use self::active_worker::ActiveWorker;
@@ -38,9 +67,23 @@ pub struct NodeRunnerConfig {
     pub reconcile_initial_backoff: Duration,
     pub reconcile_backoff_factor: f64,
     pub reconcile_max_backoff: Duration,
+    /// Period of lease renewals, measured between send times.
     pub announce_interval: Duration,
+    /// Delay before retrying a failed renewal during startup or while the
+    /// lease may still be valid; later retries follow a jittered
+    /// `announce_interval`.
     pub announce_retry_interval: Duration,
+    /// Bound on one renewal attempt.
+    pub announce_timeout: Duration,
+    /// Startup only: stop without an error when no announce succeeded this long.
     pub announce_failure_timeout: Duration,
+    /// Lease granted by one successful renewal. Must not exceed the lease that
+    /// `announce_node` grants.
+    pub lease_duration: Duration,
+    /// The active role stops this long before the earliest possible expiry.
+    pub lease_stop_margin: Duration,
+    /// After startup, exit with an error once no renewal succeeded this long.
+    pub lease_recovery_timeout: Duration,
 }
 
 pub trait NodeRunnerStore:
@@ -81,31 +124,259 @@ impl Default for NodeRunnerConfig {
             reconcile_max_backoff: Duration::from_millis(2_000),
             announce_interval: Duration::from_secs(2),
             announce_retry_interval: Duration::from_millis(500),
+            announce_timeout: Duration::from_secs(3),
             announce_failure_timeout: Duration::from_secs(30),
+            // `announce_node` grants 10 s. A role stops 6 s after the last
+            // successful renewal was sent: the next renewal is sent within 3 s
+            // and succeeds within 3 s more, or the role stops 4 s before the
+            // lease can expire.
+            lease_duration: NODE_LEASE,
+            lease_stop_margin: Duration::from_secs(4),
+            lease_recovery_timeout: Duration::from_secs(600),
         }
     }
 }
 
-#[derive(Debug)]
-enum LeaseEvent {
-    Ready,
-    Fatal {
-        startup: bool,
-        retries: u32,
-        last_error: String,
-    },
+impl NodeRunnerConfig {
+    /// How long after a successful renewal was sent the active role may run.
+    fn role_window(&self) -> Duration {
+        self.lease_duration.saturating_sub(self.lease_stop_margin)
+    }
+
+    /// The renewal after a successful one, sent once both the interval and
+    /// that renewal are over, must be able to succeed before the role deadline,
+    /// so that slow but successful renewals never stop a healthy role.
+    fn validate_lease_timing(&self) -> Result<(), StoreError> {
+        if self.lease_duration > NODE_LEASE || self.lease_recovery_timeout > NODE_INTENT_RETENTION {
+            return Err(StoreError::invalid_input(format!(
+                "worker lease and recovery timers must fit the store grant of {NODE_LEASE:?} and retention of {NODE_INTENT_RETENTION:?}"
+            )));
+        }
+        let next_renewal_sent = self.announce_interval.max(self.announce_timeout);
+        if self.lease_stop_margin.is_zero()
+            || next_renewal_sent + self.announce_timeout > self.role_window()
+        {
+            return Err(StoreError::invalid_input(format!(
+                "inconsistent node lease timing: max(announce_interval ({:?}), announce_timeout \
+                 ({:?})) + announce_timeout must not exceed lease_duration ({:?}) - \
+                 lease_stop_margin ({:?}), and the margin must be positive",
+                self.announce_interval,
+                self.announce_timeout,
+                self.lease_duration,
+                self.lease_stop_margin
+            )));
+        }
+        Ok(())
+    }
 }
 
-struct LeaseRenewalHandle {
-    shutdown: watch::Sender<bool>,
-    events: mpsc::UnboundedReceiver<LeaseEvent>,
-    join_handle: JoinHandle<()>,
+/// Lease state published by the renewal task.
+#[derive(Debug, Clone, Default)]
+struct LeaseStatus {
+    /// Incremented on every break in continuity. The watch channel may
+    /// collapse any number of outage and recovery notifications into one.
+    generation: u64,
+    /// Send time of the latest successful renewal: the lease lasts at least
+    /// until this instant plus the lease duration.
+    renewed_at: Option<Instant>,
+    /// Failed renewal attempts since then, and the latest failure.
+    failures: u32,
+    last_error: Option<String>,
+    /// A renewal failed with a non-database error: this process cannot hold
+    /// the lease anymore, and renewal has stopped.
+    rejected: Option<StoreError>,
+}
+
+/// Background lease renewal of this node.
+struct LeaseRenewal {
+    status: watch::Receiver<LeaseStatus>,
+    task: JoinHandle<()>,
+}
+
+impl LeaseRenewal {
+    async fn stop(self) {
+        self.task.abort();
+        if let Err(err) = self.task.await
+            && !err.is_cancelled()
+        {
+            warn!("lease renewal task failed: {err}");
+        }
+    }
+}
+
+/// How waiting for a renewal ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeaseWait {
+    Renewed,
+    Stopped,
+    TimedOut,
+}
+
+/// The supervisor's view of the lease kept by the renewal task.
+struct LeaseMonitor {
+    status: watch::Receiver<LeaseStatus>,
+    /// A new generation is accepted only after the previous role is gone.
+    generation: u64,
+    /// How long after a successful renewal was sent the active role may run.
+    role_window: Duration,
+    /// Role deadline timer, re-armed only when a renewal has moved the deadline.
+    deadline: Pin<Box<Sleep>>,
+}
+
+impl LeaseMonitor {
+    fn new(status: watch::Receiver<LeaseStatus>, role_window: Duration) -> Self {
+        Self {
+            status,
+            generation: 0,
+            role_window,
+            deadline: Box::pin(time::sleep_until(Instant::now())),
+        }
+    }
+
+    fn status(&self) -> LeaseStatus {
+        self.status.borrow().clone()
+    }
+
+    /// Instant from which no role may run, or `None` when none may run at all.
+    fn role_deadline(&self) -> Option<Instant> {
+        Self::deadline_for(&self.status, self.generation, self.role_window)
+    }
+
+    fn deadline_for(
+        status: &watch::Receiver<LeaseStatus>,
+        generation: u64,
+        window: Duration,
+    ) -> Option<Instant> {
+        if status.has_changed().is_err() {
+            return None;
+        }
+        let status = status.borrow();
+        if status.rejected.is_some() || generation != status.generation {
+            return None;
+        }
+        status.renewed_at.map(|sent| sent + window)
+    }
+
+    fn role_may_run(&self) -> bool {
+        self.role_deadline()
+            .is_some_and(|deadline| Instant::now() < deadline)
+    }
+
+    /// Resolves once the role deadline has passed; renewals meanwhile move it.
+    async fn role_deadline_passed(&mut self) {
+        while let Some(deadline) = self.role_deadline() {
+            if Instant::now() >= deadline {
+                return;
+            }
+            if self.deadline.deadline() != deadline {
+                self.deadline.as_mut().reset(deadline);
+            }
+            tokio::select! {
+                () = self.deadline.as_mut() => {}
+                changed = self.status.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Wait, without touching the database, until a role may run again.
+    async fn wait_for_renewal(
+        &mut self,
+        signals: &mut StopSignals,
+        give_up_at: Instant,
+    ) -> Result<LeaseWait, StoreError> {
+        loop {
+            {
+                let latest = self.status.borrow_and_update();
+                if let Some(err) = latest.rejected.clone() {
+                    return Err(err);
+                }
+                self.generation = latest.generation;
+            }
+            if self.role_may_run() {
+                return Ok(LeaseWait::Renewed);
+            }
+            tokio::select! {
+                biased;
+                () = signals.recv() => return Ok(LeaseWait::Stopped),
+                changed = self.status.changed() => {
+                    if changed.is_err() {
+                        return Err(StoreError::store("lease renewal task exited unexpectedly"));
+                    }
+                }
+                () = time::sleep_until(give_up_at) => return Ok(LeaseWait::TimedOut),
+            }
+        }
+    }
+}
+
+/// Process stop requests: Ctrl-C and, on Unix, SIGTERM.
+struct StopSignals {
+    stop: Pin<Box<dyn Future<Output = ()>>>,
+    fired: bool,
+}
+
+impl StopSignals {
+    fn new(stop: impl Future<Output = ()> + 'static) -> Self {
+        Self {
+            stop: Box::pin(stop),
+            fired: false,
+        }
+    }
+
+    #[cfg(unix)]
+    fn os() -> Result<Self, StoreError> {
+        let mut sigterm = unix::signal(SignalKind::terminate()).map_err(|err| {
+            StoreError::store(format!("failed to install SIGTERM handler: {err}"))
+        })?;
+        Ok(Self::new(async move {
+            tokio::select! {
+                _ = signal::ctrl_c() => info!("stopping node-runner"),
+                _ = sigterm.recv() => info!("stopping node-runner (SIGTERM)"),
+            }
+        }))
+    }
+
+    #[cfg(not(unix))]
+    fn os() -> Result<Self, StoreError> {
+        Ok(Self::new(async {
+            let _ = signal::ctrl_c().await;
+            info!("stopping node-runner");
+        }))
+    }
+
+    /// Resolves once a stop was requested, and immediately from then on.
+    async fn recv(&mut self) {
+        if !self.fired {
+            self.stop.as_mut().await;
+            self.fired = true;
+        }
+    }
+
+    async fn fired_now(&mut self) -> bool {
+        tokio::select! {
+            biased;
+            () = self.recv() => true,
+            () = future::ready(()) => false,
+        }
+    }
+}
+
+/// Whether the supervisor continues after one step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StepOutcome {
+    Continue,
+    Stop,
+    Restart(String),
 }
 
 pub(super) struct ActiveRoleRunner<S: NodeRunnerStore> {
     target: AssignmentTarget,
     worker: ActiveWorker<S>,
-    context_span: tracing::Span,
+    context_span: Span,
     runner: Box<dyn RoleRunner>,
 }
 
@@ -203,6 +474,9 @@ pub struct NodeRunner<S: NodeRunnerStore> {
     active_runner: Option<ActiveRoleRunner<S>>,
     retry_state: RetryState,
     reconcile_backoff: Duration,
+    /// A lapse or inconclusive claim/release may have left an active database
+    /// assignment without a corresponding in-memory runner.
+    stale_current_record: bool,
 }
 
 impl<S: NodeRunnerStore> NodeRunner<S> {
@@ -221,6 +495,7 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
             config,
             active_runner: None,
             retry_state: RetryState::default(),
+            stale_current_record: false,
         }
     }
 
@@ -267,534 +542,540 @@ impl<S: NodeRunnerStore> NodeRunner<S> {
             .map_err(StoreError::from)
     }
 
-    fn spawn_lease_renewal_task(&self) -> LeaseRenewalHandle {
-        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-        let (event_tx, event_rx) = mpsc::unbounded_channel();
+    /// Renew the lease until aborted, publishing every outcome. Telemetry is
+    /// written only between renewals and never delays the next one.
+    fn spawn_lease_renewal_task(&self) -> LeaseRenewal {
+        let (status_tx, status) = watch::channel(LeaseStatus::default());
         let store = self.store.clone();
         let node_name = self.node_name.clone();
         let node_uuid = self.node_uuid.clone();
         let capabilities = self.config.capabilities.clone();
         let announce_interval = self.config.announce_interval;
         let announce_retry_interval = self.config.announce_retry_interval;
-        let announce_failure_timeout = self.config.announce_failure_timeout;
-        let activity = crate::runners::activity::current();
-        let join_handle = tokio::spawn(async move {
-            let mut startup = true;
-            let mut announce_failures = 0u32;
-            let mut announce_failed_at: Option<Instant> = None;
+        let announce_timeout = self.config.announce_timeout;
+        let lease_duration = self.config.lease_duration;
+        let role_window = self.config.role_window();
+        let activity_handle = activity::current();
+        let task = tokio::spawn(async move {
+            let mut failing_since: Option<Instant> = None;
             let mut last_cpu_accounting = Instant::now();
             loop {
-                let announced = tokio::time::timeout(
-                    Duration::from_secs(5),
-                    store.announce_node(&node_name, &node_uuid, &capabilities),
-                )
+                let sent = Instant::now();
+                let registered = status_tx.borrow().renewed_at.is_some();
+                let renewed = time::timeout(announce_timeout, async {
+                    if registered {
+                        store
+                            .renew_node_lease(&node_name, &node_uuid, &capabilities)
+                            .await
+                    } else {
+                        store
+                            .announce_node(&node_name, &node_uuid, &capabilities)
+                            .await
+                            .map(|()| NodeLeaseRenewal::Continuous)
+                    }
+                })
                 .await
-                .unwrap_or_else(|_| Err(StoreError::Database("heartbeat exceeded 5s".into())));
-                match announced {
-                    Ok(()) => {
-                        // Neither write may hold up the next renewal.
-                        if let Some(handle) = &activity {
-                            let snapshot = crate::runners::activity::snapshot(handle);
-                            match tokio::time::timeout(
-                                Duration::from_secs(2),
+                .unwrap_or_else(|_| {
+                    Err(StoreError::Database(format!(
+                        "heartbeat exceeded {}s",
+                        announce_timeout.as_secs_f64()
+                    )))
+                });
+                let next_attempt = match renewed {
+                    Ok(outcome) => {
+                        let generation = {
+                            let last = status_tx.borrow();
+                            let missed_deadline = last
+                                .renewed_at
+                                .is_some_and(|before| Instant::now() >= before + role_window);
+                            last.generation
+                                + u64::from(
+                                    missed_deadline || outcome == NodeLeaseRenewal::Recovered,
+                                )
+                        };
+                        let previous = status_tx.send_replace(LeaseStatus {
+                            generation,
+                            renewed_at: Some(sent),
+                            ..LeaseStatus::default()
+                        });
+                        if let Some(since) = failing_since.take() {
+                            info!(
+                                startup = previous.renewed_at.is_none(),
+                                retries = previous.failures,
+                                downtime_ms = since.elapsed().as_millis() as u64,
+                                "node announce recovered after retries"
+                            );
+                        }
+                        if previous.renewed_at.is_none() {
+                            info!("node startup announce succeeded");
+                        }
+                        let next_attempt = sent + announce_interval;
+                        if let Some(handle) = &activity_handle
+                            && Instant::now() < next_attempt
+                        {
+                            let snapshot = activity::snapshot(handle);
+                            match time::timeout_at(
+                                next_attempt,
                                 store.record_worker_activity(&node_uuid, &snapshot),
                             )
                             .await
                             {
                                 Ok(Ok(())) => {}
-                                Ok(Err(error)) => {
-                                    warn!(%error, "failed to persist worker activity")
-                                }
-                                Err(_) => warn!("persisting worker activity exceeded 2s"),
+                                Ok(Err(err)) => warn!(%err, "failed to persist worker activity"),
+                                Err(_) => debug!(
+                                    "worker activity write outlasted the renewal interval; skipped"
+                                ),
                             }
                         }
-                        if last_cpu_accounting.elapsed() >= CPU_ACCOUNTING_INTERVAL {
-                            match tokio::time::timeout(
-                                Duration::from_secs(2),
+                        if last_cpu_accounting.elapsed() >= CPU_ACCOUNTING_INTERVAL
+                            && Instant::now() < next_attempt
+                        {
+                            match time::timeout_at(
+                                next_attempt,
                                 store.account_node_cpu_time(&node_name, &node_uuid),
                             )
                             .await
                             {
                                 Ok(Ok(())) => last_cpu_accounting = Instant::now(),
-                                Ok(Err(error)) => {
-                                    warn!(%error, "failed to account worker CPU time")
-                                }
-                                Err(_) => warn!("accounting worker CPU time exceeded 2s"),
+                                Ok(Err(err)) => warn!(%err, "failed to account worker CPU time"),
+                                Err(_) => debug!(
+                                    "worker CPU accounting outlasted the renewal interval; skipped"
+                                ),
                             }
                         }
-                        if announce_failures > 0 {
-                            info!(
-                                startup,
-                                retries = announce_failures,
-                                downtime_ms = announce_failed_at
-                                    .map(|failed_at| failed_at.elapsed().as_millis() as u64)
-                                    .unwrap_or(0),
-                                "node announce recovered after retries"
-                            );
-                        }
-                        if startup {
-                            let _ = event_tx.send(LeaseEvent::Ready);
-                            info!("node startup announce succeeded");
-                            startup = false;
-                        }
-                        announce_failures = 0;
-                        announce_failed_at = None;
-                        tokio::select! {
-                            _ = shutdown_rx.changed() => {
-                                if *shutdown_rx.borrow() {
-                                    break;
-                                }
-                            }
-                            _ = sleep(announce_interval) => {}
-                        }
+                        next_attempt
                     }
                     Err(err) => {
-                        announce_failures = announce_failures.saturating_add(1);
-                        let failed_at = *announce_failed_at.get_or_insert_with(Instant::now);
-                        let elapsed = failed_at.elapsed();
-                        let should_log =
-                            announce_failures == 1 || announce_failures.is_multiple_of(10);
-                        if should_log {
+                        let since = *failing_since.get_or_insert(sent);
+                        let rejected = !err.is_database_error();
+                        let mut failures = 0;
+                        let mut renewed_at = None;
+                        status_tx.send_modify(|status| {
+                            status.failures = status.failures.saturating_add(1);
+                            status.last_error = Some(err.to_string());
+                            if rejected {
+                                status.rejected = Some(err.clone());
+                            }
+                            failures = status.failures;
+                            renewed_at = status.renewed_at;
+                        });
+                        if rejected {
+                            error!(
+                                retries = failures,
+                                error = %err,
+                                "node announce was rejected; this process cannot hold the node lease"
+                            );
+                            return;
+                        }
+                        if failures == 1 || failures.is_multiple_of(10) {
                             warn!(
-                                startup,
-                                retries = announce_failures,
-                                elapsed_ms = elapsed.as_millis() as u64,
+                                startup = renewed_at.is_none(),
+                                retries = failures,
+                                elapsed_ms = since.elapsed().as_millis() as u64,
                                 last_error = %err,
                                 "node announce failed; retrying"
                             );
                         }
-                        if elapsed >= announce_failure_timeout {
-                            let _ = event_tx.send(LeaseEvent::Fatal {
-                                startup,
-                                retries: announce_failures,
-                                last_error: err.to_string(),
-                            });
-                            return;
-                        }
-                        tokio::select! {
-                            _ = shutdown_rx.changed() => {
-                                if *shutdown_rx.borrow() {
-                                    break;
-                                }
-                            }
-                            _ = sleep(announce_retry_interval) => {}
-                        }
+                        // Retry quickly while a renewal can still keep the lease,
+                        // then at the jittered renewal cadence, so that workers
+                        // do not reconnect in lockstep after an outage.
+                        let now = Instant::now();
+                        let delay = if renewed_at.is_none_or(|sent| now < sent + lease_duration) {
+                            announce_retry_interval
+                        } else {
+                            announce_interval.mul_f64(rand::rng().random_range(0.75..=1.25))
+                        };
+                        now + delay
                     }
-                }
+                };
+                time::sleep_until(next_attempt).await;
             }
         });
 
-        LeaseRenewalHandle {
-            shutdown: shutdown_tx,
-            events: event_rx,
-            join_handle,
-        }
+        LeaseRenewal { status, task }
     }
 
-    async fn stop_lease_renewal_task(handle: LeaseRenewalHandle) {
-        let LeaseRenewalHandle {
-            shutdown,
-            join_handle,
-            ..
-        } = handle;
-        let _ = shutdown.send(true);
-        if let Err(err) = join_handle.await {
-            warn!("lease renewal task failed to join cleanly: {err}");
-        }
-    }
-
-    async fn wait_for_initial_lease(
-        lease_events: &mut mpsc::UnboundedReceiver<LeaseEvent>,
-        shutdown: &mut std::pin::Pin<
-            &mut impl std::future::Future<Output = Result<(), std::io::Error>>,
-        >,
-        #[cfg(unix)] sigterm: &mut tokio::signal::unix::Signal,
-    ) -> Result<bool, StoreError> {
-        #[cfg(unix)]
-        tokio::select! {
-            _ = shutdown.as_mut() => {
-                info!("stopping node-runner");
-                Ok(false)
-            }
-            _ = sigterm.recv() => {
-                info!("stopping node-runner (SIGTERM)");
-                Ok(false)
-            }
-            event = lease_events.recv() => match event {
-                Some(LeaseEvent::Ready) => Ok(true),
-                Some(LeaseEvent::Fatal { startup, retries, last_error }) => {
-                    warn!(
-                        startup,
-                        retries,
-                        last_error = %last_error,
-                        "node announce failed for too long; shutting down node-runner"
-                    );
-                    Ok(false)
-                }
-                None => Err(StoreError::store("lease renewal task exited before startup completed")),
-            }
-        }
-        #[cfg(not(unix))]
-        tokio::select! {
-            _ = shutdown.as_mut() => {
-                info!("stopping node-runner");
-                Ok(false)
-            }
-            event = lease_events.recv() => match event {
-                Some(LeaseEvent::Ready) => Ok(true),
-                Some(LeaseEvent::Fatal { startup, retries, last_error }) => {
-                    warn!(
-                        startup,
-                        retries,
-                        last_error = %last_error,
-                        "node announce failed for too long; shutting down node-runner"
-                    );
-                    Ok(false)
-                }
-                None => Err(StoreError::store("lease renewal task exited before startup completed")),
-            }
-        }
-    }
-
-    async fn poll_lease_failure(
-        lease_events: &mut mpsc::UnboundedReceiver<LeaseEvent>,
-    ) -> Result<bool, StoreError> {
-        match lease_events.try_recv() {
-            Ok(LeaseEvent::Ready) => Ok(false),
-            Ok(LeaseEvent::Fatal {
-                startup,
-                retries,
+    /// Abandon the active role without persisting it. Recovery reads the
+    /// assignment and durable state again, even if a renewal already arrived.
+    fn suspend_for_lease(&mut self, lease: &LeaseMonitor) {
+        let status = lease.status();
+        let last_error = status.last_error.as_deref().unwrap_or("");
+        self.stale_current_record = true;
+        match self.active_runner.take() {
+            Some(active) => error!(
+                node_name = %self.node_name,
+                node_uuid = %self.node_uuid,
+                run_id = active.target.run_id,
+                role = %active.target.role,
+                retries = status.failures,
                 last_error,
-            }) => {
-                warn!(
-                    startup,
-                    retries,
-                    last_error = %last_error,
-                    "node announce failed for too long; shutting down node-runner"
-                );
-                Ok(true)
-            }
-            Err(mpsc::error::TryRecvError::Empty) => Ok(false),
-            Err(mpsc::error::TryRecvError::Disconnected) => {
-                Err(StoreError::store("lease renewal task exited unexpectedly"))
-            }
+                "node lease continuity lost, abandoned the active role"
+            ),
+            None => warn!(
+                node_name = %self.node_name,
+                node_uuid = %self.node_uuid,
+                retries = status.failures,
+                last_error,
+                "node lease renewal is failing; pausing assignment control until it is renewed"
+            ),
         }
     }
 
-    async fn sleep_after_database_error(&mut self, err: &StoreError) {
+    /// Stop the active role on exit. Its state is persisted only while the
+    /// lease is certainly valid; otherwise the role is dropped.
+    async fn stop_current_within_lease(&mut self, lease: &mut LeaseMonitor) {
+        if self.active_runner.is_some() && lease.role_may_run() {
+            tokio::select! {
+                biased;
+                () = lease.role_deadline_passed() => {
+                    warn!("node lease deadline passed while stopping the active role; abandoned it");
+                }
+                () = self.stop_current() => {}
+            }
+        }
+        if let Some(active) = self.active_runner.take() {
+            error!(
+                run_id = active.target.run_id,
+                role = %active.target.role,
+                "node lease is not renewed; dropped the active role without persisting it"
+            );
+        }
+    }
+
+    async fn sleep_after_database_error(
+        &mut self,
+        err: &StoreError,
+        signals: &mut StopSignals,
+    ) -> StepOutcome {
         warn!(
             node_name = %self.node_name,
             node_uuid = %self.node_uuid,
             run_id = self.current_target().map(|target| target.run_id),
             error = %err,
-            "node database operation failed; retrying while lease renewal remains within failure timeout"
+            "node database operation failed; retrying"
         );
-        sleep(self.next_reconcile_sleep()).await;
+        tokio::select! {
+            () = signals.recv() => StepOutcome::Stop,
+            () = time::sleep(self.next_reconcile_sleep()) => StepOutcome::Continue,
+        }
     }
 
     pub async fn run(mut self) -> Result<NodeExit, StoreError> {
-        let span = tracing::span!(
-            tracing::Level::TRACE,
+        self.config.validate_lease_timing()?;
+        let span = span!(
+            Level::TRACE,
             "node_runner_context",
             source = "worker",
             node_name = %self.node_name,
             node_uuid = %self.node_uuid
         );
-        let activity = crate::runners::activity::new(self.node_name.clone());
-        crate::runners::activity::CURRENT
+        let node_activity = activity::new(self.node_name.clone());
+        CURRENT
             .scope(
-                activity,
+                node_activity,
                 async move {
-                    let mut shutdown = std::pin::pin!(tokio::signal::ctrl_c());
-                    #[cfg(unix)]
-                    let mut sigterm =
-                        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                            .map_err(|err| {
-                            StoreError::store(format!("failed to install SIGTERM handler: {err}"))
-                        })?;
-                    let mut lease_renewal = self.spawn_lease_renewal_task();
+                    let mut signals = StopSignals::os()?;
+                    let lease_renewal = self.spawn_lease_renewal_task();
+                    let mut lease =
+                        LeaseMonitor::new(lease_renewal.status.clone(), self.config.role_window());
 
-                    #[cfg(unix)]
-                    let startup_announced = Self::wait_for_initial_lease(
-                        &mut lease_renewal.events,
-                        &mut shutdown,
-                        &mut sigterm,
-                    )
-                    .await?;
-                    #[cfg(not(unix))]
-                    let startup_announced =
-                        Self::wait_for_initial_lease(&mut lease_renewal.events, &mut shutdown)
-                            .await?;
-
-                    if !startup_announced {
-                        Self::stop_lease_renewal_task(lease_renewal).await;
-                        if let Err(err) = self.store.expire_node_lease(&self.node_uuid).await {
-                            warn!("failed to expire node lease on shutdown: {err}");
+                    let startup_deadline = Instant::now() + self.config.announce_failure_timeout;
+                    let startup = lease.wait_for_renewal(&mut signals, startup_deadline).await;
+                    let (task_control_shutdown, task_control) = match &startup {
+                        Ok(LeaseWait::Renewed) => {
+                            // Only a registered node can lead. Started earlier, the first
+                            // check would miss the registration and wait a follower interval.
+                            let (tx, rx) = watch::channel(false);
+                            let handle = tokio::spawn(
+                                TaskControlLoop::new(
+                                    self.store.clone(),
+                                    TaskControlLoopConfig::default(),
+                                    self.node_name.clone(),
+                                    self.node_uuid.clone(),
+                                )
+                                .run(rx),
+                            );
+                            (Some(tx), Some(handle))
                         }
-                        return Ok(NodeExit::Stopped);
+                        _ => (None, None),
+                    };
+
+                    let result = match startup {
+                        Ok(LeaseWait::Renewed) => self.supervise(&mut lease, &mut signals).await,
+                        Ok(LeaseWait::Stopped) => Ok(NodeExit::Stopped),
+                        Ok(LeaseWait::TimedOut) => {
+                            let status = lease.status();
+                            warn!(
+                                startup = true,
+                                retries = status.failures,
+                                last_error = status.last_error.as_deref().unwrap_or(""),
+                                "node announce failed for too long; shutting down node-runner"
+                            );
+                            Ok(NodeExit::Stopped)
+                        }
+                        Err(err) => Err(err),
+                    };
+
+                    activity::set("shutdown");
+                    self.stop_current_within_lease(&mut lease).await;
+                    lease_renewal.stop().await;
+                    if let Some(tx) = task_control_shutdown {
+                        let _ = tx.send(true);
                     }
-
-                    // Only a registered node can lead. Started earlier, the first
-                    // check would miss the registration and wait a follower interval.
-                    let (task_control_shutdown, task_control_rx) = watch::channel(false);
-                    let task_control = tokio::spawn(
-                        TaskControlLoop::new(
-                            self.store.clone(),
-                            TaskControlLoopConfig::default(),
-                            self.node_name.clone(),
-                            self.node_uuid.clone(),
-                        )
-                        .run(task_control_rx),
-                    );
-
-                    let mut next_control_poll = Instant::now();
-                    let mut restart = None;
-                    loop {
-                        // Check signals even when every tick exceeds min_tick_time
-                        // and the usual sleep/select branch is never reached.
-                        #[cfg(unix)]
-                        tokio::select! {
-                            biased;
-                            _ = &mut shutdown => break,
-                            _ = sigterm.recv() => break,
-                            _ = std::future::ready(()) => {}
-                        }
-                        #[cfg(not(unix))]
-                        tokio::select! {
-                            biased;
-                            _ = &mut shutdown => break,
-                            _ = std::future::ready(()) => {}
-                        }
-                        let tick_started = Instant::now();
-                        if Self::poll_lease_failure(&mut lease_renewal.events).await? {
-                            break;
-                        }
-
-                        // Assignment changes and shutdown requests need a bounded
-                        // response time, not a database round trip per batch tick.
-                        if Instant::now() >= next_control_poll {
-                            let (shutdown_requested, desired_target) = match self
-                                .store
-                                .node_control_state(&self.node_name, &self.node_uuid)
-                                .await
-                            {
-                                Ok(value) => value,
-                                Err(err) if err.is_database_error() => {
-                                    self.sleep_after_database_error(&err).await;
-                                    continue;
-                                }
-                                Err(err) => return Err(err),
-                            };
-                            if shutdown_requested {
-                                info!("node shutdown requested by control-plane");
-                                break;
-                            }
-
-                            match self.reconcile(desired_target).await {
-                                Ok(()) => {}
-                                Err(StoreError::RestartProcess(reason)) => {
-                                    restart = Some(reason);
-                                    break;
-                                }
-                                Err(err) if err.is_database_error() => {
-                                    self.sleep_after_database_error(&err).await;
-                                    continue;
-                                }
-                                Err(err) => return Err(err),
-                            }
-                            next_control_poll = Instant::now() + Duration::from_millis(250);
-                        }
-
-                        if self.active_runner.is_some() {
-                            let tick_outcome = {
-                                let active_runner =
-                                    self.active_runner.as_mut().expect("checked above");
-                                let target = active_runner.target;
-                                let result = active_runner
-                                    .runner
-                                    .tick()
-                                    .instrument(active_runner.context_span.clone())
-                                    .await;
-                                (target, result)
-                            };
-                            let (target, result) = tick_outcome;
-                            let done = match result {
-                                Ok(done) => done,
-                                Err(err) if err.is_database_error() => {
-                                    self.sleep_after_database_error(&err).await;
-                                    false
-                                }
-                                Err(err) if err.is_retry_activation() => {
-                                    warn!("restoring role from its durable checkpoint: {err}");
-                                    self.finish_current_assignment().await?;
-                                    false
-                                }
-                                Err(StoreError::RestartProcess(reason)) => {
-                                    restart = Some(reason);
-                                    break;
-                                }
-                                Err(err) => {
-                                    warn!("role runner tick failed: {err}");
-                                    self.fail_current_assignment(target, &err).await?;
-                                    self.reset_reconcile_backoff();
-                                    false
-                                }
-                            };
-                            if done {
-                                self.finish_current_assignment().await?;
-                                self.reset_reconcile_backoff();
-                                next_control_poll = Instant::now();
-                                continue;
-                            }
-                            if self.active_runner.is_none() {
-                                self.reset_reconcile_backoff();
-                                next_control_poll = Instant::now();
-                                continue;
-                            }
-                            let elapsed = tick_started.elapsed();
-                            let min_tick_time = self
-                                .active_runner
-                                .as_ref()
-                                .map(|runner| runner.runner.min_tick_time())
-                                .unwrap_or_default();
-                            if elapsed < min_tick_time {
-                                let wake = self
-                                    .active_runner
-                                    .as_ref()
-                                    .and_then(|runner| runner.runner.wake_notification());
-                                let completion = async {
-                                    if let Some(wake) = wake {
-                                        wake.notified().await;
-                                    } else {
-                                        std::future::pending::<()>().await;
-                                    }
-                                };
-                                tokio::pin!(completion);
-                                #[cfg(unix)]
-                                tokio::select! {
-                                    _ = &mut shutdown => {
-                                        info!("stopping node-runner");
-                                        break;
-                                    }
-                                    _ = sigterm.recv() => {
-                                        info!("stopping node-runner (SIGTERM)");
-                                        break;
-                                    }
-                                    _ = sleep(min_tick_time - elapsed) => {}
-                                    _ = &mut completion => {}
-                                }
-                                #[cfg(not(unix))]
-                                tokio::select! {
-                                    _ = &mut shutdown => {
-                                        info!("stopping node-runner");
-                                        break;
-                                    }
-                                    _ = sleep(min_tick_time - elapsed) => {}
-                                    _ = &mut completion => {}
-                                }
-                                continue;
-                            }
-                            continue;
-                        }
-
-                        #[cfg(unix)]
-                        tokio::select! {
-                            _ = &mut shutdown => {
-                                info!("stopping node-runner");
-                                break;
-                            }
-                            _ = sigterm.recv() => {
-                                info!("stopping node-runner (SIGTERM)");
-                                break;
-                            }
-                            _ = sleep(self.next_reconcile_sleep()) => {}
-                        }
-                        #[cfg(not(unix))]
-                        tokio::select! {
-                            _ = &mut shutdown => {
-                                info!("stopping node-runner");
-                                break;
-                            }
-                            _ = sleep(self.next_reconcile_sleep()) => {}
-                        }
+                    if let Some(handle) = task_control {
+                        let _ = handle.await;
                     }
-
-                    crate::runners::activity::set("shutdown");
-                    self.stop_current().await;
-                    Self::stop_lease_renewal_task(lease_renewal).await;
-                    let _ = task_control_shutdown.send(true);
-                    let _ = task_control.await;
-                    if let Some(reason) = restart {
+                    if matches!(result, Ok(NodeExit::Restart { .. })) {
                         // The new process announces under this UUID, which keeps the
                         // assignment. Renew the lease so it has the full term to do so.
-                        if let Err(err) = self
-                            .store
-                            .announce_node(
+                        match time::timeout(
+                            self.config.announce_timeout,
+                            self.store.announce_node(
                                 &self.node_name,
                                 &self.node_uuid,
                                 &self.config.capabilities,
-                            )
-                            .await
+                            ),
+                        )
+                        .await
                         {
-                            warn!("failed to renew node lease before restart: {err}");
+                            Ok(Ok(())) => {}
+                            Ok(Err(err)) => {
+                                warn!("failed to renew node lease before restart: {err}")
+                            }
+                            Err(_) => warn!("renewing the node lease before restart timed out"),
                         }
-                        info!(%reason, "restarting node process");
-                        return Ok(NodeExit::Restart {
-                            node_uuid: self.node_uuid.clone(),
-                        });
+                        return result;
                     }
-                    if let Err(err) = self.store.expire_node_lease(&self.node_uuid).await {
-                        warn!("failed to expire node lease on shutdown: {err}");
+                    match time::timeout(
+                        self.config.announce_timeout,
+                        self.store.expire_node_lease(&self.node_uuid),
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => warn!("failed to expire node lease on shutdown: {err}"),
+                        Err(_) => warn!("expiring the node lease on shutdown timed out"),
                     }
-                    Ok(NodeExit::Stopped)
+                    result
                 }
                 .instrument(span),
             )
             .await
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+    async fn supervise(
+        &mut self,
+        lease: &mut LeaseMonitor,
+        signals: &mut StopSignals,
+    ) -> Result<NodeExit, StoreError> {
+        let mut next_control_poll = Instant::now();
+        // A tick can do synchronous work between awaits. Check its result
+        // against the same generation as the deadline future, before allowing
+        // that result to complete or fail an assignment.
+        let status = lease.status.clone();
+        let window = lease.role_window;
+        loop {
+            // Check signals even when every tick exceeds min_tick_time
+            // and the waiting branches of a step are never reached.
+            if signals.fired_now().await {
+                return Ok(NodeExit::Stopped);
+            }
+            if !lease.role_may_run() {
+                self.suspend_for_lease(lease);
+                let suspended_at = Instant::now();
+                let give_up_at = lease.status().renewed_at.unwrap_or(suspended_at)
+                    + self.config.lease_recovery_timeout;
+                match lease.wait_for_renewal(signals, give_up_at).await? {
+                    LeaseWait::Renewed => {
+                        info!(
+                            node_name = %self.node_name,
+                            node_uuid = %self.node_uuid,
+                            downtime_ms = suspended_at.elapsed().as_millis() as u64,
+                            "node lease renewed again; resuming assignment control"
+                        );
+                        self.reset_reconcile_backoff();
+                        next_control_poll = Instant::now();
+                        continue;
+                    }
+                    LeaseWait::Stopped => return Ok(NodeExit::Stopped),
+                    LeaseWait::TimedOut => {
+                        let status = lease.status();
+                        return Err(StoreError::Database(format!(
+                            "node lease could not be renewed for {}s (last error: {}); giving up",
+                            self.config.lease_recovery_timeout.as_secs(),
+                            status.last_error.as_deref().unwrap_or("none")
+                        )));
+                    }
+                }
+            }
+            // Drop an unfinished step when the lease lapses. A synchronous
+            // section can run across the deadline and recovery. Recheck the
+            // generation before acting on its outcome, including errors.
+            let generation = lease.generation;
+            let still_current = || {
+                LeaseMonitor::deadline_for(&status, generation, window)
+                    .is_some_and(|deadline| Instant::now() < deadline)
+            };
+            let outcome = tokio::select! {
+                biased;
+                () = lease.role_deadline_passed() => continue,
+                outcome = self.supervise_step(&mut next_control_poll, signals, still_current) => outcome,
+            };
+            if !lease.role_may_run() {
+                continue;
+            }
+            match outcome? {
+                StepOutcome::Continue => {}
+                StepOutcome::Stop => return Ok(NodeExit::Stopped),
+                StepOutcome::Restart(reason) => {
+                    info!(%reason, "restarting node process");
+                    return Ok(NodeExit::Restart {
+                        node_uuid: self.node_uuid.clone(),
+                    });
+                }
+            }
+        }
+    }
 
-    #[test]
-    fn retryable_activation_and_restart_errors_do_not_consume_start_failure_budget() {
-        let target = AssignmentTarget {
-            role: WorkerRole::SamplerAggregator,
-            run_id: 7,
+    /// Poll the control plane when due, then tick the active role or wait.
+    /// Stop requests are taken only between role ticks.
+    async fn supervise_step(
+        &mut self,
+        next_control_poll: &mut Instant,
+        signals: &mut StopSignals,
+        still_current: impl Fn() -> bool,
+    ) -> Result<StepOutcome, StoreError> {
+        let tick_started = Instant::now();
+
+        // Assignment changes and shutdown requests need a bounded
+        // response time, not a database round trip per batch tick.
+        if tick_started >= *next_control_poll {
+            let (shutdown_requested, desired_target) = match self
+                .store
+                .node_control_state(&self.node_name, &self.node_uuid)
+                .await
+            {
+                Ok(value) => value,
+                Err(err) if err.is_database_error() => {
+                    return Ok(self.sleep_after_database_error(&err, signals).await);
+                }
+                Err(err) => return Err(err),
+            };
+            if shutdown_requested {
+                info!("node shutdown requested by control-plane");
+                return Ok(StepOutcome::Stop);
+            }
+            if self.stale_current_record {
+                match self.store.clear_current_assignment(&self.node_uuid).await {
+                    Ok(()) => self.stale_current_record = false,
+                    Err(err) if err.is_database_error() => {
+                        return Ok(self.sleep_after_database_error(&err, signals).await);
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+
+            if let Err(err) = self.reconcile(desired_target).await {
+                if let StoreError::RestartProcess(reason) = err {
+                    return Ok(StepOutcome::Restart(reason));
+                }
+                if err.is_retry_activation() {
+                    debug!(%err, "activation conflict, re-reading desired assignment");
+                    return Ok(tokio::select! {
+                        () = signals.recv() => StepOutcome::Stop,
+                        () = time::sleep(self.next_reconcile_sleep()) => StepOutcome::Continue,
+                    });
+                }
+                if err.is_database_error() {
+                    return Ok(self.sleep_after_database_error(&err, signals).await);
+                }
+                return Err(err);
+            }
+            if !still_current() {
+                return Ok(StepOutcome::Continue);
+            }
+            *next_control_poll = Instant::now() + Duration::from_millis(250);
+        }
+
+        if self.active_runner.is_none() {
+            return Ok(tokio::select! {
+                () = signals.recv() => StepOutcome::Stop,
+                () = time::sleep(self.next_reconcile_sleep()) => StepOutcome::Continue,
+            });
+        }
+
+        let tick_outcome = {
+            let active_runner = self.active_runner.as_mut().expect("checked above");
+            let target = active_runner.target;
+            let result = active_runner
+                .runner
+                .tick()
+                .instrument(active_runner.context_span.clone())
+                .await;
+            (target, result)
         };
-        let mut state = RetryState::default();
-        let retry = StoreError::retry_activation("checkpoint changed");
-
-        for _ in 0..10 {
-            assert_eq!(
-                state.note_start_error(target, &retry, 3),
-                StartErrorDisposition::Retry
-            );
+        let (target, result) = tick_outcome;
+        if !matches!(result, Ok(false)) && !still_current() {
+            return Ok(StepOutcome::Continue);
         }
-        assert_eq!(state.consecutive_failures, 0);
-        assert_eq!(state.failure_target, None);
-        assert_eq!(state.blocked_target, None);
-
-        let restart = StoreError::restart_process("another GammaLoop state is loaded");
-        for _ in 0..10 {
-            assert_eq!(
-                state.note_start_error(target, &restart, 3),
-                StartErrorDisposition::Propagate
-            );
+        let done = match result {
+            Ok(done) => done,
+            Err(err) if err.is_database_error() => {
+                if self.sleep_after_database_error(&err, signals).await == StepOutcome::Stop {
+                    return Ok(StepOutcome::Stop);
+                }
+                false
+            }
+            Err(err) if err.is_retry_activation() => {
+                warn!("restoring role from its durable checkpoint: {err}");
+                self.finish_current_assignment().await?;
+                false
+            }
+            Err(StoreError::RestartProcess(reason)) => {
+                return Ok(StepOutcome::Restart(reason));
+            }
+            Err(err) => {
+                warn!("role runner tick failed: {err}");
+                self.fail_current_assignment(target, &err).await?;
+                self.reset_reconcile_backoff();
+                false
+            }
+        };
+        if done {
+            self.finish_current_assignment().await?;
+            self.reset_reconcile_backoff();
+            *next_control_poll = Instant::now();
+            return Ok(StepOutcome::Continue);
         }
-        assert_eq!(state.consecutive_failures, 0);
-        assert_eq!(state.blocked_target, None);
-
-        let permanent = StoreError::store("invalid sampler configuration");
-        assert_eq!(
-            state.note_start_error(target, &permanent, 2),
-            StartErrorDisposition::Counted { blocked: false }
-        );
-        assert_eq!(
-            state.note_start_error(target, &permanent, 2),
-            StartErrorDisposition::Counted { blocked: true }
-        );
+        if self.active_runner.is_none() {
+            self.reset_reconcile_backoff();
+            *next_control_poll = Instant::now();
+            return Ok(StepOutcome::Continue);
+        }
+        let elapsed = tick_started.elapsed();
+        let min_tick_time = self
+            .active_runner
+            .as_ref()
+            .map(|runner| runner.runner.min_tick_time())
+            .unwrap_or_default();
+        if elapsed >= min_tick_time {
+            return Ok(StepOutcome::Continue);
+        }
+        let wake = self
+            .active_runner
+            .as_ref()
+            .and_then(|runner| runner.runner.wake_notification());
+        let completion = async {
+            if let Some(wake) = wake {
+                wake.notified().await;
+            } else {
+                future::pending::<()>().await;
+            }
+        };
+        Ok(tokio::select! {
+            () = signals.recv() => StepOutcome::Stop,
+            () = time::sleep(min_tick_time - elapsed) => StepOutcome::Continue,
+            () = completion => StepOutcome::Continue,
+        })
     }
 }

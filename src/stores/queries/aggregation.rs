@@ -298,11 +298,15 @@ where
 
 pub(crate) async fn upsert_run_sampler_checkpoint(
     pool: &PgPool,
+    fence: Option<&super::SamplerFence>,
     run_id: i32,
     checkpoint: &SamplerAggregatorCheckpoint,
     stage: Option<&RunStageSnapshot>,
 ) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
+    if let Some(fence) = fence {
+        fence.check(&mut tx).await?;
+    }
     // Recovery bumps the generation; the row lock orders it with this save.
     let generation: i64 = sqlx::query_scalar(
         "SELECT performance_generation FROM run_tasks WHERE id=$1 AND run_id=$2 FOR SHARE",
@@ -388,13 +392,16 @@ pub(crate) async fn upsert_run_sampler_checkpoint(
     Ok(())
 }
 
-pub(crate) async fn update_run_sample_progress(
-    pool: &PgPool,
+pub(crate) async fn update_run_sample_progress<'a, E>(
+    executor: E,
     run_id: i32,
     nr_produced_samples: i64,
     nr_completed_samples: i64,
     sampler_runner_uptime_ms: f64,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), sqlx::Error>
+where
+    E: Executor<'a, Database = Postgres>,
+{
     sqlx::query(
         r#"
         UPDATE runs
@@ -409,7 +416,7 @@ pub(crate) async fn update_run_sample_progress(
     .bind(nr_completed_samples)
     .bind(sampler_runner_uptime_ms)
     .bind(run_id)
-    .execute(traffic::write(pool))
+    .execute(traffic::write(executor))
     .await?;
     Ok(())
 }

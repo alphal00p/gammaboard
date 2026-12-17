@@ -21,7 +21,11 @@ impl PgStore {
         let payload =
             serde_json::to_value(checkpoint).map_err(|e| StoreError::store(e.to_string()))?;
         let mut tx = self.pool().begin().await?;
+        // Exclusive: in-flight fenced writes of the previous owner commit first,
+        // later ones observe the generation advanced below.
         super::performance::lock(&mut tx, checkpoint.task_id, true).await?;
+        // The restoring role must own the run and the generation it loaded.
+        self.check_sampler_fence(&mut tx).await?;
         super::publications::lock(&mut tx, run_id).await?;
         let saved: traffic::JsonPayload<serde_json::Value,{traffic::PUBLICATIONS}> = sqlx::query_scalar(
             "SELECT jsonb_set(sampler_checkpoint,'{observable_state}',read_publication(sampler_checkpoint->'observable_state')) FROM run_sampler_checkpoints WHERE run_id=$1 FOR UPDATE",
@@ -70,7 +74,7 @@ impl PgStore {
             .bind(checkpoint.task_id).bind(produced).bind(checkpoint.completed_samples).bind(run_id)
             .execute(traffic::write(&mut *tx)).await?;
         if task.rows_affected() != 1 {
-            return Err(StoreError::store("checkpoint task is no longer active"));
+            return Err(StoreError::retry_activation("checkpoint task is no longer active"));
         }
         sqlx::query(
             "DELETE FROM persisted_observable_snapshots WHERE run_id=$1 AND task_id=$2 AND id>$3",
