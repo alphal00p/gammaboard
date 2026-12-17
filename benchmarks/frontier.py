@@ -58,6 +58,7 @@ def validate(suite):
         "evaluator_cores",
         "repetitions",
         "large_fleet_measurement",
+        "max_evaluator_reports_per_second",
     }
     if expected - suite.keys() or suite.keys() - allowed:
         raise ValueError(
@@ -140,6 +141,9 @@ def validate(suite):
         raise ValueError(
             "large_fleet_measurement must be {workers = 1..2048, seconds = measurement_seconds..120}"
         )
+    reports = suite.get("max_evaluator_reports_per_second")
+    if reports is not None and (type(reports) is not int or not 1 <= reports <= 4096):
+        raise ValueError("max_evaluator_reports_per_second must be between 1 and 4096")
     return suite
 
 
@@ -250,19 +254,31 @@ def max_generation_size(suite, eval_us):
     )
 
 
+def evaluator_telemetry_interval_ms(suite, workers):
+    """How often each evaluator of a fleet reports.
+
+    All evaluators of a task update the same telemetry rows, so their reports
+    queue on one another. `max_evaluator_reports_per_second` bounds the fleet's
+    combined rate by lengthening the interval of large fleets; the sampler keeps
+    `telemetry_interval_ms`.
+    """
+    interval, reports = suite["telemetry_interval_ms"], suite.get("max_evaluator_reports_per_second")
+    return max(interval, math.ceil(1000 * workers / reports)) if reports else interval
+
+
 def base_measurement_seconds(suite, workers):
     """Window floor before batch and generation durations are considered.
 
-    Every worker reports every `telemetry_interval_ms`, so its counters can trail
+    Every worker reports every telemetry interval, so its counters can trail
     either window edge by up to one report; at 2 s a 12 s window holds about six.
     With dozens of evaluators reporting at different phases, the evaluated and
     accepted deltas then disagree beyond `progress_agrees`. A longer floor from
-    `large_fleet_measurement["workers"]` up shrinks that relative error.
+    `large_fleet_measurement["workers"]` up shrinks that relative error, and a
+    fleet with a lengthened interval keeps six reports in its window.
     """
     large = suite.get("large_fleet_measurement")
-    if large and workers >= large["workers"]:
-        return large["seconds"]
-    return suite["measurement_seconds"]
+    floor = large["seconds"] if large and workers >= large["workers"] else suite["measurement_seconds"]
+    return max(floor, 6 * evaluator_telemetry_interval_ms(suite, workers) / 1000)
 
 
 def measurement_seconds(suite, point):
@@ -298,10 +314,14 @@ def queue_settings(point, suite):
     )
 
 
-def card(mode, eval_us, suite, value_coordinate=VALUE_COORDINATE):
+def card(mode, eval_us, suite, value_coordinate=VALUE_COORDINATE, workers=1):
     generation_size = max_generation_size(suite, eval_us)
     text = bench.run_card(
-        16, suite["sampler_min_tick_time_ms"], suite["telemetry_interval_ms"], generation_size
+        16,
+        suite["sampler_min_tick_time_ms"],
+        suite["telemetry_interval_ms"],
+        generation_size,
+        evaluator_telemetry_interval_ms(suite, workers),
     )
     text = text.replace(
         "[sampler_aggregator_runner_params]\n",
@@ -668,8 +688,8 @@ class LiveRun:
     def __enter__(self):
         self.output.mkdir()
         path = self.output / "run.toml"
-        text = self.card_text or card(self.mode, self.cost, self.suite)
         self.workers = self.initial_point.workers if self.initial_point else 1
+        text = self.card_text or card(self.mode, self.cost, self.suite, workers=self.workers)
         if self.initial_point:
             self.settings = queue_settings(self.initial_point, self.suite)
             header, rest = text.split("[sampler_aggregator_runner_params.queue]")
@@ -933,6 +953,10 @@ def execute(args):
         # with long batches or generations measure longer, see measurement_seconds.
         base_measurement_seconds={
             str(n): base_measurement_seconds(suite, n) for n in sorted({p.workers for p in points})
+        },
+        evaluator_telemetry_interval_ms={
+            str(n): evaluator_telemetry_interval_ms(suite, n)
+            for n in sorted({p.workers for p in points})
         },
         repetitions=repetitions,
         warmup_timeout_seconds=WARMUP_TIMEOUT_SECONDS,

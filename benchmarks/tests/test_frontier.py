@@ -13,6 +13,25 @@ class FrontierTests(unittest.TestCase):
             tomllib.loads((f.bench.ROOT / "benchmarks/frontier.toml").read_text())
         )
 
+    def test_large_fleets_report_less_often_and_measure_longer(self):
+        suite = dict(self.suite, max_evaluator_reports_per_second=256)
+        f.validate(suite)
+        self.assertEqual(
+            [f.evaluator_telemetry_interval_ms(suite, n) for n in (16, 512, 1024, 2048)],
+            [2000, 2000, 4000, 8000],
+        )
+        self.assertEqual(f.evaluator_telemetry_interval_ms(self.suite, 2048), 2000)
+        self.assertEqual(
+            [f.base_measurement_seconds(suite, n) for n in (16, 1024, 2048)], [12, 24, 48]
+        )
+        card = tomllib.loads(f.card("materialized", 5, suite, workers=2048))
+        self.assertEqual(card["evaluator_runner_params"]["performance_snapshot_interval_ms"], 8000)
+        self.assertEqual(
+            card["sampler_aggregator_runner_params"]["performance_snapshot_interval_ms"], 2000
+        )
+        with self.assertRaises(ValueError):
+            f.validate(dict(self.suite, max_evaluator_reports_per_second=0))
+
     def test_modes_use_distinct_payloads_and_fixed_training_window(self):
         for mode in f.MODES:
             card = tomllib.loads(f.card(mode, 321, self.suite))

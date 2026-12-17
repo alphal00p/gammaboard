@@ -19,6 +19,10 @@ large_fleet_measurement = { workers = 64, seconds = 24 }
 max_batch_seconds = 30.0
 sampler_min_tick_time_ms = 10
 telemetry_interval_ms = 2000
+# Evaluators of one task update the same telemetry rows; beyond this combined
+# rate their reports queue. Fleets above 512 report less often: 4 s at 1024,
+# 8 s at 2048, with the window stretched to hold six reports.
+max_evaluator_reports_per_second = 256
 sampler_io_threads = 4
 sampler_db_pool_size = 6
 insert_concurrency = 4

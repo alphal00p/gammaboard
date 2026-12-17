@@ -159,6 +159,13 @@ busiest evaluator machine's CPU use per configuration (`evaluator_host_cpu_busy`
 to confirm it. `--nodes=3` splits the evaluators over two machines as a
 cross-check. The curves measure pipeline capacity, not parallel CPU efficiency.
 
+All evaluators of a task write their telemetry to the same database rows, so the
+reports of a large fleet queue on one another: at 2048 evaluators reporting every
+2 s no window was valid. `max_evaluator_reports_per_second` (256) therefore
+lengthens the evaluators' report interval above 512 evaluators, to 4 s at 1024 and
+8 s at 2048, and stretches the window to hold six reports. The manifest records
+the interval per fleet size (`evaluator_telemetry_interval_ms`).
+
 Without SLURM, an empty launcher runs the evaluators on this host over TCP:
 
 ```bash
