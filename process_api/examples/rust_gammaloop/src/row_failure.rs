@@ -18,7 +18,8 @@ const ZEROED_FAILURE: &str = "zeroed a GammaLoop result flagged as NaN or unstab
 const UNLOGGED_ZEROED_FAILURES: &str =
     "zeroed more GammaLoop results flagged as NaN or unstable than were logged";
 
-/// Receives a plain-text copy of the accepted-row warnings, one line per write.
+/// Receives a plain-text copy of the accepted- or zeroed-row warnings, one line
+/// per write.
 pub type WarningSink = dyn Write + Send + Sync;
 
 /// Whether `result` counts towards `count_nan_or_unstable`: GammaLoop replaced a
@@ -79,7 +80,8 @@ impl AcceptedFailures {
         }
     }
 
-    /// Logs an accepted row by its ordinal and hash only, never its coordinates.
+    /// Logs an accepted or zeroed row by its ordinal and hash only, never its
+    /// coordinates.
     pub(crate) fn record(
         &mut self,
         failure: RowFailure,
@@ -743,6 +745,84 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn zeroed_draw_merges_cleanly_with_full_covariance_workers() {
+        use feynkit_observables::{
+            BinContribution, HistogramSample, HistogramStatisticsSnapshot, ObservableSample,
+        };
+
+        let definition = ObservableBundleDefinition::new(
+            &serde_json::from_value(serde_json::json!({
+                "quantities":{"id":{"type":"graph_id"}},
+                "observables":{
+                    "m":{"quantity":"id","kind":"discrete",
+                        "domain":{"type":"explicit_range","min":0,"max":1},
+                        "covariance":{"type":"full"}}}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut unstable =
+            with_stability(&[StabilityStatus::Stable(2), StabilityStatus::Unstable(2)]);
+        unstable.integrand_result.re = F(99.0);
+        let (_, zeroed) = PointOutput::zeroed(1, &unstable, Some(&definition))
+            .unwrap()
+            .observable
+            .unwrap();
+
+        // Worker 1 sees a filled draw (b0=2, b1=4) then a zeroed draw (b0=0, b1=0);
+        // Worker 2 sees a filled draw (b0=1, b1=5). Merging must match exact 3-draw stats.
+        let fill = |w0: f64, w1: f64| {
+            ObservableSample::new(
+                &definition,
+                vec![HistogramSample {
+                    observable_index: 0,
+                    bins: vec![
+                        BinContribution {
+                            index: 0,
+                            weight: w0,
+                            entry_count: 1,
+                            mitigated_fill_count: 0,
+                        },
+                        BinContribution {
+                            index: 1,
+                            weight: w1,
+                            entry_count: 1,
+                            mitigated_fill_count: 0,
+                        },
+                    ],
+                    statistics: HistogramStatisticsSnapshot {
+                        in_range_entry_count: 2,
+                        ..Default::default()
+                    },
+                }],
+            )
+            .unwrap()
+        };
+        let mut worker_a = definition.worker();
+        worker_a.accumulate_contribution(&fill(2.0, 4.0)).unwrap();
+        worker_a.accumulate_contribution(&zeroed).unwrap();
+        let mut worker_b = definition.worker();
+        worker_b.accumulate_contribution(&fill(1.0, 5.0)).unwrap();
+
+        let mut receiver = definition.worker();
+        receiver.merge_delta(&worker_a.take_delta()).unwrap();
+        receiver.merge_delta(&worker_b.take_delta()).unwrap();
+        let snapshot = receiver.snapshot_bundle().unwrap();
+        let histogram = &snapshot.histograms["m"];
+        assert_eq!(histogram.sample_count, 3);
+        // Draws: (2, 4), (0, 0), (1, 5) => means (1, 3), centered sums (2, 14, cross=4).
+        // Sample-mean variances/covariance divide by N*(N-1) = 6.
+        assert!((histogram.bins[0].sum_weights - 3.0).abs() < 1e-12);
+        assert!((histogram.bins[1].sum_weights - 9.0).abs() < 1e-12);
+        assert!((histogram.variance(0).unwrap() - 2.0 / 6.0).abs() < 1e-12);
+        assert!((histogram.variance(1).unwrap() - 14.0 / 6.0).abs() < 1e-12);
+        assert!((histogram.covariance(0, 1).unwrap() - 4.0 / 6.0).abs() < 1e-12);
+        let total = histogram.integral(0..2).unwrap();
+        assert!((total.mean.unwrap() - 4.0).abs() < 1e-12);
+        assert!((total.error.unwrap() - 2.0).abs() < 1e-12);
     }
 
     #[test]

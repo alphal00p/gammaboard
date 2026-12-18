@@ -1651,6 +1651,42 @@ mod momentum_slices {
                 }
             }
 
+            // Component-projected GammaLoop training emits 0.0 at x = 0 alongside empty fills.
+            let mut projected_params = zeroing(moment_params());
+            projected_params.training_projection = TrainingProjection::Component("M1".into());
+            let mut projected = EvaluatorConfig::Gammaloop {
+                params: projected_params,
+            }
+            .build()
+            .unwrap();
+            let trained = projected
+                .eval_batch(
+                    &Batch::new(points.clone()),
+                    &AccumulatorConfig::Gammaloop,
+                    EvalBatchOptions {
+                        require_training_values: true,
+                        ..EvalBatchOptions::default()
+                    },
+                )
+                .unwrap();
+            let AccumulatorState::Gammaloop(trained_state) = trained.accumulator else {
+                panic!("GammaLoop accumulator")
+            };
+            assert_eq!(trained_state.diagnostics.count_nan_or_unstable, 1);
+            let training_feedback = trained.feedback.expect("training values");
+            let training_values = training_feedback.values();
+            assert_eq!(training_values.len(), xs.len());
+            for (i, x) in xs.into_iter().enumerate() {
+                if x == 0.0 {
+                    assert_eq!(training_values[i], 0.0);
+                } else {
+                    let single = Batch::new(vec![points[i].clone()]);
+                    let expected = accepting.eval_values(&single, &names(&["M1"])).unwrap()[0]
+                        * points[i].total_weight();
+                    close(training_values[i], expected);
+                }
+            }
+
             // Lines of values and moment components succeed with zero at x = 0.
             for spec in [&values_only, &moments] {
                 let (export, _) = slice(

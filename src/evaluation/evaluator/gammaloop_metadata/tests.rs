@@ -258,14 +258,23 @@ fn flagged_row_zeroing_appears_in_metadata_only_when_set_and_excludes_rejection(
         reject_flagged_rows: true,
         ..zeroing
     };
-    let error = description
-        .observable_components(&both)
-        .unwrap_err()
-        .to_string();
-    assert!(
-        error.contains("reject_flagged_rows and zero_flagged_rows are mutually exclusive"),
-        "{error}"
-    );
+    let both_config = crate::EvaluatorConfig::Gammaloop {
+        params: both.clone(),
+    };
+    for error in [
+        description
+            .observable_components(&both)
+            .unwrap_err()
+            .to_string(),
+        inspect(&both).unwrap_err().to_string(),
+        both_config.resolve_metadata().unwrap_err().to_string(),
+        both_config.resolve_domain().unwrap_err().to_string(),
+    ] {
+        assert!(
+            error.contains("reject_flagged_rows and zero_flagged_rows are mutually exclusive"),
+            "{error}"
+        );
+    }
 }
 
 #[test]

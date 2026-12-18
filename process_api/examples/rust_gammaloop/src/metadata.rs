@@ -291,6 +291,7 @@ type Slot = Arc<Mutex<Option<Arc<Description>>>>;
 static CACHE: LazyLock<Mutex<BTreeMap<String, Slot>>> = LazyLock::new(Mutex::default);
 
 pub fn inspect(params: &GammaLoopParams) -> Result<Arc<Description>, Error> {
+    params.validate_outputs().map_err(error)?;
     let mut params = params.clone();
     params.state_folder = params.state_folder.canonicalize().map_err(error)?;
     let key = serde_json::to_string(&params).map_err(error)?;

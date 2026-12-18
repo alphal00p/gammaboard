@@ -230,11 +230,7 @@ fn strict_native_and_process_evaluators_reject_the_same_flagged_row() -> anyhow:
         .collect();
     let zeroed_flat: Vec<f64> = zeroed.iter().flatten().copied().collect();
     let flagged_count = flags.iter().filter(|&&flagged| flagged).count();
-    let all = native.eval_batch(&scan, &AccumulatorConfig::Gammaloop, options)?;
-    let gammaboard::AccumulatorState::Gammaloop(all) = all.accumulator else {
-        panic!("observable accumulator");
-    };
-    let all = serde_json::to_value(all.snapshot_bundle()?)?;
+    let expected_histograms = expected["histograms"].as_object().unwrap();
     let mut zero_bundles = Vec::new();
     for evaluator in [&mut zero_native, &mut zero_process] {
         assert_eq!(
@@ -252,10 +248,24 @@ fn strict_native_and_process_evaluators_reject_the_same_flagged_row() -> anyhow:
         );
         let bundle = serde_json::to_value(state.snapshot_bundle()?)?;
         // Every scanned row is a draw, and only the zeroed ones fill nothing.
-        for histogram in bundle["histograms"].as_object().unwrap().values() {
-            assert_eq!(histogram["sample_count"], json!(scan.len()));
+        let histograms = bundle["histograms"].as_object().unwrap();
+        assert_eq!(histograms.len(), expected_histograms.len());
+        for (name, histogram) in histograms {
+            assert_eq!(histogram["sample_count"], json!(scan.len()), "{name}");
+            let expected_bins = expected_histograms[name]["bins"].as_array().unwrap();
+            let actual_bins = histogram["bins"].as_array().unwrap();
+            assert_eq!(actual_bins.len(), expected_bins.len(), "{name}");
+            for (actual_bin, expected_bin) in actual_bins.iter().zip(expected_bins) {
+                assert_eq!(
+                    actual_bin["sum_weights"], expected_bin["sum_weights"],
+                    "{name}: {actual_bin}"
+                );
+                assert_eq!(
+                    actual_bin["sum_weights_squared"], expected_bin["sum_weights_squared"],
+                    "{name}: {actual_bin}"
+                );
+            }
         }
-        assert_ne!(bundle, all);
         zero_bundles.push(bundle);
     }
     assert_eq!(zero_bundles[0], zero_bundles[1]);

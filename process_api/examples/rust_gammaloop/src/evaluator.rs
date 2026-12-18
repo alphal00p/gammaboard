@@ -33,7 +33,8 @@ pub struct GammaLoopEvaluator {
     reject_flagged_rows: bool,
     /// See [`GammaLoopParams::zero_flagged_rows`].
     zero_flagged_rows: bool,
-    /// Also receives the accepted-row warnings; see [`Self::set_warning_sink`].
+    /// Also receives the accepted- or zeroed-row warnings; see
+    /// [`Self::set_warning_sink`].
     warning_sink: Option<Box<WarningSink>>,
 }
 
@@ -376,7 +377,7 @@ impl GammaLoopEvaluator {
         Ok(result)
     }
 
-    /// Copies warnings about accepted NaN or unstable rows to `sink` as plain
+    /// Copies warnings about accepted or zeroed NaN or unstable rows to `sink` as plain
     /// `WARN …` lines, besides logging them. Failed writes do not interrupt
     /// evaluation.
     pub fn set_warning_sink(&mut self, sink: Box<WarningSink>) {
