@@ -1,6 +1,6 @@
-//! Strict rejection of flagged GammaLoop rows by a separately built wrapper and the
-//! native evaluator. `GAMMABOARD_TEST_GAMMALOOP_STRICT_ARGS` names wrapper arguments
-//! without `reject_flagged_rows`, for a state with fixed dimensions and observables
+//! Strict rejection and zeroing of flagged GammaLoop rows by a separately built
+//! wrapper and the native evaluator. `GAMMABOARD_TEST_GAMMALOOP_STRICT_ARGS` names
+//! wrapper arguments without `reject_flagged_rows` or `zero_flagged_rows`, for a state with fixed dimensions and observables
 //! whose stability settings flag some but not all of the scanned rows. For example,
 //! generate the state with a `rotation_axis` and set one Double level with relative
 //! tolerances of `1e-12` through `runtime_overrides`. A separate target keeps this
@@ -60,6 +60,10 @@ fn strict_native_and_process_evaluators_reject_the_same_flagged_row() -> anyhow:
     anyhow::ensure!(
         args.get("reject_flagged_rows").is_none(),
         "the strict fixture arguments must leave reject_flagged_rows unset"
+    );
+    anyhow::ensure!(
+        args.get("zero_flagged_rows").is_none(),
+        "the strict fixture arguments must leave zero_flagged_rows unset"
     );
     let dimensions = domain
         .fixed_continuous_dims()
@@ -194,6 +198,83 @@ fn strict_native_and_process_evaluators_reject_the_same_flagged_row() -> anyhow:
             panic!("observable accumulator");
         };
         assert_eq!(serde_json::to_value(actual.snapshot_bundle()?)?, expected);
+    }
+
+    // zero_flagged_rows replaces exactly the flagged rows by zero in both
+    // evaluators, keeps the others and still counts the flagged rows.
+    let with_args = |args: &Value| -> anyhow::Result<EvaluatorConfig> {
+        let mut config = serde_json::to_value(&config)?;
+        config["args"] = args.clone();
+        Ok(serde_json::from_value(config)?)
+    };
+    let mut zero_args = args.clone();
+    zero_args["zero_flagged_rows"] = json!(true);
+    let mut zero_native = native_config(&zero_args)?.build()?;
+    let mut zero_process = with_args(&zero_args)?.build()?;
+    let mut metadata = native.metadata();
+    assert!(metadata.get("zero_flagged_rows").is_none());
+    metadata["zero_flagged_rows"] = json!(true);
+    assert_eq!(zero_native.metadata(), metadata);
+    assert_eq!(zero_process.metadata(), metadata);
+    assert_eq!(zero_process.descriptor(), process.descriptor());
+    let zeroed: Vec<Vec<f64>> = values
+        .iter()
+        .zip(&flags)
+        .map(|(row, &flagged)| {
+            if flagged {
+                vec![0.0; row.len()]
+            } else {
+                row.clone()
+            }
+        })
+        .collect();
+    let zeroed_flat: Vec<f64> = zeroed.iter().flatten().copied().collect();
+    let flagged_count = flags.iter().filter(|&&flagged| flagged).count();
+    let all = native.eval_batch(&scan, &AccumulatorConfig::Gammaloop, options)?;
+    let gammaboard::AccumulatorState::Gammaloop(all) = all.accumulator else {
+        panic!("observable accumulator");
+    };
+    let all = serde_json::to_value(all.snapshot_bundle()?)?;
+    let mut zero_bundles = Vec::new();
+    for evaluator in [&mut zero_native, &mut zero_process] {
+        assert_eq!(
+            flagged_rows(&mut **evaluator, &scan)?,
+            (zeroed.clone(), flags.clone())
+        );
+        assert_eq!(evaluator.eval_values(&scan, &components)?, zeroed_flat);
+        let batch = evaluator.eval_batch(&scan, &AccumulatorConfig::Gammaloop, options)?;
+        let gammaboard::AccumulatorState::Gammaloop(state) = batch.accumulator else {
+            panic!("observable accumulator");
+        };
+        assert_eq!(
+            state.diagnostics.count_nan_or_unstable,
+            i64::try_from(flagged_count)?
+        );
+        let bundle = serde_json::to_value(state.snapshot_bundle()?)?;
+        // Every scanned row is a draw, and only the zeroed ones fill nothing.
+        for histogram in bundle["histograms"].as_object().unwrap().values() {
+            assert_eq!(histogram["sample_count"], json!(scan.len()));
+        }
+        assert_ne!(bundle, all);
+        zero_bundles.push(bundle);
+    }
+    assert_eq!(zero_bundles[0], zero_bundles[1]);
+
+    // Rejecting and zeroing are mutually exclusive in both evaluators.
+    let mut both_args = zero_args.clone();
+    both_args["reject_flagged_rows"] = json!(true);
+    for result in [
+        native_config(&both_args).and_then(|config| Ok(config.build()?)),
+        with_args(&both_args).and_then(|config| Ok(config.build()?)),
+    ] {
+        let message = match result {
+            Ok(_) => anyhow::bail!("conflicting flagged-row settings were accepted"),
+            Err(error) => format!("{error:#}"),
+        };
+        assert!(
+            message.contains("reject_flagged_rows and zero_flagged_rows are mutually exclusive"),
+            "{message}"
+        );
     }
     Ok(())
 }

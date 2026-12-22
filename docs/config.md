@@ -69,7 +69,11 @@ executes them. `use_f128 = true` skips double-precision stability levels. See th
 [GammaLoop card](../resources/templates/runs/gammaloop-four-phases.toml) for field names.
 With `reject_flagged_rows = true`, values-only and histogram requests fail on
 the first row GammaLoop flags as NaN or unstable. The default is `false`,
-which retains finite substitutes and emits warnings. See the
+which retains finite substitutes and emits warnings. With
+`zero_flagged_rows = true`, every request, including named observable
+components, replaces such a row by zero with a warning, counts it in
+`count_nan_or_unstable` and gives histograms an empty draw. Nonfinite values
+still fail. The two settings are mutually exclusive. See the
 [numerical checks and limits](gammaloop-observables.md#invalid-native-results).
 
 The evaluator's `training_projection` selects the per-draw value used for sampler
@@ -297,7 +301,9 @@ A point that GammaLoop flags as NaN or unstable
 [fails the task](gammaloop-observables.md#invalid-native-results) after its batch
 retries, because named components and `reject_flagged_rows` never replace a value.
 The failure reason identifies the point by `point_sha256`. Shift `offset` or the
-range slightly to avoid a singular point, or use `use_f128 = true`.
+range slightly to avoid a singular point, or use `use_f128 = true`. Replacing
+`reject_flagged_rows` by `zero_flagged_rows = true` instead plots such a point as
+zero, with a worker warning.
 
 Dashboard line and image panels offer a
 [signed log scale](operations.md#signed-log-scale-of-slices) for terms that

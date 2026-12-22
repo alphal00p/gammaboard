@@ -133,6 +133,19 @@
   `GammaLoopParams` literals should supply `reject_flagged_rows: false` to
   preserve the previous behaviour. A retry evaluates the same draw again
   and normally fails at the same row.
+- The opt-in GammaLoop evaluator setting `zero_flagged_rows = true` instead
+  replaces such a draw by zero in every request, including named observable
+  components, so long runs no longer fail on a rare flagged draw after their
+  batch retries. Every requested component and the integrand details are zero,
+  and histograms count an empty draw, never the flagged draw's events or smooth
+  bins. The draw still counts in `count_nan_or_unstable`, and the worker logs a
+  `zeroed a GammaLoop result flagged as NaN or unstable` warning with the same
+  row locator. Nonfinite values and smooth bins still fail, and `group_mean`
+  still rejects such a view. It cannot be combined with `reject_flagged_rows`.
+  The native evaluator and the process wrapper share it, and run metadata
+  records it only when set. Exhaustive `GammaLoopParams` literals should supply
+  `zero_flagged_rows: false`. See
+  [invalid native results](docs/gammaloop-observables.md#invalid-native-results).
 - `gb run task raster` exports `plot_line` and `image` results as JSON on their
   parameter grid, with point coordinates and one array per component. See
   [raster slices](docs/local-cli.md#raster-slices).

@@ -1,5 +1,5 @@
 //! The evaluator as a process-protocol role.
-use crate::{GammaLoopEvaluator, GammaLoopParams, details, diagnostics};
+use crate::{GammaLoopEvaluator, GammaLoopParams};
 use gammaboard_process::evaluation::Observables;
 use gammaboard_process::{
     Batch, Domain, EvaluationBatch, EvaluationRequest, Evaluator, EvaluatorDescriptor, Result,
@@ -31,7 +31,7 @@ impl Evaluator for Worker {
         let guard = crate::fp::Guard::new("evaluator build");
         let mut evaluator = GammaLoopEvaluator::from_params(params)?;
         drop(guard);
-        // Accepted NaN or unstable rows also reach the host as plain stderr lines.
+        // Accepted or zeroed NaN or unstable rows also reach the host as plain stderr lines.
         evaluator.set_warning_sink(Box::new(std::io::stderr()));
         let actual = &evaluator.descriptor().domain;
         ensure!(
@@ -62,13 +62,13 @@ impl Evaluator for Worker {
             &request.components,
             request.observables,
             &mut |point| -> std::result::Result<(), crate::Error> {
-                values.extend(point.values);
                 if let Some(rows) = &mut sample_details {
-                    rows.push(details(point.result));
+                    rows.push(point.details());
                 }
                 if let Some(rows) = &mut sample_diagnostics {
-                    rows.push(diagnostics(point.result));
+                    rows.push(point.diagnostics());
                 }
+                values.extend(point.values);
                 if let Some((shared, sample)) = point.observable {
                     if definition.is_none() {
                         definition = Some(serde_json::to_value(shared).map_err(|e| failed(&e))?);

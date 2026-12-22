@@ -441,4 +441,92 @@ mod output_tests {
             assert!(toml::from_str::<GammaLoopParams>(card).is_err(), "{card}");
         }
     }
+
+    #[test]
+    fn flagged_row_zeroing_is_opt_in_absent_by_default_and_excludes_rejection() {
+        let card = r#"
+            kind = "gammaloop"
+            state_folder = "/state"
+            training_projection = "abs"
+        "#;
+        let config: crate::EvaluatorConfig = toml::from_str(card).unwrap();
+        let crate::EvaluatorConfig::Gammaloop { params: legacy } = config else {
+            panic!("expected a GammaLoop evaluator")
+        };
+        assert!(!legacy.zero_flagged_rows);
+        assert!(!GammaLoopParams::default().zero_flagged_rows);
+        let stored = serde_json::to_value(&legacy).unwrap();
+        assert!(stored.get("zero_flagged_rows").is_none(), "{stored}");
+        assert!(
+            !toml::to_string(&legacy)
+                .unwrap()
+                .contains("zero_flagged_rows")
+        );
+
+        let zeroing = GammaLoopParams {
+            zero_flagged_rows: true,
+            ..legacy.clone()
+        };
+        let parsed: crate::EvaluatorConfig =
+            toml::from_str(&format!("{card}zero_flagged_rows = true\n")).unwrap();
+        assert_eq!(
+            parsed,
+            crate::EvaluatorConfig::Gammaloop {
+                params: zeroing.clone()
+            }
+        );
+        let stored = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(stored["zero_flagged_rows"], serde_json::json!(true));
+        assert!(stored.get("reject_flagged_rows").is_none());
+        assert_eq!(
+            serde_json::from_value::<crate::EvaluatorConfig>(stored).unwrap(),
+            parsed
+        );
+        let written = toml::to_string(&zeroing).unwrap();
+        assert_eq!(
+            toml::from_str::<GammaLoopParams>(&written).unwrap(),
+            zeroing
+        );
+        // The setting changes no output contract, also with named components.
+        let domain = crate::Domain::continuous(3);
+        assert_eq!(
+            parsed.descriptor_for_domain(domain.clone()).unwrap(),
+            crate::EvaluatorConfig::Gammaloop {
+                params: legacy.clone()
+            }
+            .descriptor_for_domain(domain.clone())
+            .unwrap()
+        );
+        let mut named = zeroing.clone();
+        named.observable_components.insert(
+            "M0".into(),
+            gammaboard_gammaloop::config::ObservableComponent {
+                observable: "b".into(),
+                bins: vec![(0.into(), 1.0)],
+                projection: gammaboard_gammaloop::config::CombinationProjection::Real,
+            },
+        );
+        assert!(named.validate_outputs().is_ok());
+
+        // Rejecting and zeroing the same rows are mutually exclusive.
+        let both = GammaLoopParams {
+            reject_flagged_rows: true,
+            ..zeroing
+        };
+        let error = both.validate_outputs().unwrap_err();
+        assert!(
+            error.contains("reject_flagged_rows and zero_flagged_rows are mutually exclusive"),
+            "{error}"
+        );
+        let both = crate::EvaluatorConfig::Gammaloop { params: both };
+        assert!(both.descriptor_for_domain(domain).is_err());
+        let parsed: crate::EvaluatorConfig = toml::from_str(&format!(
+            "{card}reject_flagged_rows = true\nzero_flagged_rows = true\n"
+        ))
+        .unwrap();
+        assert_eq!(parsed, both);
+        for card in ["zero_flagged_rows = 1", "zero_flagged_row = true"] {
+            assert!(toml::from_str::<GammaLoopParams>(card).is_err(), "{card}");
+        }
+    }
 }

@@ -151,18 +151,19 @@ impl Evaluator for GammaLoopEvaluator {
             &request.components,
             request.observables,
             &mut |point| {
-                let mut sample = crate::SampleOutput::values(point.values);
-                if request.details {
-                    let details = gammaboard_gammaloop::details(point.result);
-                    sample.evaluation = Some(crate::SampleEvaluation {
+                // Before `values` moves: a zeroed row reports zero details.
+                let evaluation = request.details.then(|| {
+                    let details = point.details();
+                    crate::SampleEvaluation {
                         integrand_value_re: details.integrand_value_re,
                         integrand_value_im: details.integrand_value_im,
                         parameterization_jacobian: details.parameterization_jacobian,
-                    });
-                }
-                if request.diagnostics {
-                    sample.diagnostics = Some(gammaboard_gammaloop::diagnostics(point.result));
-                }
+                    }
+                });
+                let diagnostics = request.diagnostics.then(|| point.diagnostics());
+                let mut sample = crate::SampleOutput::values(point.values);
+                sample.evaluation = evaluation;
+                sample.diagnostics = diagnostics;
                 if let Some((definition, contribution)) = point.observable {
                     sample.observable_sample =
                         Some(crate::evaluation::observables::SampleContribution {

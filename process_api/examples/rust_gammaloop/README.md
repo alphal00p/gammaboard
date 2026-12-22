@@ -159,7 +159,8 @@ The manual [physics workflow](../../../.github/workflows/physics.yml) generates 
 and runs these checks.
 
 The workflow also prepares a rotated state and checks that both paths reject
-the same marked row with `reject_flagged_rows = true`. To repeat it locally, use
+the same marked row with `reject_flagged_rows = true`, and that both replace
+exactly the marked rows by zero with `zero_flagged_rows = true`. To repeat it locally, use
 the generated parameter file and the wrapper built above.
 
 ```bash
@@ -167,7 +168,7 @@ export GAMMABOARD_TEST_GAMMALOOP_STRICT_ARGS=/absolute/path/strict-args.json
 cargo test --locked --features gammaloop --test rust_gammaloop_strict -- --ignored
 ```
 
-The argument file omits `reject_flagged_rows` and names a state with fixed
+The argument file omits `reject_flagged_rows` and `zero_flagged_rows` and names a state with fixed
 dimensions and observables. Its stability settings must flag some but not all of
 the test's scanned rows. For example, generate the state with a `rotation_axis`,
 then set a single Double stability level with relative tolerances of `1e-12`
@@ -201,6 +202,18 @@ Set `args.reject_flagged_rows = true` to fail such a request instead, as
 the native evaluator does. The worker then returns the row's locator in its
 evaluation error, and the host fails the whole call. Older wrappers and native evaluators reject the unknown argument during
 initialization. Use compatible binaries on all workers.
+
+Set `args.zero_flagged_rows = true` to replace such a row by zero in every
+request instead, including named observable components, as the native
+evaluator does. Histograms receive an empty draw, the diagnostics still count
+the row, and the warning reads
+
+```text
+WARN zeroed a GammaLoop result flagged as NaN or unstable row=3 point_sha256=0f1e… failure=unstable
+```
+
+The two settings are mutually exclusive, and initialization rejects both.
+Older wrappers reject the unknown argument during initialization.
 
 `evaluation::observables` re-exports the standalone FeynKit crate. The host needs
 the `symbolica` feature for observable reduction; only the native wrapper needs

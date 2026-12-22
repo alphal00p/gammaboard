@@ -520,9 +520,19 @@ pub struct GammaLoopParams {
     /// row's finite substitute with a warning; named observable components and
     /// `group_mean` reject such rows regardless. A rejected row is not recovered:
     /// a retry of the same batch fails again. Omitted from serialized
-    /// configurations while `false`.
+    /// configurations while `false`. Excludes [`Self::zero_flagged_rows`].
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub reject_flagged_rows: bool,
+    /// Replace every requested output of a row that GammaLoop flags as NaN or
+    /// unstable by zero, with a warning, for every request including named
+    /// observable components. The row still counts as a draw and in the
+    /// `count_nan_or_unstable` diagnostics; its events and smooth bins are
+    /// discarded, so histograms receive an empty draw. Nonfinite values and
+    /// smooth bins still fail the call, and `group_mean` still rejects a flagged
+    /// view. Omitted from serialized configurations while `false`. Excludes
+    /// [`Self::reject_flagged_rows`].
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub zero_flagged_rows: bool,
     /// Real output components beside `real` and `imag`, keyed by component name.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub observable_components: BTreeMap<String, ObservableComponent>,
@@ -539,6 +549,12 @@ impl GammaLoopParams {
     /// Definition-independent checks of the observable components and of the
     /// training projection that may name one; binding adds the layout checks.
     pub fn validate_outputs(&self) -> Result<(), String> {
+        if self.reject_flagged_rows && self.zero_flagged_rows {
+            return Err(
+                "reject_flagged_rows and zero_flagged_rows are mutually exclusive: set at most one"
+                    .into(),
+            );
+        }
         for (name, component) in &self.observable_components {
             if name.trim().is_empty() || matches!(name.as_str(), "real" | "imag" | "value") {
                 return Err(format!(
@@ -586,6 +602,7 @@ impl Default for GammaLoopParams {
             use_f128: false,
             training_projection: TrainingProjection::default(),
             reject_flagged_rows: false,
+            zero_flagged_rows: false,
             observable_components: BTreeMap::new(),
             reference_gaussian: None,
             preprocessing: GammaLoopPreprocessing::default(),

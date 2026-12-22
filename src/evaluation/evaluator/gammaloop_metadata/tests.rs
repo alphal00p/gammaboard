@@ -225,6 +225,50 @@ fn flagged_row_rejection_appears_in_metadata_only_when_set() {
 }
 
 #[test]
+fn flagged_row_zeroing_appears_in_metadata_only_when_set_and_excludes_rejection() {
+    let root = tempfile::tempdir().unwrap();
+    save(root.path(), fixture_metadata());
+    let params = GammaLoopParams {
+        state_folder: root.path().into(),
+        ..Default::default()
+    };
+    let zeroing = GammaLoopParams {
+        zero_flagged_rows: true,
+        ..params.clone()
+    };
+    let description = inspect(&params).unwrap();
+    let mut metadata = description.metadata(&params);
+    assert!(metadata.get("zero_flagged_rows").is_none());
+    let zeroing_description = inspect(&zeroing).unwrap();
+    assert_eq!(
+        zeroing_description.descriptor(&zeroing).unwrap(),
+        description.descriptor(&params).unwrap()
+    );
+    assert!(zeroing_description.observable_components(&zeroing).is_ok());
+    metadata["zero_flagged_rows"] = json!(true);
+    assert_eq!(zeroing_description.metadata(&zeroing), metadata);
+    assert!(
+        zeroing_description
+            .metadata(&zeroing)
+            .get("reject_flagged_rows")
+            .is_none()
+    );
+
+    let both = GammaLoopParams {
+        reject_flagged_rows: true,
+        ..zeroing
+    };
+    let error = description
+        .observable_components(&both)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("reject_flagged_rows and zero_flagged_rows are mutually exclusive"),
+        "{error}"
+    );
+}
+
+#[test]
 fn revision_changes_invalidate_discovery_and_preview_receipts() {
     let root = tempfile::tempdir().unwrap();
     let mut metadata = fixture_metadata();

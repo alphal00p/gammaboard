@@ -31,6 +31,8 @@ pub struct GammaLoopEvaluator {
     observable_definition: Option<ObservableDefinitionId>,
     /// See [`GammaLoopParams::reject_flagged_rows`].
     reject_flagged_rows: bool,
+    /// See [`GammaLoopParams::zero_flagged_rows`].
+    zero_flagged_rows: bool,
     /// Also receives the accepted-row warnings; see [`Self::set_warning_sink`].
     warning_sink: Option<Box<WarningSink>>,
 }
@@ -42,6 +44,57 @@ pub struct PointOutput<'a> {
     pub result: &'a EvaluationResult,
     /// The weighted sparse contribution and its definition, when requested.
     pub observable: Option<(&'a ObservableBundleDefinition, ObservableSample)>,
+    /// Whether [`GammaLoopParams::zero_flagged_rows`] replaced this flagged row:
+    /// `values` are zero, `observable` is an empty draw, and [`Self::details`]
+    /// reports a zero integrand beside the returned Jacobian. `result` is the
+    /// row's own evaluation, which the diagnostics still count.
+    pub zeroed: bool,
+}
+
+impl<'a> PointOutput<'a> {
+    /// The output that [`GammaLoopParams::zero_flagged_rows`] emits for a flagged
+    /// `result`: zero for each of the `width` requested components and, with the
+    /// observable `definition` of an observable request, an empty draw that
+    /// advances the draw count without filling a bin.
+    pub(crate) fn zeroed(
+        width: usize,
+        result: &'a EvaluationResult,
+        definition: Option<&'a ObservableBundleDefinition>,
+    ) -> Result<Self, Error> {
+        let observable = definition
+            .map(|definition| {
+                ObservableSample::new(definition, Vec::new())
+                    .map(|empty| (definition, empty))
+                    .map_err(|error| {
+                        Error::eval(format!(
+                            "failed to prepare an empty observable draw: {error}"
+                        ))
+                    })
+            })
+            .transpose()?;
+        Ok(Self {
+            values: vec![0.0; width],
+            result,
+            observable,
+            zeroed: true,
+        })
+    }
+
+    /// The raw integrand value and its parameterization Jacobian; zero for a
+    /// [zeroed](Self::zeroed) row.
+    pub fn details(&self) -> SampleDetails {
+        let mut details = details(self.result);
+        if self.zeroed {
+            details.integrand_value_re = 0.0;
+            details.integrand_value_im = 0.0;
+        }
+        details
+    }
+
+    /// Counters and timings of the row's evaluation, flagged rows included.
+    pub fn diagnostics(&self) -> SampleDiagnostics {
+        diagnostics(self.result)
+    }
 }
 
 impl GammaLoopEvaluator {
@@ -178,6 +231,7 @@ impl GammaLoopEvaluator {
                 observable_components,
                 observable_definition,
                 reject_flagged_rows: params.reject_flagged_rows,
+                zero_flagged_rows: params.zero_flagged_rows,
                 warning_sink: None,
             })
         })) {
@@ -383,6 +437,12 @@ impl GammaLoopEvaluator {
         self.reject_flagged_rows
     }
 
+    /// Whether every request replaces a row that GammaLoop flags as NaN or
+    /// unstable by zero; see [`GammaLoopParams::zero_flagged_rows`].
+    pub fn zero_flagged_rows(&self) -> bool {
+        self.zero_flagged_rows
+    }
+
     pub fn metadata(&self) -> &JsonValue {
         &self.metadata
     }
@@ -393,10 +453,11 @@ impl GammaLoopEvaluator {
     /// With `observables`, every output carries the draw's sparse contribution,
     /// already weighted by the point's weight.
     ///
-    /// A row that GammaLoop flags as NaN or unstable fails a request for named
-    /// observable components, or any request with
-    /// [`GammaLoopParams::reject_flagged_rows`]; otherwise it is kept and logged by
-    /// its row and input hash. A nonfinite value always fails. Evaluation errors
+    /// A row that GammaLoop flags as NaN or unstable is replaced by zero in every
+    /// request with [`GammaLoopParams::zero_flagged_rows`]. Otherwise it fails a
+    /// request for named observable components, or any request with
+    /// [`GammaLoopParams::reject_flagged_rows`], and is kept and logged by its row
+    /// and input hash in the remaining requests. A nonfinite value always fails. Evaluation errors
     /// of a row carry the same `row=… point_sha256=…` locator.
     pub fn evaluate<'a, E: From<Error>>(
         &mut self,
@@ -426,7 +487,11 @@ impl GammaLoopEvaluator {
         let named_components = outputs
             .iter()
             .any(|output| matches!(output, Output::Observable(_)));
-        let flagged = FlaggedRows::new(named_components, self.reject_flagged_rows);
+        let flagged = FlaggedRows::new(
+            named_components,
+            self.reject_flagged_rows,
+            self.zero_flagged_rows,
+        );
         // Observable components need each draw's events, not its histograms.
         let prepare = observables || named_components;
         let mut accumulator = if prepare {
@@ -445,7 +510,7 @@ impl GammaLoopEvaluator {
         } else {
             None
         };
-        let mut accepted_failures = AcceptedFailures::default();
+        let mut accepted_failures = AcceptedFailures::new(flagged);
         for (row, point) in points.into_iter().enumerate() {
             let result = self
                 .evaluate_unchecked(&point)
@@ -457,6 +522,20 @@ impl GammaLoopEvaluator {
                     return Err(error.into());
                 }
                 accepted_failures.record(failure, row, &point, self.warning_sink.as_deref_mut());
+                if flagged == FlaggedRows::Zero {
+                    // Never prepare the flagged result: an unstable row may still
+                    // carry inaccurate events and smooth bins. An empty draw
+                    // advances the draw count without filling a bin.
+                    let definition = accumulator
+                        .as_ref()
+                        .filter(|_| observables)
+                        .map(|accumulator| accumulator.definition());
+                    emit(
+                        PointOutput::zeroed(outputs.len(), &result, definition)
+                            .map_err(|error| locate(error, row, &point))?,
+                    )?;
+                    continue;
+                }
             }
             let prepared = accumulator
                 .as_mut()
@@ -489,6 +568,7 @@ impl GammaLoopEvaluator {
                     }
                     _ => None,
                 },
+                zeroed: false,
             })?;
         }
         accepted_failures.finish(self.warning_sink.as_deref_mut());

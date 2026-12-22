@@ -8,11 +8,15 @@ use sha2::{Digest, Sha256};
 use std::io::Write;
 use tracing::warn;
 
-/// Accepted flagged rows logged individually per `evaluate` call; a summary counts the rest.
+/// Accepted or zeroed flagged rows logged individually per `evaluate` call; a
+/// summary counts the rest.
 pub(crate) const LOGGED_ACCEPTED_FAILURES: usize = 8;
 const ACCEPTED_FAILURE: &str = "accepted a GammaLoop result flagged as NaN or unstable";
 const UNLOGGED_FAILURES: &str =
     "accepted more GammaLoop results flagged as NaN or unstable than were logged";
+const ZEROED_FAILURE: &str = "zeroed a GammaLoop result flagged as NaN or unstable";
+const UNLOGGED_ZEROED_FAILURES: &str =
+    "zeroed more GammaLoop results flagged as NaN or unstable than were logged";
 
 /// Receives a plain-text copy of the accepted-row warnings, one line per write.
 pub type WarningSink = dyn Write + Send + Sync;
@@ -49,11 +53,32 @@ pub(crate) fn locate(mut error: Error, row: usize, point: &Row<'_>) -> Error {
     error
 }
 
-/// Counts the accepted flagged rows of one `evaluate` call and logs the first ones.
+/// Counts the accepted (or, under [`FlaggedRows::Zero`], zeroed) flagged rows of
+/// one `evaluate` call and logs the first ones.
 #[derive(Debug, Default)]
-pub(crate) struct AcceptedFailures(usize);
+pub(crate) struct AcceptedFailures {
+    count: usize,
+    /// The rows are replaced by zero instead of kept.
+    zeroed: bool,
+}
 
 impl AcceptedFailures {
+    /// The counter of a call whose flagged rows `flagged` handles.
+    pub(crate) fn new(flagged: FlaggedRows) -> Self {
+        Self {
+            count: 0,
+            zeroed: flagged == FlaggedRows::Zero,
+        }
+    }
+
+    fn messages(&self) -> (&'static str, &'static str, &'static str) {
+        if self.zeroed {
+            (ZEROED_FAILURE, UNLOGGED_ZEROED_FAILURES, "zeroed_failures")
+        } else {
+            (ACCEPTED_FAILURE, UNLOGGED_FAILURES, "accepted_failures")
+        }
+    }
+
     /// Logs an accepted row by its ordinal and hash only, never its coordinates.
     pub(crate) fn record(
         &mut self,
@@ -62,36 +87,43 @@ impl AcceptedFailures {
         point: &Row<'_>,
         sink: Option<&mut WarningSink>,
     ) {
-        self.0 += 1;
-        if self.0 > LOGGED_ACCEPTED_FAILURES {
+        self.count += 1;
+        if self.count > LOGGED_ACCEPTED_FAILURES {
             return;
         }
         let point_sha256 = RowFailure::point_sha256(point);
         let failure = failure.as_str();
-        warn!(row, point_sha256 = %point_sha256, failure, "{ACCEPTED_FAILURE}");
+        let (message, _, _) = self.messages();
+        warn!(row, point_sha256 = %point_sha256, failure, "{message}");
         copy_warning(
             sink,
-            &format!("{ACCEPTED_FAILURE} row={row} point_sha256={point_sha256} failure={failure}"),
+            &format!("{message} row={row} point_sha256={point_sha256} failure={failure}"),
         );
     }
 
     /// Counts the rows that `record` did not log.
     pub(crate) fn finish(self, sink: Option<&mut WarningSink>) {
-        let accepted_failures = self.0;
-        if accepted_failures <= LOGGED_ACCEPTED_FAILURES {
+        let count = self.count;
+        if count <= LOGGED_ACCEPTED_FAILURES {
             return;
         }
-        warn!(
-            accepted_failures,
-            logged = LOGGED_ACCEPTED_FAILURES,
-            "{UNLOGGED_FAILURES}"
-        );
+        let (_, message, key) = self.messages();
+        if self.zeroed {
+            warn!(
+                zeroed_failures = count,
+                logged = LOGGED_ACCEPTED_FAILURES,
+                "{message}"
+            );
+        } else {
+            warn!(
+                accepted_failures = count,
+                logged = LOGGED_ACCEPTED_FAILURES,
+                "{message}"
+            );
+        }
         copy_warning(
             sink,
-            &format!(
-                "{UNLOGGED_FAILURES} accepted_failures={accepted_failures} \
-                 logged={LOGGED_ACCEPTED_FAILURES}"
-            ),
+            &format!("{message} {key}={count} logged={LOGGED_ACCEPTED_FAILURES}"),
         );
     }
 }
@@ -106,13 +138,24 @@ pub(crate) enum FlaggedRows {
     RejectForComponents,
     /// Fail the call because [`crate::GammaLoopParams::reject_flagged_rows`] is set.
     Reject,
+    /// Replace every requested output of the row by zero and log a warning,
+    /// because [`crate::GammaLoopParams::zero_flagged_rows`] is set. The
+    /// diagnostics still count the row.
+    Zero,
 }
 
 impl FlaggedRows {
-    /// The policy of one request. Named observable components reject flagged rows
-    /// whatever the configuration, with an unchanged message.
-    pub(crate) fn new(named_components: bool, reject_flagged_rows: bool) -> Self {
-        if named_components {
+    /// The policy of one request. Without `zero_flagged_rows`, named observable
+    /// components reject flagged rows whatever the configuration, with an
+    /// unchanged message. `zero_flagged_rows` applies to every request.
+    pub(crate) fn new(
+        named_components: bool,
+        reject_flagged_rows: bool,
+        zero_flagged_rows: bool,
+    ) -> Self {
+        if zero_flagged_rows {
+            Self::Zero
+        } else if named_components {
             Self::RejectForComponents
         } else if reject_flagged_rows {
             Self::Reject
@@ -160,8 +203,8 @@ impl RowFailure {
     }
 
     /// The error failing the call for the input `point` at zero-based `row`, or
-    /// `None` if `flagged` accepts the row. A nonfinite value or smooth bin
-    /// always fails.
+    /// `None` if `flagged` accepts or zeroes the row. A nonfinite value or smooth
+    /// bin always fails, even under [`FlaggedRows::Zero`].
     /// GammaLoop may keep events with its finite substitute, so histogram checks
     /// cannot reveal it: a named component would otherwise publish an apparently
     /// valid projection. Values-only and histogram requests keep the returned
@@ -185,7 +228,7 @@ impl RowFailure {
                     locator(row, point)
                 )));
             }
-            (Self::Nan | Self::Unstable, FlaggedRows::Accept) => return None,
+            (Self::Nan | Self::Unstable, FlaggedRows::Accept | FlaggedRows::Zero) => return None,
             (Self::Nan | Self::Unstable, FlaggedRows::RejectForComponents) => {
                 "observable components cannot use it"
             }
@@ -229,7 +272,9 @@ impl RowFailure {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::evaluator::PointOutput;
     use crate::{GammaLoopEvaluator, diagnostics};
+    use feynkit_observables::ObservableBundleDefinition;
     use gammalooprs::integrands::evaluation::StabilityResult;
     use gammalooprs::observables::SmoothObservableBins;
     use gammalooprs::settings::runtime::Precision;
@@ -365,24 +410,35 @@ mod tests {
             });
         assert_eq!(counts, (1, 2));
 
-        // Named components always reject; the configuration only adds strict calls.
-        assert_eq!(FlaggedRows::new(false, false), FlaggedRows::Accept);
-        assert_eq!(FlaggedRows::new(false, true), FlaggedRows::Reject);
+        // Without zero_flagged_rows, named components always reject; the
+        // configuration only adds strict calls.
+        assert_eq!(FlaggedRows::new(false, false, false), FlaggedRows::Accept);
+        assert_eq!(FlaggedRows::new(false, true, false), FlaggedRows::Reject);
         for strict in [false, true] {
             assert_eq!(
-                FlaggedRows::new(true, strict),
+                FlaggedRows::new(true, strict, false),
                 FlaggedRows::RejectForComponents
             );
         }
-        // By default values-only and histogram requests keep the returned row.
+        // zero_flagged_rows takes precedence for every request.
+        for named_components in [false, true] {
+            for strict in [false, true] {
+                assert_eq!(
+                    FlaggedRows::new(named_components, strict, true),
+                    FlaggedRows::Zero
+                );
+            }
+        }
+        // By default values-only and histogram requests keep the returned row, and
+        // zero_flagged_rows replaces it.
         let point = Point::new(vec![0.5], vec![], 1.0);
         for failure in [RowFailure::Nan, RowFailure::Unstable] {
-            assert!(
-                failure
-                    .rejection(FlaggedRows::Accept, 0, &point.row())
-                    .is_none(),
-                "{failure:?}"
-            );
+            for flagged in [FlaggedRows::Accept, FlaggedRows::Zero] {
+                assert!(
+                    failure.rejection(flagged, 0, &point.row()).is_none(),
+                    "{failure:?} {flagged:?}"
+                );
+            }
             for flagged in [FlaggedRows::RejectForComponents, FlaggedRows::Reject] {
                 assert!(
                     failure.rejection(flagged, 0, &point.row()).is_some(),
@@ -394,6 +450,7 @@ mod tests {
             FlaggedRows::Accept,
             FlaggedRows::RejectForComponents,
             FlaggedRows::Reject,
+            FlaggedRows::Zero,
         ] {
             for failure in [RowFailure::Nonfinite, RowFailure::NonfiniteSmoothBin] {
                 assert!(failure.rejection(flagged, 0, &point.row()).is_some());
@@ -459,6 +516,18 @@ mod tests {
                 "non-finite GammaLoop smooth-reference bin",
                 ")",
             ),
+            (
+                RowFailure::Nonfinite,
+                FlaggedRows::Zero,
+                "non-finite GammaLoop integrand value",
+                ")",
+            ),
+            (
+                RowFailure::NonfiniteSmoothBin,
+                FlaggedRows::Zero,
+                "non-finite GammaLoop smooth-reference bin",
+                ")",
+            ),
         ] {
             let error = failure.rejection(flagged, 7, &point.row()).unwrap();
             assert_eq!(error.kind, ErrorKind::Eval);
@@ -493,7 +562,7 @@ mod tests {
             .map(|row| Point::new(vec![0.25 + f64::from(row), -0.0], vec![2], 1.5))
             .collect::<Vec<_>>();
         let mut sink = Vec::new();
-        let mut accepted = AcceptedFailures::default();
+        let mut accepted = AcceptedFailures::new(FlaggedRows::Accept);
         for (row, point) in points.iter().enumerate() {
             let failure = if row % 2 == 0 {
                 RowFailure::Nan
@@ -531,7 +600,7 @@ mod tests {
 
         // Up to the cap there is no summary.
         let mut sink = Vec::new();
-        let mut accepted = AcceptedFailures::default();
+        let mut accepted = AcceptedFailures::new(FlaggedRows::Accept);
         for point in &points[..LOGGED_ACCEPTED_FAILURES] {
             accepted.record(RowFailure::Nan, 0, &point.row(), Some(&mut sink));
         }
@@ -543,11 +612,136 @@ mod tests {
 
         // Without a sink, or with a closed one, the warnings are only logged.
         for mut sink in [None, Some(&mut ClosedSink as &mut WarningSink)] {
-            let mut accepted = AcceptedFailures::default();
+            let mut accepted = AcceptedFailures::new(FlaggedRows::Accept);
             for point in &points {
                 accepted.record(RowFailure::Unstable, 0, &point.row(), sink.as_deref_mut());
             }
             accepted.finish(sink);
+        }
+    }
+
+    #[test]
+    fn zeroed_rows_copy_capped_locators_and_their_count_to_the_sink() {
+        let points = (0..10_u32)
+            .map(|row| Point::new(vec![0.25 + f64::from(row), -0.0], vec![2], 1.5))
+            .collect::<Vec<_>>();
+        let mut sink = Vec::new();
+        let mut zeroed = AcceptedFailures::new(FlaggedRows::Zero);
+        for (row, point) in points.iter().enumerate() {
+            let failure = [RowFailure::Nan, RowFailure::Unstable][row % 2];
+            zeroed.record(failure, row, &point.row(), Some(&mut sink));
+        }
+        zeroed.finish(Some(&mut sink));
+        let mut expected = points[..LOGGED_ACCEPTED_FAILURES]
+            .iter()
+            .enumerate()
+            .map(|(row, point)| {
+                format!(
+                    "WARN zeroed a GammaLoop result flagged as NaN or unstable row={row} \
+                     point_sha256={} failure={}\n",
+                    RowFailure::point_sha256(&point.row()),
+                    ["nan", "unstable"][row % 2]
+                )
+            })
+            .collect::<String>();
+        expected.push_str(
+            "WARN zeroed more GammaLoop results flagged as NaN or unstable than were logged \
+             zeroed_failures=10 logged=8\n",
+        );
+        assert_eq!(String::from_utf8(sink).unwrap(), expected);
+        // Only the zeroing policy changes the wording.
+        for flagged in [
+            FlaggedRows::Accept,
+            FlaggedRows::RejectForComponents,
+            FlaggedRows::Reject,
+        ] {
+            let mut sink = Vec::new();
+            let mut accepted = AcceptedFailures::new(flagged);
+            accepted.record(RowFailure::Nan, 0, &points[0].row(), Some(&mut sink));
+            assert!(
+                String::from_utf8(sink)
+                    .unwrap()
+                    .starts_with(&format!("WARN {ACCEPTED_FAILURE} row=0 ")),
+                "{flagged:?}"
+            );
+        }
+    }
+
+    /// A two-bin continuous `b` and a three-bin discrete `c`.
+    fn zeroing_definition() -> ObservableBundleDefinition {
+        ObservableBundleDefinition::new(
+            &serde_json::from_value(serde_json::json!({
+                "quantities":{"x":{"type":"particle","pdgs":[1],"quantity":"Px"},
+                    "id":{"type":"graph_id"}},
+                "observables":{
+                    "b":{"quantity":"x","x_min":-1.,"x_max":1.,"n_bins":2},
+                    "c":{"quantity":"id","kind":"discrete",
+                        "domain":{"type":"explicit_range","min":0,"max":2}}}
+            }))
+            .unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn zeroed_rows_emit_zero_outputs_counted_diagnostics_and_an_empty_draw() {
+        let definition = zeroing_definition();
+        let mut nan = EvaluationResult::zero();
+        nan.evaluation_metadata.is_nan = true;
+        nan.parameterization_jacobian = Some(F(0.75));
+        let mut unstable =
+            with_stability(&[StabilityStatus::Stable(2), StabilityStatus::Unstable(2)]);
+        // An unstable row keeps GammaLoop's inaccurate value and smooth bins.
+        unstable.integrand_result.re = F(-3.5);
+        unstable.integrand_result.im = F(2.0);
+        unstable.parameterization_jacobian = Some(F(2.0));
+        unstable.smooth_bins = Some(SmoothObservableBins {
+            observable: "moments".into(),
+            bins: vec![unstable.integrand_result; 5],
+        });
+        for (result, failure, count_nan) in [
+            (nan, RowFailure::Nan, 1),
+            (unstable, RowFailure::Unstable, 0),
+        ] {
+            assert_eq!(
+                RowFailure::of(&result, GammaLoopEvaluator::project_result_value(&result)),
+                Some(failure)
+            );
+            let jacobian = result.parameterization_jacobian.map(|j| j.0);
+            // real, imag and two named components, without observables.
+            let values_only = PointOutput::zeroed(4, &result, None).unwrap();
+            assert_eq!(values_only.values, [0.0; 4]);
+            assert!(values_only.observable.is_none());
+
+            let sample = PointOutput::zeroed(4, &result, Some(&definition)).unwrap();
+            assert_eq!(sample.values, [0.0; 4]);
+            let details = sample.details();
+            assert_eq!(
+                (details.integrand_value_re, details.integrand_value_im),
+                (0.0, 0.0)
+            );
+            assert_eq!(details.parameterization_jacobian, jacobian);
+            // The diagnostics still count the row.
+            let diagnostics = sample.diagnostics();
+            assert_eq!(diagnostics.count_total, 1);
+            assert_eq!(diagnostics.count_nan_or_unstable, 1);
+            assert_eq!(diagnostics.count_nan, count_nan);
+            // One empty draw: every histogram counts it without a fill.
+            let (shared, contribution) = sample.observable.unwrap();
+            assert_eq!(shared, &definition);
+            assert!(contribution.histograms().is_empty());
+            contribution.validate(&definition).unwrap();
+            let mut worker = definition.worker();
+            worker.accumulate_contribution(&contribution).unwrap();
+            let snapshot = worker.snapshot_bundle().unwrap();
+            assert_eq!(snapshot.histograms.len(), 2);
+            for histogram in snapshot.histograms.values() {
+                assert_eq!(histogram.sample_count, 1);
+                let filled = serde_json::to_value(histogram).unwrap();
+                for bin in filled["bins"].as_array().unwrap() {
+                    assert_eq!(bin["sum_weights"], serde_json::json!(0.0), "{bin}");
+                }
+            }
         }
     }
 

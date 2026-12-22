@@ -235,6 +235,9 @@ impl Description {
         if params.reject_flagged_rows {
             object.insert("reject_flagged_rows".into(), json!(true));
         }
+        if params.zero_flagged_rows {
+            object.insert("zero_flagged_rows".into(), json!(true));
+        }
         value
     }
 }

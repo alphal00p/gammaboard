@@ -178,6 +178,25 @@ in `count_nan_or_unstable`. The evaluator uses the same rule.
   setting, which run metadata then records as `reject_flagged_rows: true`.
   The default keeps the behaviour above, and stored default
   configurations and metadata omit the field.
+- With `zero_flagged_rows = true` instead, every request, including named
+  observable components, replaces such a row by zero rather than failing.
+  Every requested component (`real`, `imag` and each named component) is
+  `0.0`, raw details report a zero integrand value beside the returned
+  parameterization Jacobian, and a histogram request receives an empty draw:
+  the row counts as one draw of weight zero, so it is never dropped from the
+  estimate's sample count, but none of its events or smooth bins reach a bin.
+  The flagged result is never prepared, because an unstable row may keep
+  inaccurate events and smooth bins. Diagnostics still count the row in
+  `count_nan_or_unstable` (and `count_nan` for `nan`), and the worker logs
+  `zeroed a GammaLoop result flagged as NaN or unstable` with the same `row`,
+  `point_sha256` and `failure` fields and the same per-call limit. A
+  nonfinite value or smooth bin still fails, and `group_mean` still fails the
+  batch for a zeroed view, because the diagnostics still report it. The
+  setting cannot be combined with `reject_flagged_rows`: validation rejects
+  configurations that set both. Run metadata records `zero_flagged_rows: true`
+  only when set. Zeroing biases the estimate by the omitted contributions of
+  flagged rows; compare `count_nan_or_unstable` with the sample count to judge
+  their share.
 - A nonfinite value, for example from the parameterization Jacobian, always fails.
   This error and the component rejection contain `row=… point_sha256=…`.
 - A nonfinite [smooth-reference bin](#smooth-reference-moments) also always fails

@@ -1538,6 +1538,158 @@ mod momentum_slices {
             "#;
             let message = flagged(slice(&group, group_line));
             assert!(message.contains("is nonfinite or unstable"), "{message}");
+
+            // zero_flagged_rows replaces exactly the flagged row by zero, for
+            // values, named components and histograms, and keeps the others.
+            let zeroing = |params: GammaLoopParams| {
+                let mut params = with_stability(params, false);
+                params.zero_flagged_rows = true;
+                params
+            };
+            let mut components = names(&["real", "imag", "net"]);
+            components.extend(names(&COMBINATIONS.map(|(name, _)| name)));
+            #[derive(Clone, Default)]
+            struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+            impl std::io::Write for Sink {
+                fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                    self.0.lock().unwrap().extend_from_slice(bytes);
+                    Ok(bytes.len())
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+            let sink = Sink::default();
+            let mut zeroed = GammaLoopEvaluator::from_params(zeroing(moment_params())).unwrap();
+            zeroed.inner.set_warning_sink(Box::new(sink.clone()));
+            let mut accepting =
+                GammaLoopEvaluator::from_params(with_stability(moment_params(), false)).unwrap();
+            let xs = [-2.0, -1.0, 0.0, 1.0, 2.0];
+            let points: Vec<_> = xs
+                .iter()
+                .enumerate()
+                .map(|(i, &x)| Point::new(vec![x, 0.5, -0.25], vec![], 0.5 + 0.25 * i as f64))
+                .collect();
+            let mut rows = Vec::new();
+            zeroed
+                .eval_samples(&Batch::new(points.clone()), &components, &mut |row| {
+                    rows.push(row);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(rows.len(), xs.len());
+            for ((row, point), x) in rows.iter().zip(&points).zip(xs) {
+                let flagged = row.diagnostics.as_ref().unwrap().count_nan_or_unstable;
+                assert_eq!(flagged, i64::from(x == 0.0), "x = {x}");
+                let details = row.evaluation.unwrap();
+                let contribution = row.observable_sample.as_ref().unwrap();
+                if x == 0.0 {
+                    assert!(row.values.iter().all(|&value| value == 0.0), "{row:?}");
+                    assert_eq!(
+                        (details.integrand_value_re, details.integrand_value_im),
+                        (0.0, 0.0)
+                    );
+                    assert!(contribution.sample.histograms().is_empty());
+                    // The accepting evaluator keeps a nonzero primary value there.
+                    let kept = accepting
+                        .eval_values(&Batch::new(vec![point.clone()]), &names(&["real"]))
+                        .unwrap();
+                    assert_ne!(kept, [0.0]);
+                } else {
+                    let single = Batch::new(vec![point.clone()]);
+                    assert_eq!(
+                        row.values,
+                        accepting.eval_values(&single, &components).unwrap(),
+                        "x = {x}"
+                    );
+                    assert!(!contribution.sample.histograms().is_empty());
+                }
+            }
+            let warnings = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+            assert_eq!(warnings.lines().count(), 1, "{warnings}");
+            assert!(
+                warnings.starts_with(
+                    "WARN zeroed a GammaLoop result flagged as NaN or unstable row=2 point_sha256="
+                ) && warnings.trim_end().ends_with("failure=unstable"),
+                "{warnings}"
+            );
+
+            // The histograms count the zeroed draw without filling it.
+            let accumulate = |evaluator: &mut dyn Evaluator, points: Vec<Point>| {
+                let result = evaluator
+                    .eval_batch(
+                        &Batch::new(points),
+                        &AccumulatorConfig::Gammaloop,
+                        EvalBatchOptions::default(),
+                    )
+                    .unwrap();
+                let AccumulatorState::Gammaloop(state) = result.accumulator else {
+                    panic!("GammaLoop accumulator")
+                };
+                state
+            };
+            let all = accumulate(&mut zeroed, points.clone());
+            let stable: Vec<_> = points
+                .iter()
+                .zip(xs)
+                .filter(|(_, x)| *x != 0.0)
+                .map(|(point, _)| point.clone())
+                .collect();
+            let reference = accumulate(&mut accepting, stable);
+            assert_eq!(all.diagnostics.count_nan_or_unstable, 1);
+            assert_eq!(reference.diagnostics.count_nan_or_unstable, 0);
+            let (all, reference) = (
+                all.snapshot_bundle().unwrap(),
+                reference.snapshot_bundle().unwrap(),
+            );
+            for name in ["moments", "graphs"] {
+                let (histogram, expected) = (&all.histograms[name], &reference.histograms[name]);
+                assert_eq!(histogram.sample_count, xs.len(), "{name}");
+                assert_eq!(expected.sample_count, xs.len() - 1, "{name}");
+                for (bin, expected) in histogram.bins.iter().zip(&expected.bins) {
+                    close(bin.sum_weights, expected.sum_weights);
+                }
+            }
+
+            // Lines of values and moment components succeed with zero at x = 0.
+            for spec in [&values_only, &moments] {
+                let (export, _) = slice(
+                    &EvaluatorConfig::Gammaloop {
+                        params: zeroing(moment_params()),
+                    },
+                    spec,
+                )
+                .unwrap();
+                for (i, x) in xs.into_iter().enumerate() {
+                    let point = Point::new(vec![x, 0.5, -0.25], vec![], 1.0);
+                    let expected = if x == 0.0 {
+                        vec![0.0; export.components.len()]
+                    } else {
+                        accepting
+                            .eval_values(&Batch::new(vec![point]), &export.components)
+                            .unwrap()
+                    };
+                    let stored: Vec<_> = export
+                        .components
+                        .iter()
+                        .map(|name| export.values[name][i].unwrap())
+                        .collect();
+                    assert_eq!(stored, expected, "x = {x}");
+                }
+            }
+
+            // A group mean still rejects a zeroed view: its partner would be unpaired.
+            let group = EvaluatorConfig::GroupMean {
+                params: crate::evaluation::evaluator::GroupMeanParams::new(
+                    std::num::NonZeroUsize::new(2).unwrap(),
+                    EvaluatorConfig::Gammaloop {
+                        params: zeroing(moment_params()),
+                    },
+                )
+                .unwrap(),
+            };
+            let message = flagged(slice(&group, group_line));
+            assert!(message.contains("is nonfinite or unstable"), "{message}");
         }
     }
 }
