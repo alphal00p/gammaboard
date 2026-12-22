@@ -231,6 +231,24 @@ falling back to the first compatible entry. Uncheck the option to export only th
 run's observables. PDF generation shows progress and leaves the dashboard view
 unchanged.
 
+### Signed log scale of slices
+
+`plot_line` curves and `image` heatmaps start on a linear scale. **Signed log**
+shows `sgn(x)·log10(1 + |x|/linthresh)`, which is linear around zero and adds one
+unit per decade beyond `linthresh`. Large terms of opposite sign and their small
+difference then share one plot. Axis and legend labels, tooltips and exported data
+keep the original values.
+
+**Linear below** sets `linthresh`. Left empty, it is the power of ten below 95% of
+each curve's nonzero magnitudes, taken from the smallest curve and at most ten
+decades below the largest value. Set it explicitly to compare image components:
+each image otherwise derives its own from the selected component.
+
+Lines mark zero and shade `|y| < linthresh`. Image colours are blue below zero and
+red above, darker with size. Their step at zero keeps a sign change visible however
+small the values are, and only exact zeros are light grey. Missing or nonfinite
+pixels stay magenta, and missing line points leave a gap.
+
 ## Stratum plots and PDF inspection
 
 **Stratum output** shows allocation and hit-rate histories during training. Frozen

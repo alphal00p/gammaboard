@@ -4,7 +4,7 @@ use crate::core::{
     PlotAccumulatorKind,
 };
 use crate::evaluation::{AccumulatorState, FullAccumulatorProgress};
-use crate::sampling::sampler_aggregator::{coprime_stride, permuted_raster_index};
+use crate::sampling::sampler_aggregator::canonical_raster_values;
 use crate::server::panels::{
     ImageColorMode, PanelHistoryMode, PanelKind, PanelSpec, PanelState, PanelWidth, PlotPoint,
     PlotSeries, multi_timeseries_panel, panel_spec, progress_panel, scalar_timeseries_panel,
@@ -395,29 +395,18 @@ fn point((x, y): (f64, f64)) -> PlotPoint {
 }
 
 fn reordered_line_scalar_points(xs: &[f64], values: &[f64]) -> Vec<PlotPoint> {
-    let total = xs.len();
-    let stride = coprime_stride(total);
-    values
-        .iter()
+    xs.iter()
         .copied()
-        .enumerate()
-        .filter_map(|(shuffled_index, value)| {
-            let canonical_index = permuted_raster_index(shuffled_index, total, stride);
-            xs.get(canonical_index).copied().map(|x| point((x, value)))
-        })
+        .zip(canonical_raster_values(values.iter().copied(), xs.len()))
+        .filter_map(|(x, value)| Some(point((x, value?))))
         .collect()
 }
 
-fn reorder_scalar_values(values: &[f64], total: usize) -> Vec<f32> {
-    let stride = coprime_stride(total);
-    let mut reordered = vec![f32::NAN; total];
-    for (shuffled_index, value) in values.iter().copied().enumerate() {
-        let canonical_index = permuted_raster_index(shuffled_index, total, stride);
-        if let Some(slot) = reordered.get_mut(canonical_index) {
-            *slot = value as f32;
-        }
-    }
-    reordered
+fn reorder_scalar_values(values: &[f64], total: usize) -> Vec<f64> {
+    canonical_raster_values(values.iter().copied(), total)
+        .into_iter()
+        .map(|value| value.unwrap_or(f64::NAN))
+        .collect()
 }
 
 fn decode_full_progress(persisted: &JsonValue) -> Result<FullAccumulatorProgress, EngineError> {

@@ -178,6 +178,7 @@ gb run task edit RUN TASK_ID task.toml
 gb run task tune RUN TASK_ID queue-tuning.toml
 gb run task duplicate RUN TASK_ID
 gb run task export RUN TASK_ID --output task.toml
+gb run task raster RUN TASK_ID --output slice.json
 gb run task remove RUN TASK_ID --yes
 ```
 
@@ -185,6 +186,33 @@ Definition edits/removal apply to eligible pending tasks. Tuning changes queue
 settings. Duplication creates fresh work without checkpoints or results. Run removal
 drains and deletes the run tree; the CLI polls the background operation to completion.
 `run pause` and `run remove` also accept multiple references or `--all`.
+
+### Raster slices
+
+`run task raster` returns the values of a `plot_line` or `image` task as JSON, in
+grid order. (`run results` keeps the evaluation order, which is permuted.)
+
+| Field | Contents |
+| --- | --- |
+| `format` | `gammaboard-raster-v1` |
+| `kind`, `state`, `failure_reason` | The task and its status |
+| `evaluated`, `total`, `complete` | Progress; an unfinished or failed task can be exported |
+| `shape` | `[t]` for lines, `[s, t]` for images; the last axis varies fastest |
+| `axes` | Each axis's `name`, `direction` and parameter `values`, in the order of `shape` |
+| `offset`, `discrete` | The remaining geometry of the points |
+| `coordinates` | The evaluated point of each entry, before any batch transform |
+| `components`, `values` | Requested names, and one array per name; `null` without a value yet |
+
+```python
+import json
+import numpy as np
+
+raster = json.load(open("slice.json"))
+values = {name: np.array(v, float).reshape(raster["shape"]) for name, v in raster["values"].items()}
+```
+
+Values are the integrand's, as evaluated at `coordinates`. `--omit-coordinates`
+leaves out the points, which `offset` and `axes` define, to shorten large images.
 
 ## Files and exports
 

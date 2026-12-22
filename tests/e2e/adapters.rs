@@ -302,3 +302,118 @@ fixed_batch_size = 64
     assert_eq!(restarts, 1);
     harness.cleanup().await
 }
+
+/// Slices through loop momenta in GeV, with the setting that fails flagged points.
+#[cfg(feature = "gammaloop")]
+#[tokio::test]
+#[ignore = "requires postgres and GAMMABOARD_TEST_REFERENCE_STATE from the acceptance fixture"]
+async fn full_stack_gammaloop_momentum_slices() -> anyhow::Result<()> {
+    use super::raster_slices::{exported_rasters, raster_point, raster_value, wait_for_run_tasks};
+    let state_folder = std::env::var("GAMMABOARD_TEST_REFERENCE_STATE")?;
+    let state_folder = toml::Value::String(state_folder).to_string();
+    let config = |name: &str, stability: &str| {
+        temp_config(&format!(
+            r#"
+name = "{name}"
+[evaluator]
+kind = "gammaloop"
+state_folder = {state_folder}
+integrand_name = "default"
+momentum_space = true
+reject_flagged_rows = true
+[evaluator.runtime_overrides.quantities.graph_id]
+type = "graph_id"
+[evaluator.runtime_overrides.observables.graphs]
+quantity = "graph_id"
+kind = "discrete"
+domain = {{ type = "graph_ids" }}
+labels = {{ type = "graph_name" }}
+{stability}
+[evaluator.observable_components]
+M0 = {{ observable = "graphs", bins = [["sampling_cut_bubble", 3.0]] }}
+M1 = {{ observable = "graphs", bins = [["sampling_cut_bubble", -2.0]] }}
+[sampler_aggregator_runner_params.queue]
+fixed_batch_size = 8
+max_batch_retries = 1
+[[task_queue]]
+name = "ray"
+kind = "plot_line"
+display = "components"
+accumulator = {{ components = ["real", "M0", "M1"] }}
+[task_queue.geometry]
+offset = [0.0, 0.5, -0.25]
+direction = [1.0, 0.0, 0.0]
+linspace = {{ start = -40.0, stop = 40.0, count = 33 }}
+[[task_queue]]
+name = "plane"
+kind = "image"
+accumulator = {{ components = ["real", "M0", "M1"] }}
+[task_queue.geometry]
+offset = [0.0, 0.0, 0.75]
+u_vector = [1.0, 0.0, 0.0]
+v_vector = [0.0, 1.0, 0.0]
+u_linspace = {{ start = -30.0, stop = 30.0, count = 9 }}
+v_linspace = {{ start = -12.0, stop = 12.0, count = 5 }}
+"#
+        ))
+    };
+    let mut harness = FullStackHarness::new().await?;
+    harness.start_nodes(&["slice-s", "slice-e"]).await?;
+    for (name, stability) in [
+        ("momentum-slices", ""),
+        (
+            "momentum-slices-flagged",
+            r#"
+[evaluator.runtime_overrides.stability]
+rotation_axis = [{ type = "euler_angles", alpha = 0.1, beta = 0.2, gamma = 0.3 }]
+levels = [{ precision = "Double", required_precision_for_re = 1e-18, required_precision_for_im = 1e-18, escalate_for_large_weight_threshold = -1.0 }]
+"#,
+        ),
+    ] {
+        harness.add_run(&config(name, stability));
+        let run = harness.run_id(name).await?;
+        harness.assign_node("slice-s", "sampler_aggregator", name);
+        harness.assign_node("slice-e", "evaluator", name);
+        if stability.is_empty() {
+            wait_for_run_tasks(&harness, run).await?;
+            for (raster, total) in exported_rasters(&harness, name)?.iter().zip([33, 45]) {
+                assert_eq!(
+                    (&raster["complete"], &raster["total"]),
+                    (&json!(true), &json!(total))
+                );
+                let mut outside = 0;
+                for i in 0..total {
+                    outside += usize::from(raster_point(raster, i)[0].abs() > 1.0);
+                    let [real, m0, m1] =
+                        ["real", "M0", "M1"].map(|name| raster_value(raster, name, i));
+                    assert!((m0 - 3.0 * real).abs() <= 1e-11 * m0.abs());
+                    assert!((m1 + 2.0 * real).abs() <= 1e-11 * m1.abs());
+                }
+                assert!(outside > total / 2 && raster_value(raster, "real", total / 2) != 0.0);
+            }
+        } else {
+            wait_for_task_failed_and_run_unassigned(&harness, run, Duration::from_secs(120))
+                .await?;
+            // The point's error reaches the export; nothing stands in for its value.
+            let raster = &exported_rasters(&harness, name)?[0];
+            assert_eq!(
+                (&raster["state"], &raster["complete"]),
+                (&json!("failed"), &json!(false))
+            );
+            let reason = raster["failure_reason"].as_str().unwrap_or_default();
+            assert!(
+                reason.contains("GammaLoop flagged its result as")
+                    && reason.contains("point_sha256="),
+                "{reason}"
+            );
+            let values = raster["values"]["real"].as_array().unwrap();
+            let known = values.iter().filter(|value| !value.is_null()).count();
+            assert_eq!(
+                (json!(known), values.len()),
+                (raster["evaluated"].clone(), 33)
+            );
+            assert!(known < 33);
+        }
+    }
+    harness.cleanup().await
+}

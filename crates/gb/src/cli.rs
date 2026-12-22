@@ -271,6 +271,17 @@ pub enum Task {
         #[arg(long)]
         output: Option<PathBuf>,
     },
+    /// Export a plot_line or image task as JSON: parameter axes, point
+    /// coordinates and one array per component, all in grid order.
+    Raster {
+        run: String,
+        task_id: i64,
+        #[arg(long)]
+        output: Option<PathBuf>,
+        /// Leave out point coordinates, which the offset and axes define.
+        #[arg(long)]
+        omit_coordinates: bool,
+    },
     Append {
         run: String,
         file: PathBuf,
@@ -824,6 +835,21 @@ pub async fn execute(cli: Cli) -> Result<()> {
                         output = path;
                         raw = true;
                         (run, TaskAction::Export { id: task_id })
+                    }
+                    Task::Raster {
+                        run,
+                        task_id,
+                        output: path,
+                        omit_coordinates,
+                    } => {
+                        output = path;
+                        (
+                            run,
+                            TaskAction::Raster {
+                                id: task_id,
+                                omit_coordinates,
+                            },
+                        )
                     }
                     Task::Append { run, file } => (
                         run,

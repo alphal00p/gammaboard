@@ -213,10 +213,10 @@ fn scan_measurement_heatmap_panel(
     for (row, y) in y_values.iter().enumerate() {
         for (col, x) in x_values.iter().enumerate() {
             match values_by_coord.get(&(*x, *y)).copied() {
-                Some(value) if value.is_finite() => values.push(value as f32),
+                Some(value) if value.is_finite() => values.push(value),
                 _ => {
                     invalid_indices.push(row * width + col);
-                    values.push(f32::NAN);
+                    values.push(f64::NAN);
                 }
             }
         }

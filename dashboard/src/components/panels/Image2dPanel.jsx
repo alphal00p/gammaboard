@@ -8,7 +8,16 @@ import FigureExportActions from "./FigureExportActions";
 import ComplexPhaseLegend from "./ComplexPhaseLegend";
 import { complexPhaseColorForValue } from "./complexColors";
 import { FULL_ZOOM, normalizeZoomRange, readYZoomFromPanelValue, readZoomFromPanelValue, writeZoomPanelValue } from "./panelView";
-import { buildScalarHeatmapScale, heatmapColorForValue, heatmapLegendGradient } from "./heatmapColors";
+import {
+  buildScalarHeatmapScale,
+  buildSignedHeatmapScale,
+  heatmapColorForValue,
+  heatmapLegendGradient,
+  signedColorForValue,
+  signedLegendGradient,
+} from "./heatmapColors";
+import { ValueScaleControls, resolveLinthresh, useValueScale } from "./ValueScaleControls";
+import { symexp, symlog, symlogTicks } from "./symlog";
 
 const HEATMAP_LEGEND_WIDTH = 116;
 const HEATMAP_LEGEND_GAP = 12;
@@ -127,6 +136,52 @@ const HeatmapScaleLegend = ({ zmin, zmax, metricLabel = null }) => {
   );
 };
 
+const SignedLogLegend = ({ low, high, limit, linthresh, metricLabel = null }) => {
+  // The data limits are labelled exactly; nearby decades would overlap them.
+  const height = high - low;
+  const decades = symlogTicks(low, high, linthresh, 8).filter(
+    (tick) => tick === 0 || (high - tick > 0.07 * height && tick - low > 0.07 * height),
+  );
+  const ticks = [...new Set([low, ...decades, high])];
+  return (
+    <Box sx={{ display: "grid", gap: 0.75 }}>
+      <Typography variant="caption" color="text.secondary" sx={{ lineHeight: 1.15 }}>
+        {heatmapMetricLabel(metricLabel)}
+      </Typography>
+      <Box sx={{ display: "grid", gridTemplateColumns: "22px 1fr", gap: 1, height: 220 }}>
+        <Box
+          sx={{
+            borderRadius: 0.75,
+            border: "1px solid",
+            borderColor: "divider",
+            background: signedLegendGradient(low, high, limit),
+          }}
+        />
+        <Box sx={{ position: "relative", minWidth: 0 }}>
+          {ticks.map((tick) => (
+            <Typography
+              key={tick}
+              variant="caption"
+              sx={{
+                position: "absolute",
+                bottom: `${(100 * (tick - low)) / height}%`,
+                left: 0,
+                transform: "translateY(50%)",
+                lineHeight: 1,
+                whiteSpace: "nowrap",
+                color: tick === 0 ? "text.primary" : "text.secondary",
+                fontFamily: "monospace",
+              }}
+            >
+              {tick === 0 ? "0" : formatScientific(symexp(tick, linthresh), 3)}
+            </Typography>
+          ))}
+        </Box>
+      </Box>
+    </Box>
+  );
+};
+
 const ScalarImageHeatmapPanel = ({
   title,
   panelId = null,
@@ -167,7 +222,21 @@ const ScalarImageHeatmapPanel = ({
     () => buildScalarHeatmapScale(boundedValues, invalidIndices),
     [boundedValues, invalidIndices],
   );
-  const heatmapMargins = useMemo(() => ({ left: 56, right: 24, top: 16, bottom: 44 }), []);
+  const scaleSettings = useValueScale(panelId, value, onValueChange);
+  const signedLog = colorMode !== "complex_phase" && scaleSettings.scale === "symlog";
+  const linthresh = useMemo(
+    () =>
+      signedLog
+        ? resolveLinthresh(scaleSettings.text, [boundedValues.filter((_, index) => !invalidIndices?.has(index))])
+        : null,
+    [boundedValues, invalidIndices, scaleSettings.text, signedLog],
+  );
+  const signed = useMemo(() => {
+    if (!signedLog) return null;
+    const values = boundedValues.map((pixel) => symlog(pixel, linthresh));
+    return { values, ...buildSignedHeatmapScale(values, invalidIndices) };
+  }, [boundedValues, invalidIndices, linthresh, signedLog]);
+  const heatmapMargins = useMemo(() => ({ left: 76, right: 24, top: 16, bottom: 44 }), []);
   const zoomRange = useMemo(() => readZoomFromPanelValue(value, FULL_ZOOM), [value]);
   const yZoomRange = useMemo(() => readYZoomFromPanelValue(value, FULL_ZOOM), [value]);
   const chartHeight = useMemo(() => {
@@ -221,7 +290,9 @@ const ScalarImageHeatmapPanel = ({
             ? [255, 0, 255]
             : colorMode === "complex_phase" && boundedImagValues
               ? complexPhaseColorForValue(boundedValues[sourceIndex], boundedImagValues[sourceIndex], complexMaxMagnitude)
-              : heatmapColorForValue(boundedValues[sourceIndex], zmin, zmax);
+              : signed
+                ? signedColorForValue(signed.values[sourceIndex], signed.limit)
+                : heatmapColorForValue(boundedValues[sourceIndex], zmin, zmax);
           image.data[targetIndex] = rgb[0];
           image.data[targetIndex + 1] = rgb[1];
           image.data[targetIndex + 2] = rgb[2];
@@ -286,6 +357,7 @@ const ScalarImageHeatmapPanel = ({
     height,
     invalidIndices,
     panelWidth,
+    signed,
     width,
     xRange,
     xLabel,
@@ -480,6 +552,9 @@ const ScalarImageHeatmapPanel = ({
     <Card variant="outlined">
       <CardContent>
         <PanelHeader title={title}>
+          {colorMode !== "complex_phase" && (
+            <ValueScaleControls label="Colour scale" settings={scaleSettings} linthresh={linthresh} />
+          )}
           <FigureExportActions
             imageFormat="png"
             baseName={panelId || title || "image2d"}
@@ -497,7 +572,13 @@ const ScalarImageHeatmapPanel = ({
                 color_mode: colorMode,
                 ...(colorMode === "complex_phase"
                   ? { phase_range_radians: [-Math.PI, Math.PI], magnitude_range: [0, complexMaxMagnitude] }
-                  : { color_range: [zmin, zmax] }),
+                  : signed
+                    ? {
+                        color_scale: "symlog",
+                        linthresh,
+                        color_range: [symexp(-signed.limit, linthresh), symexp(signed.limit, linthresh)],
+                      }
+                    : { color_range: [zmin, zmax] }),
                 metric_label: metricLabel,
               },
             }}
@@ -564,11 +645,13 @@ const ScalarImageHeatmapPanel = ({
               ) : null}
             </Box>
             <Box sx={{ width: HEATMAP_LEGEND_WIDTH, flexShrink: 0 }}>
-              {colorMode === "complex_phase" ? <ComplexPhaseLegend maxMagnitude={complexMaxMagnitude} /> : <HeatmapScaleLegend
-                zmin={zmin}
-                zmax={zmax}
-                metricLabel={metricLabel}
-              />}
+              {colorMode === "complex_phase" ? (
+                <ComplexPhaseLegend maxMagnitude={complexMaxMagnitude} />
+              ) : signed ? (
+                <SignedLogLegend {...signed} linthresh={linthresh} metricLabel={metricLabel} />
+              ) : (
+                <HeatmapScaleLegend zmin={zmin} zmax={zmax} metricLabel={metricLabel} />
+              )}
             </Box>
           </Box>
         </Box>

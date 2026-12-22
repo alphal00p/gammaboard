@@ -75,3 +75,6 @@ mod stratification;
 
 #[path = "e2e/group_mean.rs"]
 mod group_mean;
+
+#[path = "e2e/raster_slices.rs"]
+mod raster_slices;

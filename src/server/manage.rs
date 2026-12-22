@@ -514,7 +514,10 @@ async fn task(state: &AppState, run: i32, action: TaskAction) -> Result<Value> {
     let store = &state.store;
     let _admission = if !matches!(
         action,
-        TaskAction::List {} | TaskAction::Export { .. } | TaskAction::Remove { .. }
+        TaskAction::List {}
+            | TaskAction::Export { .. }
+            | TaskAction::Raster { .. }
+            | TaskAction::Remove { .. }
     ) {
         Some(crate::local_control::admit(store).await?)
     } else {
@@ -525,6 +528,12 @@ async fn task(state: &AppState, run: i32, action: TaskAction) -> Result<Value> {
         TaskAction::Export { id } => {
             Ok(json!({"toml":run_api::export_task_definition(store,run,id,false).await?}))
         }
+        TaskAction::Raster {
+            id,
+            omit_coordinates,
+        } => Ok(serde_json::to_value(
+            crate::api::raster::raster_export(store, run, id, !omit_coordinates).await?,
+        )?),
         TaskAction::Append { toml, duplicate } => {
             let tasks = run_api::parse_task_queue_toml(&toml)?;
             Ok(json!(if duplicate {

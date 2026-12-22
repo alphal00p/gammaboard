@@ -241,6 +241,69 @@ and the full vector magnitude; complex phase is offered only for real/imag outpu
 Use a task-local evaluator returning `real` and `imag` when a complex view is
 wanted for part of a higher-dimensional output.
 
+#### Integrand slices in momentum space
+
+Raster points are `offset + t·direction` for lines and
+`offset + t·u_vector + s·v_vector` for planes. They need not lie in the unit
+cube: only the number of coordinates and the discrete branch must fit the run's
+domain, which run creation checks. With `momentum_space = true`, GammaLoop reads
+them as spatial loop momenta `(x, y, z)` in GeV, one triple per loop, and its values
+contain no parameterization Jacobian. In a [`group_mean`](group-mean.md), the
+triples of each view follow one another.
+
+```toml
+name = "threshold-slices"
+
+[evaluator]
+kind = "gammaloop"
+state_folder = "states/my_process"
+integrand_name = "default"
+momentum_space = true
+reject_flagged_rows = true
+
+# Observables saved with the state; see "Evaluators and samplers" above.
+[evaluator.observable_components]
+M0 = { observable = "moments", bins = [["M0", 1.0]] }
+M1 = { observable = "moments", bins = [["M1", 1.0]] }
+M2 = { observable = "moments", bins = [["M2", 1.0]] }
+residual = { observable = "moments", bins = [["M0", 1.0], ["M1", -1.0], ["M2", -1.0]] }
+
+# A ray through one loop momentum, from -500 to 500 GeV along z.
+[[task_queue]]
+name = "ray"
+kind = "plot_line"
+display = "components"
+accumulator = { components = ["real", "M0", "M1", "M2", "residual"] }
+[task_queue.geometry]
+offset = [0.0, 35.0, 0.0]
+direction = [0.0, 0.0, 1.0]
+linspace = { start = -500.0, stop = 500.0, count = 1001 }
+
+# The x-z plane of the same momentum. t runs along u_vector, s along v_vector.
+[[task_queue]]
+name = "plane"
+kind = "image"
+accumulator = { components = ["real", "M0", "M1", "M2", "residual"] }
+[task_queue.geometry]
+offset = [0.0, 35.0, 0.0]
+u_vector = [1.0, 0.0, 0.0]
+v_vector = [0.0, 0.0, 1.0]
+u_linspace = { start = -500.0, stop = 500.0, count = 201 }
+v_linspace = { start = -500.0, stop = 500.0, count = 201 }
+```
+
+The example has one loop. Give three coordinates per loop and view otherwise.
+A point that GammaLoop flags as NaN or unstable
+[fails the task](gammaloop-observables.md#invalid-native-results) after its batch
+retries, because named components and `reject_flagged_rows` never replace a value.
+The failure reason identifies the point by `point_sha256`. Shift `offset` or the
+range slightly to avoid a singular point, or use `use_f128 = true`.
+
+Dashboard line and image panels offer a
+[signed log scale](operations.md#signed-log-scale-of-slices) for terms that
+cancel. `gb run task raster` exports the grid with
+[every component](local-cli.md#raster-slices).
+
 ### Checkpoint policy
 
 Set periodic recovery triggers inside a sample task:

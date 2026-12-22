@@ -123,6 +123,17 @@
   `GammaLoopParams` literals should supply `reject_flagged_rows: false` to
   preserve the previous behaviour. A retry evaluates the same draw again
   and normally fails at the same row.
+- `gb run task raster` exports `plot_line` and `image` results as JSON on their
+  parameter grid, with point coordinates and one array per component. See
+  [raster slices](docs/local-cli.md#raster-slices).
+- Slice plots offer a [signed log scale](docs/operations.md#signed-log-scale-of-slices)
+  with an automatic or explicit linear threshold, so cancelling terms and their
+  remainder are visible together. Line components have distinct colours, missing
+  line values leave a gap instead of reaching zero, and image pixels keep binary64
+  values, which previously overflowed or vanished outside the binary32 range.
+- Run creation rejects `plot_line` and `image` geometries that do not fit the run's
+  domain. Coordinates may lie outside the unit cube, as needed for
+  [momentum-space slices](docs/config.md#integrand-slices-in-momentum-space).
 - Process evaluators can request the total point weight on every call through
   [`input_weights`](process_api/protocol.md). The GammaLoop wrapper requires a
   host that supports this capability. Upgrade the host before using the new

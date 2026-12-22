@@ -874,3 +874,233 @@ fn finite_out_of_domain_draws_count_but_bad_shapes_and_nonfinite_inputs_fail() {
             .is_err()
     );
 }
+
+mod momentum_slices {
+    //! `plot_line` and `image` tasks over loop momenta in GeV.
+    use super::*;
+    use crate::{
+        EvaluatorConfig,
+        api::raster::{RasterExport, tests as raster},
+        core::RunTaskState,
+    };
+
+    /// Every cut of the bubble emits two back-to-back scalars, so the bins of the
+    /// leading `Px` and the graph's single bin split the same weight differently.
+    fn momentum_params() -> GammaLoopParams {
+        let mut config = histogram_params();
+        config.momentum_space = true;
+        config
+            .runtime_overrides
+            .as_object_mut()
+            .unwrap()
+            .remove("sampling");
+        config.runtime_overrides["quantities"]["px"] =
+            json!({"type":"particle","pdgs":[1001],"quantity":"Px"});
+        config.runtime_overrides["observables"]["px"] = json!({
+            "quantity":"px","entry_selection":"leading_only",
+            "x_min":-5.0,"x_max":5.0,"n_bins":2
+        });
+        let component = |observable: &str, bins| ObservableComponent {
+            observable: observable.into(),
+            bins,
+            projection: CombinationProjection::Real,
+        };
+        let graph = |weight| vec![("sampling_cut_bubble".into(), weight)];
+        config.observable_components = [
+            ("bare".to_string(), component("graphs", graph(3.0))),
+            ("ct".to_string(), component("graphs", graph(-2.0))),
+            ("net".to_string(), component("graphs", graph(1.0))),
+            ("left".to_string(), component("px", vec![(0.into(), 1.0)])),
+            ("right".to_string(), component("px", vec![(1.into(), 1.0)])),
+        ]
+        .into();
+        config
+    }
+
+    fn slice(
+        config: &EvaluatorConfig,
+        spec: &str,
+    ) -> Result<(RasterExport, Box<dyn Evaluator>), EngineError> {
+        let task = raster::task(spec, RunTaskState::Completed);
+        let mut evaluator = config.build()?;
+        let rows = raster::evaluate(&task, evaluator.as_mut(), usize::MAX)?;
+        let export = RasterExport::new(&task, Some(&rows), true).unwrap();
+        assert!(export.complete);
+        Ok((export, evaluator))
+    }
+
+    /// Reevaluates every exported coordinate on its own.
+    fn assert_matches_points(export: &RasterExport, evaluator: &mut dyn Evaluator) {
+        for (i, x) in export.coordinates.as_ref().unwrap().iter().enumerate() {
+            let point = Point::new(x.clone(), vec![], 1.0);
+            let direct = evaluator
+                .eval_values(&Batch::new(vec![point]), &export.components)
+                .unwrap();
+            let stored: Vec<_> = export
+                .components
+                .iter()
+                .map(|name| export.values[name][i].unwrap())
+                .collect();
+            assert_eq!(stored, direct, "point {i} at {x:?}");
+        }
+    }
+
+    fn close(a: f64, b: f64) {
+        assert!((a - b).abs() <= 1e-11 * a.abs().max(b.abs()), "{a} != {b}");
+    }
+
+    const LINE: &str = r#"
+        kind = "plot_line"
+        display = "components"
+        accumulator = { components = ["real", "bare", "ct", "net", "left", "right"] }
+        [geometry]
+        offset = [0.0, 0.5, -0.25]
+        direction = [1.0, 0.0, 0.0]
+        linspace = { start = -40.0, stop = 40.0, count = 41 }
+    "#;
+
+    #[test]
+    fn lines_and_images_resolve_components_at_unbounded_momenta() {
+        let config = EvaluatorConfig::Gammaloop {
+            params: momentum_params(),
+        };
+        assert_eq!(
+            config.resolve_domain().unwrap(),
+            crate::Domain::continuous(3)
+        );
+        let image = r#"
+            kind = "image"
+            accumulator = { components = ["net", "real", "bare", "ct", "left", "right"] }
+            [geometry]
+            offset = [0.0, 0.0, 0.75]
+            u_vector = [1.0, 0.0, 0.0]
+            v_vector = [0.0, 0.6, 0.8]
+            u_linspace = { start = -30.0, stop = 30.0, count = 7 }
+            v_linspace = { start = -12.0, stop = 12.0, count = 5 }
+        "#;
+        for spec in [LINE, image] {
+            let (export, mut evaluator) = slice(&config, spec).unwrap();
+            assert_matches_points(&export, evaluator.as_mut());
+            assert!(
+                export
+                    .coordinates
+                    .as_ref()
+                    .unwrap()
+                    .iter()
+                    .flatten()
+                    .any(|x| !(0.0..=1.0).contains(x))
+            );
+            let mut nonzero = 0;
+            for i in 0..export.total {
+                let [real, bare, ct, net, left, right] =
+                    ["real", "bare", "ct", "net", "left", "right"]
+                        .map(|name| export.values[name][i].unwrap());
+                nonzero += usize::from(real != 0.0);
+                // Event weights carry the full integrand, also without a cube map.
+                close(net, real);
+                close(bare, 3.0 * net);
+                close(ct, -2.0 * net);
+                close(left + right, net);
+            }
+            assert!(nonzero > export.total / 2);
+        }
+        // The rest-frame bubble depends on the size of the loop momentum alone.
+        let (line, _) = slice(&config, LINE).unwrap();
+        for i in 0..line.total {
+            close(
+                line.values["real"][i].unwrap(),
+                line.values["real"][line.total - 1 - i].unwrap(),
+            );
+        }
+    }
+
+    #[test]
+    fn group_mean_lines_average_packed_momenta() {
+        let child = EvaluatorConfig::Gammaloop {
+            params: momentum_params(),
+        };
+        let config = EvaluatorConfig::GroupMean {
+            params: crate::evaluation::evaluator::GroupMeanParams::new(
+                std::num::NonZeroUsize::new(2).unwrap(),
+                child.clone(),
+            )
+            .unwrap(),
+        };
+        let spec = r#"
+            kind = "plot_line"
+            accumulator = { components = ["real", "net", "left"] }
+            [geometry]
+            offset = [0.0, 0.5, 0.0, 1.0, 0.0, 2.0]
+            direction = [1.0, 0.0, 0.0, 0.0, -2.0, 0.0]
+            linspace = { start = -20.0, stop = 20.0, count = 9 }
+        "#;
+        let (export, mut group) = slice(&config, spec).unwrap();
+        assert_matches_points(&export, group.as_mut());
+        let mut child = child.build().unwrap();
+        for (i, x) in export.coordinates.as_ref().unwrap().iter().enumerate() {
+            let views = x
+                .chunks(3)
+                .map(|view| Point::new(view.to_vec(), vec![], 1.0));
+            let values = child
+                .eval_values(&Batch::from_iter(views), &export.components)
+                .unwrap();
+            for (column, name) in export.components.iter().enumerate() {
+                let mean = (values[column] + values[column + 3]) / 2.0;
+                close(export.values[name][i].unwrap(), mean);
+            }
+        }
+    }
+
+    #[test]
+    fn flagged_points_fail_slices_that_reject_them() {
+        let mut params = momentum_params();
+        // Rounding separates the rotated evaluations of most points.
+        params.runtime_overrides["stability"] = json!({
+            "rotation_axis":[{"type":"euler_angles","alpha":0.1,"beta":0.2,"gamma":0.3}],
+            "levels":[{
+                "precision":"Double","required_precision_for_re":1e-18,
+                "required_precision_for_im":1e-18,"escalate_for_large_weight_threshold":-1.0
+            }]
+        });
+        let values_only = LINE.replace(
+            r#"["real", "bare", "ct", "net", "left", "right"]"#,
+            r#"["real", "imag"]"#,
+        );
+        let config = |reject_flagged_rows| EvaluatorConfig::Gammaloop {
+            params: GammaLoopParams {
+                reject_flagged_rows,
+                ..params.clone()
+            },
+        };
+        let (permissive, _) = slice(&config(false), &values_only).unwrap();
+        assert!(
+            permissive.values["real"]
+                .iter()
+                .flatten()
+                .all(|v| v.is_finite())
+        );
+        // Named components never accept a flagged point, with or without the setting.
+        for (reject, spec) in [(true, values_only.as_str()), (true, LINE), (false, LINE)] {
+            let Err(error) = slice(&config(reject), spec) else {
+                panic!("a flagged point was accepted")
+            };
+            let message = error.to_string();
+            assert!(
+                message.contains("GammaLoop flagged its result as")
+                    && message.contains("point_sha256="),
+                "{message}"
+            );
+        }
+        // Stable points are unaffected by the setting.
+        let stable = |reject| {
+            let params = GammaLoopParams {
+                reject_flagged_rows: reject,
+                ..momentum_params()
+            };
+            slice(&EvaluatorConfig::Gammaloop { params }, &values_only)
+                .unwrap()
+                .0
+        };
+        assert_eq!(stable(true), stable(false));
+    }
+}

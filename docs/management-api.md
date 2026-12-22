@@ -84,11 +84,12 @@ unsuccessful requested step. Waiting never recreates the run.
 
 ## Tasks, exports and removal
 
-`task` carries a nested `action`: `list`, `export`, `append`, `duplicate`, `edit`,
+`task` carries a nested `action`: `list`, `export`, `raster`, `append`, `duplicate`, `edit`,
 `tune`, `campaign_scheduling`, `campaign_tuning`, or `remove`. Edits accept
 `expected_toml` for optimistic concurrency. Task action IDs accept integers or
 decimal strings; browsers should use strings to preserve bigint precision.
-Campaign actions carry a `settings` object. `run_results` with `task` inspects a task.
+`raster` returns a [slice on its grid](local-cli.md#raster-slices) and accepts
+`omit_coordinates`. Campaign actions carry a `settings` object. `run_results` with `task` inspects a task.
 
 `run_export` requires `kind: "definition"` (returns `{toml}`) or `"results"`
 (returns a versioned archive). `run_import_results` accepts a format-4 `bundle`

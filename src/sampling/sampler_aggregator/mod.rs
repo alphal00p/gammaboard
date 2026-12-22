@@ -29,7 +29,7 @@ use self::raster::{
     PdfAdaptationRasterLineSampler, PdfAdaptationRasterPlaneSampler, PdfAdaptationRasterSnapshot,
     RasterLineSampler, RasterPlaneSampler, RasterSamplerSnapshot,
 };
-pub(crate) use self::raster::{coprime_stride, permuted_raster_index};
+pub(crate) use self::raster::{RasterGeometry, canonical_raster_values};
 
 #[cfg(not(feature = "symbolica"))]
 fn havana_disabled_error() -> EngineError {
