@@ -71,7 +71,11 @@ impl Evaluator for Worker {
                 values.extend(point.values);
                 if let Some((shared, sample)) = point.observable {
                     if definition.is_none() {
-                        definition = Some(serde_json::to_value(shared).map_err(|e| failed(&e))?);
+                        // Every batch must send the same definition JSON.
+                        definition = Some(
+                            crate::metadata::to_value_without_defaults(shared)
+                                .map_err(|e| failed(&e))?,
+                        );
                     }
                     samples.push(sample.to_bytes().map_err(|e| failed(&e))?);
                 }

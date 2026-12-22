@@ -58,6 +58,11 @@ pub fn response_batch(
                 return Err(fail("mixed observable representations in one batch"));
             }
             Some(definition) => gammaboard_process::Observables::Samples {
+                // The SDK requires every batch to send the same definition JSON.
+                #[cfg(feature = "gammaloop")]
+                definition: gammaboard_gammaloop::metadata::to_value_without_defaults(&definition)
+                    .map_err(|e| fail(e.to_string()))?,
+                #[cfg(not(feature = "gammaloop"))]
                 definition: serde_json::to_value(&definition).map_err(|e| fail(e.to_string()))?,
                 samples: contributions,
             },

@@ -139,6 +139,12 @@ impl GroupMeanParams {
         GroupMeanEvaluator::packed_metadata(self.views, child)
     }
 
+    /// See [`EvaluatorConfig::set_gammaloop_state_folder`]. Only the folder
+    /// changes, so the child stays a valid group member.
+    pub(crate) fn set_gammaloop_state_folder(&mut self, folder: std::path::PathBuf) -> bool {
+        self.child.set_gammaloop_state_folder(folder)
+    }
+
     /// Caches a process child's discovery; see [`EvaluatorConfig::discover`].
     pub(crate) fn discover(&mut self) -> Result<EvaluatorDescriptor, EngineError> {
         let child = self.child.discover()?;

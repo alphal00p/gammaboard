@@ -6,7 +6,7 @@ use feynkit_observables::{
 use gammaloop_api::state_metadata::*;
 use gammalooprs::integrands::process::sampling::SamplingCatalogueInputs;
 use std::{fs, path::Path};
-fn fixture_metadata() -> StateMetadata {
+pub(crate) fn fixture_metadata() -> StateMetadata {
     let groups = (0..2)
         .map(|index| GroupMetadata {
             original_id: OriginalGroupIndex(index),
@@ -92,7 +92,7 @@ fn fixture_metadata() -> StateMetadata {
     }
 }
 
-fn save(root: &Path, metadata: StateMetadata) {
+pub(crate) fn save(root: &Path, metadata: StateMetadata) {
     fs::write(
         root.join("state_manifest.toml"),
         format!("version={}", metadata.state_format_version),
@@ -568,4 +568,99 @@ fn observable_components_bind_against_the_saved_definition() {
         let error = descriptor(true, true, component, false).unwrap_err();
         assert!(error.to_string().contains(message), "{error}");
     }
+}
+
+#[test]
+fn descriptors_do_not_depend_on_the_process_wide_default_policy() {
+    use gammalooprs::utils::serde_utils::ShowDefaultsGuard;
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let settings = json!({
+        "quantities":{"b_cos":{"type":"particle","pdgs":[5],"computation":"scalar",
+            "quantity":"CosTheta","beam_pdg":11}},
+        "observables":{"b_hemispheres":{"quantity":"b_cos","phase":"real","x_min":-1.0,
+            "x_max":1.0,"n_bins":2}}
+    });
+    let saved = ObservableBundleDefinition::new(&serde_json::from_value(settings.clone()).unwrap())
+        .unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let mut metadata = fixture_metadata();
+    let integrand = &mut metadata.processes[0].integrands[0];
+    for key in ["quantities", "observables"] {
+        integrand.settings[key] = settings[key].clone();
+    }
+    integrand.observables = Some(ObservableMetadata {
+        definition_id: saved.id(),
+        definition: saved,
+        histograms: BTreeMap::new(),
+    });
+    save(root.path(), metadata);
+    let params = GammaLoopParams {
+        state_folder: root.path().into(),
+        ..Default::default()
+    };
+    let config = crate::EvaluatorConfig::Gammaloop {
+        params: params.clone(),
+    };
+    let description = inspect(&params).unwrap();
+    let definition = &description
+        .integrand
+        .observables
+        .as_ref()
+        .unwrap()
+        .definition;
+    // The schema is sensitive to the policy, so a regression would show.
+    let with_defaults = {
+        let _defaults = ShowDefaultsGuard::new(true);
+        serde_json::to_value(definition).unwrap()
+    };
+    let schema = gammaboard_gammaloop::metadata::to_value_without_defaults(definition).unwrap();
+    assert_ne!(schema, with_defaults);
+    let expected = config.resolve_descriptor().unwrap();
+    assert_eq!(expected.observable_schema.as_ref(), Some(&schema));
+
+    // Describing a state on another thread holds the policy on: a descriptor
+    // built meanwhile waits for it and still omits the defaults.
+    let held = Barrier::new(2);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let _defaults = ShowDefaultsGuard::new(true);
+            held.wait();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        });
+        held.wait();
+        assert_eq!(descriptor(&description, &params).unwrap(), expected);
+    });
+
+    // Concurrent descriptors and metadata while other threads toggle the policy.
+    let stop = AtomicBool::new(false);
+    let expected_metadata = config.resolve_metadata().unwrap();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !stop.load(Ordering::Relaxed) {
+                let _defaults = ShowDefaultsGuard::new(true);
+                std::thread::yield_now();
+            }
+        });
+        let workers: Vec<_> = (0..4)
+            .map(|_| {
+                scope.spawn(|| {
+                    for _ in 0..50 {
+                        assert_eq!(config.resolve_descriptor().unwrap(), expected);
+                        assert_eq!(
+                            description.descriptor(&params).unwrap().observable_schema,
+                            Some(schema.clone())
+                        );
+                        assert_eq!(config.resolve_metadata().unwrap(), expected_metadata);
+                    }
+                })
+            })
+            .collect();
+        for worker in workers {
+            let result = worker.join();
+            stop.store(true, Ordering::Relaxed);
+            result.unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+    });
 }

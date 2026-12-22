@@ -29,6 +29,20 @@ pub struct Description {
     pub domain: Domain,
 }
 
+/// `value` as JSON without the defaults of GammaLoop types.
+///
+/// Whether GammaLoop types serialize their defaults is a process-global policy,
+/// and describing or saving a state on another thread switches it on. Holding it
+/// off keeps descriptors, observable schemas and recorded metadata independent of
+/// that timing. The policy guard is not reentrant: neither `value` nor a caller
+/// may hold one.
+pub fn to_value_without_defaults<T: serde::Serialize + ?Sized>(
+    value: &T,
+) -> serde_json::Result<Value> {
+    let _defaults = gammalooprs::utils::serde_utils::ShowDefaultsGuard::new(false);
+    serde_json::to_value(value)
+}
+
 pub fn error(error: impl std::fmt::Display) -> Error {
     Error::build(format!("GammaLoop metadata: {error}"))
 }
@@ -189,7 +203,7 @@ impl Description {
             .integrand
             .observables
             .as_ref()
-            .map(|o| serde_json::to_value(&o.definition))
+            .map(|o| to_value_without_defaults(&o.definition))
             .transpose()
             .map_err(error)?;
         descriptor.validate().map_err(error)?;
@@ -197,13 +211,7 @@ impl Description {
     }
 
     pub fn metadata(&self, params: &GammaLoopParams) -> Value {
-        // Whether GammaLoop settings serialize their defaults is process-global, and
-        // describing or saving a state on another thread switches it on. Holding
-        // the policy off keeps the recorded metadata independent of that timing.
-        let mut value = {
-            let _defaults = gammalooprs::utils::serde_utils::ShowDefaultsGuard::new(false);
-            serde_json::to_value(&self.integrand).expect("data-only metadata")
-        };
+        let mut value = to_value_without_defaults(&self.integrand).expect("data-only metadata");
         let object = value.as_object_mut().expect("metadata object");
         object.insert("kind".into(), json!("gammaloop"));
         object.insert("integrand_kind".into(), json!(self.integrand.kind));

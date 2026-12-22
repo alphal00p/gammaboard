@@ -341,7 +341,7 @@ the deployment's process gate, like `gb local run validate`.
 | --- | --- |
 | `--thread build` (default) | Evaluate on the thread that built the evaluator, as a worker does |
 | `--thread fresh` | Evaluate on a new thread that never loaded the evaluator's libraries |
-| `--state-folder DIR` | Use another GammaLoop state, absolute or under a resource root; its domain must match the run |
+| `--state-folder DIR` | Use another GammaLoop state, absolute or under a resource root, also for a `group_mean` of a native GammaLoop child; its domain must match the run |
 | `--mxcsr HEX` | Load this x86-64 MXCSR control value on the evaluation thread before evaluating; `0x9fc0` is FTZ+DAZ, as after loading a library linked with `crtfastmath.o` |
 
 The report gives:
