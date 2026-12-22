@@ -241,7 +241,7 @@ bash ops/slurm/jobs/hybrid-smoke.sh /path/to/main.sif /path/to/candidate.sif /sh
 The historical main/candidate success predates the observables migration. This
 branch changes the database and worker contracts; use matching builds for local
 control and remote workers. It does not support mixing old main workers with the
-new service. Regenerate native states for GammaLoop state format 27.
+new service. Regenerate native states for GammaLoop state format 28.
 
 ## Update and maintain
 

@@ -1120,8 +1120,9 @@ mod momentum_slices {
         assert_eq!(stable(true), stable(false));
     }
 
-    /// Single-pass smooth-reference moments of the leading `Px`. GammaLoop fills
-    /// the three-bin `moments` histogram from its smooth bins, not the events.
+    /// Single-pass smooth-reference moments over all selected `Px` entries.
+    /// GammaLoop fills the three-bin `moments` histogram from its smooth bins,
+    /// not the events.
     mod smooth_moments {
         use super::*;
 

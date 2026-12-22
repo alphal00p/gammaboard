@@ -447,6 +447,18 @@ mod tests {
                 "non-finite GammaLoop integrand value",
                 ")",
             ),
+            (
+                RowFailure::NonfiniteSmoothBin,
+                FlaggedRows::Accept,
+                "non-finite GammaLoop smooth-reference bin",
+                ")",
+            ),
+            (
+                RowFailure::NonfiniteSmoothBin,
+                FlaggedRows::Reject,
+                "non-finite GammaLoop smooth-reference bin",
+                ")",
+            ),
         ] {
             let error = failure.rejection(flagged, 7, &point.row()).unwrap();
             assert_eq!(error.kind, ErrorKind::Eval);

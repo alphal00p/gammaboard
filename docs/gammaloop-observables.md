@@ -6,7 +6,7 @@ The base service and standalone management client remain independent of them.
 
 ## State preparation
 
-Generate fresh format-27 states with the pinned helper. Copy `state_metadata.json`
+Generate fresh format-28 states with the pinned helper. Copy `state_metadata.json`
 with the state. On Unix a read-only deployment can use a directory lease when
 `state_metadata.lock` is absent.
 
@@ -156,9 +156,10 @@ sets `is_nan` if any bin is nonfinite, so a draw with an unstable non-primary mo
 ## Invalid native results
 
 GammaLoop sets `is_nan` when it replaces a NaN or infinite part of a value by
-zero. It may keep the draw's events, so histogram checks cannot detect the
-substitute. It also reports whether the final stability level failed. Diagnostics
-count both cases in `count_nan_or_unstable`. The evaluator uses the same rule.
+zero and clears the draw's events and smooth bins. It also reports whether the
+final stability level failed (which may keep the draw's events, so histogram
+checks alone cannot detect an unstable substitute). Diagnostics count both cases
+in `count_nan_or_unstable`. The evaluator uses the same rule.
 
 - A request for a named [observable component](config.md) fails at the first such
   row, before observable preparation. This covers scalar, vector and `gammaloop`
