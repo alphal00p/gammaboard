@@ -101,6 +101,16 @@
   [Slurm guide](ops/slurm/README.md#debian-13-trixie-image).
 - The unit evaluator gains `observables.weight_scale` and
   `emulate_fast_math_library` for reproducing subnormal-weight failures.
+- GammaLoop draws are prepared with `EvaluationResult::prepare_observable_sample`
+  (GammaLoop `91c6ffaca5b9` or later). A state prepared with smooth reference
+  subtraction fills its moments observable from its smooth bins in a single
+  pass, never also from the events, and Quad or Arb draws are summed at their
+  own precision. Components such as `sigma_T = 5·M2 − M0` work in sample,
+  raster and grouped tasks. A nonfinite smooth bin always fails its row. See
+  [smooth-reference moments](docs/gammaloop-observables.md#smooth-reference-moments).
+  GammaBoard now pins GammaLoop/FeynKit to `0871704c06`, which saves state
+  format 28: regenerate native states.
+
 - The [grouped evaluator](docs/group-mean.md) treats several correlated views as
   one independent draw for feedback, estimates, bin moments, stops and retries.
   A view that reports a numerical failure causes the batch to fail.

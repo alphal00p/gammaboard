@@ -47,16 +47,16 @@ symbolica = ["dep:symbolica", "dep:feynkit-observables", "gammaboard-gammaloop/o
 gammaloop = ["symbolica", "dep:gammalooprs", "dep:gammaloop_api", "gammaboard-gammaloop/gammaloop"]
 
 [dependencies]
-feynkit-observables = { git = "https://github.com/alphal00p/gammaloop", rev = "323cf460c33a8e15bbb1e69fd3f3608477e43488", optional = true }
+feynkit-observables = { git = "https://github.com/alphal00p/gammaloop", rev = "0871704c0688c7ca170f97d638a6ac7943351414", optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 gammaboard-client = { path = "crates/gb", version = "0.3.0" }
 gammaboard-process = { path = "process_api/rust", version = "0.3.0" }
 # Run-card settings always; the evaluator itself only with the `gammaloop` feature.
 gammaboard-gammaloop = { path = "process_api/examples/rust_gammaloop", version = "0.3.0" }
 sha2 = "0.10"
-gammalooprs = { git = "https://github.com/alphal00p/gammaloop", rev = "323cf460c33a8e15bbb1e69fd3f3608477e43488", package = "gammalooprs", optional = true }
+gammalooprs = { git = "https://github.com/alphal00p/gammaloop", rev = "0871704c0688c7ca170f97d638a6ac7943351414", package = "gammalooprs", optional = true }
 
-gammaloop_api = { git = "https://github.com/alphal00p/gammaloop", rev = "323cf460c33a8e15bbb1e69fd3f3608477e43488", package = "gammaloop-api", default-features = false, features = ["cli"], optional = true }
+gammaloop_api = { git = "https://github.com/alphal00p/gammaloop", rev = "0871704c0688c7ca170f97d638a6ac7943351414", package = "gammaloop-api", default-features = false, features = ["cli"], optional = true }
 tokio = { version = "1.46", features = ["full"] }
 ctrlc = { version = "3.5", features = ["termination"] }
 sqlx = { version = "0.8", features = ["postgres", "runtime-tokio-native-tls", "chrono", "macros"] }

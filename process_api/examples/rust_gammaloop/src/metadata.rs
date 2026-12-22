@@ -19,7 +19,7 @@ use std::{
 
 // gammaloop-api keeps its manifest version private. The fresh-state regression
 // below checks this value against a state saved by the pinned dependency.
-pub const STATE_FORMAT_VERSION: u32 = 27;
+pub const STATE_FORMAT_VERSION: u32 = 28;
 
 #[derive(Debug, Clone)]
 pub struct Description {

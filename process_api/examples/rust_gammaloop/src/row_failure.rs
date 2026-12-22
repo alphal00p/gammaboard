@@ -127,6 +127,10 @@ impl FlaggedRows {
 pub(crate) enum RowFailure {
     /// The projected value is NaN or infinite.
     Nonfinite,
+    /// A returned smooth-reference bin is NaN or infinite. GammaLoop flags such
+    /// a sample as NaN and drops its bins, so this guards that contract: every
+    /// moment's histogram and component would otherwise receive the bin.
+    NonfiniteSmoothBin,
     /// GammaLoop replaced a NaN or infinite part of its value by zero.
     Nan,
     /// The final stability level failed its check; GammaLoop kept its value.
@@ -139,6 +143,13 @@ impl RowFailure {
     pub(crate) fn of(result: &EvaluationResult, value: Complex<f64>) -> Option<Self> {
         if !value.re.is_finite() || !value.im.is_finite() {
             Some(Self::Nonfinite)
+        } else if result.smooth_bins.as_ref().is_some_and(|smooth| {
+            smooth
+                .bins
+                .iter()
+                .any(|bin| !bin.re.0.is_finite() || !bin.im.0.is_finite())
+        }) {
+            Some(Self::NonfiniteSmoothBin)
         } else if !is_nan_or_unstable(result) {
             None
         } else if result.evaluation_metadata.is_nan {
@@ -149,7 +160,8 @@ impl RowFailure {
     }
 
     /// The error failing the call for the input `point` at zero-based `row`, or
-    /// `None` if `flagged` accepts the row. A nonfinite value always fails.
+    /// `None` if `flagged` accepts the row. A nonfinite value or smooth bin
+    /// always fails.
     /// GammaLoop may keep events with its finite substitute, so histogram checks
     /// cannot reveal it: a named component would otherwise publish an apparently
     /// valid projection. Values-only and histogram requests keep the returned
@@ -164,6 +176,12 @@ impl RowFailure {
             (Self::Nonfinite, _) => {
                 return Some(Error::eval(format!(
                     "non-finite GammaLoop integrand value ({})",
+                    locator(row, point)
+                )));
+            }
+            (Self::NonfiniteSmoothBin, _) => {
+                return Some(Error::eval(format!(
+                    "non-finite GammaLoop smooth-reference bin ({})",
                     locator(row, point)
                 )));
             }
@@ -183,6 +201,7 @@ impl RowFailure {
     fn as_str(self) -> &'static str {
         match self {
             Self::Nonfinite => "nonfinite",
+            Self::NonfiniteSmoothBin => "nonfinite_smooth_bin",
             Self::Nan => "nan",
             Self::Unstable => "unstable",
         }
@@ -212,6 +231,7 @@ mod tests {
     use super::*;
     use crate::{GammaLoopEvaluator, diagnostics};
     use gammalooprs::integrands::evaluation::StabilityResult;
+    use gammalooprs::observables::SmoothObservableBins;
     use gammalooprs::settings::runtime::Precision;
     use gammalooprs::utils::F;
     use std::io::{Error as IoError, ErrorKind as IoErrorKind};
@@ -312,6 +332,29 @@ mod tests {
         let mut flagged_overflow = overflow.clone();
         flagged_overflow.evaluation_metadata.is_nan = true;
         assert_eq!(classify(&flagged_overflow), Some(RowFailure::Nonfinite));
+        // Smooth-reference moments: a finite primary bin cannot certify the others.
+        let mut moments = EvaluationResult::zero();
+        moments.integrand_result.re = F(1.0);
+        moments.smooth_bins = Some(SmoothObservableBins {
+            observable: "moments".into(),
+            // M0, M1, M2, underflow, overflow.
+            bins: vec![moments.integrand_result; 5],
+        });
+        assert_eq!(classify(&moments), None);
+        for (index, imaginary, bad) in [(1, false, f64::NAN), (2, true, f64::INFINITY)] {
+            let mut broken = moments.clone();
+            let bin = &mut broken.smooth_bins.as_mut().unwrap().bins[index];
+            if imaginary { &mut bin.im } else { &mut bin.re }.0 = bad;
+            assert_eq!(classify(&broken), Some(RowFailure::NonfiniteSmoothBin));
+            // Even a flagged row may not carry it into the histograms.
+            broken.evaluation_metadata.is_nan = true;
+            assert_eq!(classify(&broken), Some(RowFailure::NonfiniteSmoothBin));
+        }
+        // GammaLoop's own NaN flag for a nonfinite moment drops the bins.
+        let mut flagged_moments = moments.clone();
+        flagged_moments.smooth_bins = None;
+        flagged_moments.evaluation_metadata.is_nan = true;
+        assert_eq!(classify(&flagged_moments), Some(RowFailure::Nan));
 
         // The flagged rows are exactly those that the diagnostics count.
         let counts = [ordinary, nan, unstable, recovered]
@@ -352,11 +395,9 @@ mod tests {
             FlaggedRows::RejectForComponents,
             FlaggedRows::Reject,
         ] {
-            assert!(
-                RowFailure::Nonfinite
-                    .rejection(flagged, 0, &point.row())
-                    .is_some()
-            );
+            for failure in [RowFailure::Nonfinite, RowFailure::NonfiniteSmoothBin] {
+                assert!(failure.rejection(flagged, 0, &point.row()).is_some());
+            }
         }
     }
 

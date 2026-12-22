@@ -13,16 +13,31 @@ fn fixture() -> &'static std::path::Path {
     static STATE: OnceLock<tempfile::TempDir> = OnceLock::new();
     STATE
         .get_or_init(|| {
-            crate::activate_symbolica_oem_license().unwrap();
-            initialise().unwrap();
-            let temp = tempfile::tempdir().unwrap();
-            let mut state = State::new_test();
-            state.model = load_generic_model("scalars");
-            state.model_parameters = state.model.default_param_card();
-            state
-                .import_graphs(
-                    Graph::from_dot(
-                        r#"
+            // Retain an explicitly requested fresh fixture for pipeline benchmarks.
+            generate_fixture("", "", std::env::var_os("GAMMABOARD_TEST_STATE_OUTPUT"))
+        })
+        .path()
+}
+
+/// Generates and saves the scalar bubble with `extra_global` and `extra_runtime`
+/// appended to its generation and runtime settings TOML, also to `output` if
+/// given. Settings that metadata inspection cannot override, such as
+/// `subtraction`, must be generated.
+fn generate_fixture(
+    extra_global: &str,
+    extra_runtime: &str,
+    output: Option<std::ffi::OsString>,
+) -> tempfile::TempDir {
+    crate::activate_symbolica_oem_license().unwrap();
+    initialise().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let mut state = State::new_test();
+    state.model = load_generic_model("scalars");
+    state.model_parameters = state.model.default_param_card();
+    state
+        .import_graphs(
+            Graph::from_dot(
+                r#"
             digraph sampling_cut_bubble {
                 final_state="scalar_1,scalar_1";
                 num=1; edge [pdg=1001]; node [num=1];
@@ -33,21 +48,21 @@ fn fixture() -> &'static std::path::Path {
                 b -> ext [id=3];
             }
         "#,
-                        &state.model,
-                    )
-                    .unwrap(),
-                    GraphImportOptions {
-                        process_name: Some("acceptance".into()),
-                        process_id: None,
-                        process_definition: None,
-                        integrand_name: Some("default".into()),
-                        overwrite: false,
-                        append: false,
-                    },
-                )
-                .unwrap();
-            let global: GlobalSettings = toml::from_str(
-                r#"
+                &state.model,
+            )
+            .unwrap(),
+            GraphImportOptions {
+                process_name: Some("acceptance".into()),
+                process_id: None,
+                process_definition: None,
+                integrand_name: Some("default".into()),
+                overwrite: false,
+                append: false,
+            },
+        )
+        .unwrap();
+    let global: GlobalSettings = toml::from_str(
+        &(r#"
             [n_cores]
             generate = 1
             compile = 1
@@ -61,11 +76,13 @@ fn fixture() -> &'static std::path::Path {
             summed = false
             summed_function_map = true
             iterative_orientation_optimization = false
-        "#,
-            )
-            .unwrap();
-            let runtime: RuntimeSettings = toml::from_str(
-                r#"
+        "#
+        .to_owned()
+            + extra_global),
+    )
+    .unwrap();
+    let runtime: RuntimeSettings = toml::from_str(
+        &(r#"
             [general]
             evaluator_method = "SummedFunctionMap"
             integral_unit = "none"
@@ -92,31 +109,30 @@ fn fixture() -> &'static std::path::Path {
             parent_lmb = [1]
             subspace_lmb = [1]
             radial_profile = "lu_h"
-        "#,
-            )
+        "#
+        .to_owned()
+            + extra_runtime),
+    )
+    .unwrap();
+    // Upstream map/evaluator construction needs a larger stack in debug builds.
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn_scoped(scope, || {
+                state.generate_integrands(&global, (&runtime).into())
+            })
+            .unwrap()
+            .join()
+            .unwrap()
             .unwrap();
-            // Upstream map/evaluator construction needs a larger stack in debug builds.
-            std::thread::scope(|scope| {
-                std::thread::Builder::new()
-                    .stack_size(64 * 1024 * 1024)
-                    .spawn_scoped(scope, || {
-                        state.generate_integrands(&global, (&runtime).into())
-                    })
-                    .unwrap()
-                    .join()
-                    .unwrap()
-                    .unwrap();
-            });
-            state.save(temp.path(), true, false).unwrap();
-            if let Some(output) = std::env::var_os("GAMMABOARD_TEST_STATE_OUTPUT") {
-                // Retain an explicitly requested fresh fixture for pipeline benchmarks.
-                state
-                    .save(std::path::Path::new(&output), false, true)
-                    .unwrap();
-            }
-            temp
-        })
-        .path()
+    });
+    state.save(temp.path(), true, false).unwrap();
+    if let Some(output) = output {
+        state
+            .save(std::path::Path::new(&output), false, true)
+            .unwrap();
+    }
+    temp
 }
 
 fn params(reference: bool, sampled_channels: bool) -> GammaLoopParams {
@@ -1102,5 +1118,425 @@ mod momentum_slices {
                 .0
         };
         assert_eq!(stable(true), stable(false));
+    }
+
+    /// Single-pass smooth-reference moments of the leading `Px`. GammaLoop fills
+    /// the three-bin `moments` histogram from its smooth bins, not the events.
+    mod smooth_moments {
+        use super::*;
+
+        /// The forward-backward reference ratio subtracted in `residual_afb`.
+        const A0: f64 = 0.375;
+        const MOMENTS: [&str; 3] = ["M0", "M1", "M2"];
+        /// Every component as `(name, [(moment, weight)])`.
+        const COMBINATIONS: [(&str, &[(usize, f64)]); 7] = [
+            ("M0", &[(0, 1.0)]),
+            ("M1", &[(1, 1.0)]),
+            ("M2", &[(2, 1.0)]),
+            ("sigma_T", &[(0, -1.0), (2, 5.0)]),
+            ("sigma_L", &[(0, 2.0), (2, -5.0)]),
+            ("sigma_A", &[(1, 2.0)]),
+            ("residual_afb", &[(0, -A0), (1, 1.5)]),
+        ];
+
+        /// Moments `1/2`, `Px²` and `P2(Px)` of both scalars, `Px` in GeV, beside
+        /// the events' `graphs` observable. Moments fill every selected object,
+        /// and the scalars are back to back, so odd polynomials would cancel and
+        /// the halved constant makes `M0`, the default primary bin, the integrand.
+        const SMOOTH_RUNTIME: &str = r#"
+            [quantities.graph_id]
+            type = "graph_id"
+            [observables.graphs]
+            title = "graph"
+            type_description = "acceptance"
+            quantity = "graph_id"
+            phase = "real"
+            kind = "discrete"
+            domain = { type = "graph_ids" }
+            labels = { type = "graph_name" }
+            [quantities.moments]
+            type = "particle"
+            pdgs = [1001]
+            computation = "moments"
+            quantity = "Px"
+            moments = { basis = "polynomials", coefficients = [[0.5], [0.0, 0.0, 1.0], [-0.5, 0.0, 1.5]] }
+            [observables.moments]
+            quantity = "moments"
+            domain = { type = "moments" }
+            covariance = { type = "full" }
+            [subtraction.smooth_reference]
+            observable = "moments"
+        "#;
+
+        /// Smooth reference subtraction weights the counterterms of thresholds
+        /// that are cuts, which the shared fixture skips.
+        const SMOOTH_GENERATION: &str = r#"
+            [generation.threshold_subtraction]
+            enable_thresholds = true
+            skip_thresholds_that_are_cuts = false
+        "#;
+
+        /// Smooth reference subtraction is part of the prepared state: metadata
+        /// inspection does not accept it as a runtime override.
+        fn smooth_fixture() -> &'static std::path::Path {
+            static STATE: OnceLock<tempfile::TempDir> = OnceLock::new();
+            STATE
+                .get_or_init(|| generate_fixture(SMOOTH_GENERATION, SMOOTH_RUNTIME, None))
+                .path()
+        }
+
+        fn moment_params() -> GammaLoopParams {
+            let mut config = GammaLoopParams {
+                state_folder: smooth_fixture().to_path_buf(),
+                integrand_name: Some("default".into()),
+                momentum_space: true,
+                ..Default::default()
+            };
+            config.observable_components.insert(
+                "net".into(),
+                ObservableComponent {
+                    observable: "graphs".into(),
+                    bins: vec![("sampling_cut_bubble".into(), 1.0)],
+                    projection: CombinationProjection::Real,
+                },
+            );
+            config
+                .observable_components
+                .extend(COMBINATIONS.iter().map(|(name, bins)| {
+                    let bins = bins
+                        .iter()
+                        .map(|&(moment, weight)| (BinSelector::Index(moment), weight))
+                        .collect();
+                    let component = ObservableComponent {
+                        observable: "moments".into(),
+                        bins,
+                        projection: CombinationProjection::Real,
+                    };
+                    (name.to_string(), component)
+                }));
+            config
+        }
+
+        /// Checks `value` against `Σ λ_k m_k` of component `index`, relative
+        /// to the size of its terms rather than of their possibly cancelling sum.
+        fn assert_combination(value: f64, index: usize, m: [f64; 3]) {
+            let (name, terms) = COMBINATIONS[index];
+            let expected: f64 = terms.iter().map(|&(k, w)| w * m[k]).sum();
+            let scale: f64 = terms.iter().map(|&(k, w)| (w * m[k]).abs()).sum();
+            assert!(
+                (value - expected).abs() <= 1e-14 * scale,
+                "{name}: {value} != {expected}"
+            );
+        }
+
+        fn names(components: &[&str]) -> Vec<String> {
+            components.iter().map(|name| name.to_string()).collect()
+        }
+
+        #[test]
+        fn components_read_each_moment_once_from_the_smooth_bins() {
+            let all = names(&COMBINATIONS.map(|(name, _)| name));
+            for use_f128 in [false, true] {
+                let mut evaluator = GammaLoopEvaluator::from_params(GammaLoopParams {
+                    use_f128,
+                    ..moment_params()
+                })
+                .unwrap();
+                for x in [[3.0, 0.5, -0.25], [-7.0, 2.0, 1.0], [0.4, -1.5, 6.0]] {
+                    let unit = Point::new(x.to_vec(), vec![], 1.0);
+                    let result = evaluator
+                        .evaluate_native_batch(
+                            &Batch::new(vec![unit.clone()]),
+                            &["real".into(), "imag".into()],
+                            EvalBatchOptions::default(),
+                        )
+                        .unwrap()
+                        .remove(0);
+                    let precision = result.evaluation_metadata.stability_results.last();
+                    assert_eq!(
+                        precision.map(|level| level.precision),
+                        Some(if use_f128 {
+                            Precision::Quad
+                        } else {
+                            Precision::Double
+                        })
+                    );
+                    let bins = &result
+                        .smooth_bins
+                        .as_ref()
+                        .expect("smooth reference subtraction reports its bins")
+                        .bins;
+                    assert_eq!(bins.len(), 5, "three moments and two empty flows");
+                    let m = [0, 1, 2].map(|k| bins[k].re.0);
+                    assert!(m.iter().all(|moment| *moment != 0.0), "{m:?}");
+                    // A unit draw reads every moment exactly: Quad moments are
+                    // summed natively and rounded once, like the reported bins.
+                    let unit = evaluator
+                        .eval_values(&Batch::new(vec![unit]), &names(&MOMENTS))
+                        .unwrap();
+                    assert_eq!(unit, m, "use_f128 = {use_f128}");
+                    // The sampler weight is divided out again, never applied twice.
+                    for weight in [0.1, 3.0] {
+                        let weighted = Point::new(x.to_vec(), vec![], weight);
+                        let values = evaluator
+                            .eval_values(&Batch::new(vec![weighted]), &all)
+                            .unwrap();
+                        for (index, value) in values.into_iter().enumerate() {
+                            assert_combination(value, index, m);
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn lines_and_images_slice_moments_and_their_combinations() {
+            let config = EvaluatorConfig::Gammaloop {
+                params: moment_params(),
+            };
+            let line = r#"
+                kind = "plot_line"
+                display = "components"
+                accumulator = { components = ["real", "net", "M0", "M1", "M2", "sigma_T", "sigma_L", "sigma_A", "residual_afb"] }
+                [geometry]
+                offset = [0.0, 0.5, -0.25]
+                direction = [1.0, 0.0, 0.0]
+                linspace = { start = -40.0, stop = 40.0, count = 41 }
+            "#;
+            let image = r#"
+                kind = "image"
+                accumulator = { components = ["sigma_T", "real", "net", "M0", "M1", "M2", "sigma_L", "sigma_A", "residual_afb"] }
+                [geometry]
+                offset = [0.0, 0.0, 0.75]
+                u_vector = [1.0, 0.0, 0.0]
+                v_vector = [0.0, 0.6, 0.8]
+                u_linspace = { start = -30.0, stop = 30.0, count = 7 }
+                v_linspace = { start = -12.0, stop = 12.0, count = 5 }
+            "#;
+            for spec in [line, image] {
+                let (export, mut evaluator) = slice(&config, spec).unwrap();
+                assert_matches_points(&export, evaluator.as_mut());
+                let mut nonzero = 0;
+                for i in 0..export.total {
+                    let value = |name: &str| export.values[name][i].unwrap();
+                    let m = MOMENTS.map(value);
+                    nonzero += usize::from(m[1] != 0.0);
+                    // The primary integrand is M0, which the events also carry.
+                    close(m[0], value("real"));
+                    close(m[0], value("net"));
+                    for (index, (name, _)) in COMBINATIONS.iter().enumerate() {
+                        assert_combination(value(name), index, m);
+                    }
+                }
+                assert!(nonzero > export.total / 2);
+            }
+        }
+
+        #[test]
+        fn group_mean_lines_average_moment_components() {
+            let child = EvaluatorConfig::Gammaloop {
+                params: GammaLoopParams {
+                    reject_flagged_rows: true,
+                    ..moment_params()
+                },
+            };
+            let config = EvaluatorConfig::GroupMean {
+                params: crate::evaluation::evaluator::GroupMeanParams::new(
+                    std::num::NonZeroUsize::new(2).unwrap(),
+                    child.clone(),
+                )
+                .unwrap(),
+            };
+            let spec = r#"
+                kind = "plot_line"
+                accumulator = { components = ["M0", "M1", "M2", "sigma_T", "residual_afb"] }
+                [geometry]
+                offset = [0.0, 0.5, 0.0, 1.0, 0.0, 2.0]
+                direction = [1.0, 0.0, 0.0, 0.0, -2.0, 0.0]
+                linspace = { start = -20.0, stop = 20.0, count = 9 }
+            "#;
+            let (export, mut group) = slice(&config, spec).unwrap();
+            assert_matches_points(&export, group.as_mut());
+            let mut child = child.build().unwrap();
+            let columns = export.components.len();
+            for (i, x) in export.coordinates.as_ref().unwrap().iter().enumerate() {
+                let views = x
+                    .chunks(3)
+                    .map(|view| Point::new(view.to_vec(), vec![], 1.0));
+                let values = child
+                    .eval_values(&Batch::from_iter(views), &export.components)
+                    .unwrap();
+                for (column, name) in export.components.iter().enumerate() {
+                    let mean = (values[column] + values[column + columns]) / 2.0;
+                    close(export.values[name][i].unwrap(), mean);
+                }
+            }
+        }
+
+        #[test]
+        fn gammaloop_accumulator_keeps_the_full_moment_covariance() {
+            let mut evaluator = GammaLoopEvaluator::from_params(moment_params()).unwrap();
+            let points: Vec<_> = (0..6)
+                .map(|i| {
+                    let t = f64::from(i);
+                    let x = vec![3.0 * t - 7.0, 0.5 + 0.3 * t, 1.0 - 0.45 * t];
+                    Point::new(x, vec![], 0.5 + 0.25 * t)
+                })
+                .collect();
+            let batch = Batch::new(points.clone());
+            let values = evaluator.eval_values(&batch, &names(&MOMENTS)).unwrap();
+            // Each draw contributes w·M_k to moment k.
+            let draws: Vec<[f64; 3]> = values
+                .chunks(3)
+                .zip(&points)
+                .map(|(m, point)| [0, 1, 2].map(|k| m[k] * point.total_weight()))
+                .collect();
+            let n = draws.len() as f64;
+            let mean = [0, 1, 2].map(|k| draws.iter().map(|draw| draw[k]).sum::<f64>() / n);
+            let covariance = |k: usize, l: usize| {
+                draws
+                    .iter()
+                    .map(|draw| (draw[k] - mean[k]) * (draw[l] - mean[l]))
+                    .sum::<f64>()
+                    / (n * (n - 1.0))
+            };
+            let accumulate = |evaluator: &mut GammaLoopEvaluator, batch: &Batch| {
+                let result = evaluator
+                    .eval_materialized(
+                        batch,
+                        &AccumulatorConfig::Gammaloop,
+                        EvalBatchOptions::default(),
+                    )
+                    .unwrap();
+                let AccumulatorState::Gammaloop(state) = result.accumulator else {
+                    panic!("GammaLoop accumulator")
+                };
+                state
+            };
+            let state = accumulate(&mut evaluator, &batch);
+            let histogram = &state.bundle.histograms["moments"];
+            assert_eq!(histogram.sample_count, points.len());
+            assert_eq!(histogram.bins.len(), 3);
+            for (k, bin) in histogram.bins.iter().enumerate() {
+                close(bin.sum_weights, mean[k] * n);
+                for l in 0..3 {
+                    let actual = histogram.covariance(k, l).unwrap();
+                    let expected = covariance(k, l);
+                    let scale = (covariance(k, k) * covariance(l, l)).sqrt();
+                    assert!(
+                        (actual - expected).abs() <= 1e-12 * scale,
+                        "cov({k}, {l}) = {actual} != {expected}"
+                    );
+                }
+            }
+            // M0 and the events' graph bin carry the same weight, once.
+            close(
+                histogram.bins[0].sum_weights,
+                state.bundle.histograms["graphs"].bins[0].sum_weights,
+            );
+            // Per-draw states merge into the same full covariance.
+            let mut merged = GammaLoopAccumulatorState::default();
+            for point in points {
+                let single = accumulate(&mut evaluator, &Batch::new(vec![point]));
+                merged.merge_in_place(*single).unwrap();
+            }
+            let merged = merged.snapshot_bundle().unwrap();
+            let merged = &merged.histograms["moments"];
+            assert_eq!(merged.sample_count, histogram.sample_count);
+            for k in 0..3 {
+                close(merged.bins[k].sum_weights, histogram.bins[k].sum_weights);
+                for l in 0..3 {
+                    close(
+                        merged.covariance(k, l).unwrap(),
+                        histogram.covariance(k, l).unwrap(),
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn unstable_moments_beyond_the_primary_flag_their_rows() {
+            // At x = 0 the line crosses Px = 0, where M1 = 2w·Px² vanishes exactly
+            // and a rotation perturbs it relatively far beyond 1e-10. The primary
+            // M0 depends on |k| only and passes.
+            let stability = json!({
+                "rotation_axis":[{"type":"euler_angles","alpha":0.1,"beta":0.2,"gamma":0.3}],
+                "levels":[{
+                    "precision":"Double","required_precision_for_re":1e-10,
+                    "required_precision_for_im":1e-10,"escalate_for_large_weight_threshold":-1.0
+                }]
+            });
+            let with_stability = |mut params: GammaLoopParams, reject_flagged_rows| {
+                params.runtime_overrides["stability"] = stability.clone();
+                params.reject_flagged_rows = reject_flagged_rows;
+                params
+            };
+            let checked = |params, reject_flagged_rows| EvaluatorConfig::Gammaloop {
+                params: with_stability(params, reject_flagged_rows),
+            };
+            let line = |components: &str| {
+                format!(
+                    r#"
+                    kind = "plot_line"
+                    accumulator = {{ components = {components} }}
+                    [geometry]
+                    offset = [0.0, 0.5, -0.25]
+                    direction = [1.0, 0.0, 0.0]
+                    linspace = {{ start = -2.0, stop = 2.0, count = 5 }}
+                "#
+                )
+            };
+            let values_only = line(r#"["real", "imag"]"#);
+            let moments = line(r#"["M0", "M1", "M2"]"#);
+            let flagged = |result: Result<(RasterExport, Box<dyn Evaluator>), EngineError>| {
+                let Err(error) = result else {
+                    panic!("a flagged point was accepted")
+                };
+                error.to_string()
+            };
+            // Without smooth moments every primary value passes the strict check.
+            let (plain, _) = slice(&checked(momentum_params(), true), &values_only).unwrap();
+            // With them, the same primary values are kept with a warning by default.
+            let (kept, _) = slice(&checked(moment_params(), false), &values_only).unwrap();
+            for i in 0..plain.total {
+                close(
+                    kept.values["real"][i].unwrap(),
+                    plain.values["real"][i].unwrap(),
+                );
+            }
+            // Only the point at Px = 0 is flagged.
+            let mut strict =
+                GammaLoopEvaluator::from_params(with_stability(moment_params(), true)).unwrap();
+            for x in [-2.0, -1.0, 0.0, 1.0, 2.0] {
+                let point = Point::new(vec![x, 0.5, -0.25], vec![], 1.0);
+                let result = strict.eval_values(&Batch::new(vec![point]), &names(&["real"]));
+                assert_eq!(result.is_err(), x == 0.0, "x = {x}: {result:?}");
+            }
+            // A strict call, any moment component and a group mean reject the row.
+            for (reject, spec) in [(true, &values_only), (false, &moments), (true, &moments)] {
+                let message = flagged(slice(&checked(moment_params(), reject), spec));
+                assert!(
+                    message.contains("GammaLoop flagged its result as unstable"),
+                    "{message}"
+                );
+            }
+            let group = EvaluatorConfig::GroupMean {
+                params: crate::evaluation::evaluator::GroupMeanParams::new(
+                    std::num::NonZeroUsize::new(2).unwrap(),
+                    checked(moment_params(), false),
+                )
+                .unwrap(),
+            };
+            let group_line = r#"
+                kind = "plot_line"
+                accumulator = { components = ["real", "imag"] }
+                [geometry]
+                offset = [0.0, 0.5, -0.25, 1.0, 0.0, 2.0]
+                direction = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+                linspace = { start = -2.0, stop = 2.0, count = 5 }
+            "#;
+            let message = flagged(slice(&group, group_line));
+            assert!(message.contains("is nonfinite or unstable"), "{message}");
+        }
     }
 }

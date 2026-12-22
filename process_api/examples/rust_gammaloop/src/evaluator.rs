@@ -461,8 +461,10 @@ impl GammaLoopEvaluator {
             let prepared = accumulator
                 .as_mut()
                 .map(|accumulator| {
+                    // Fills the smooth-reference observable from its bins and
+                    // sums Quad/Arb results at their evaluation precision.
                     Self::call_external("prepare_observable_sample", || {
-                        accumulator.prepare_sample(&result.event_groups, &F(point.weight))
+                        result.prepare_observable_sample(accumulator, &F(point.weight))
                     })
                 })
                 .transpose()

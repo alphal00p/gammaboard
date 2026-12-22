@@ -1,6 +1,6 @@
 # GammaLoop metadata and FeynKit observables
 
-GammaBoard pins GammaLoop and FeynKit to `323cf460c33a8e15bbb1e69fd3f3608477e43488`.
+GammaBoard pins GammaLoop and FeynKit to `0871704c0688c7ca170f97d638a6ac7943351414`.
 FeynKit observables belong to the `symbolica` feature, also enabled by `gammaloop`.
 The base service and standalone management client remain independent of them.
 
@@ -116,6 +116,43 @@ For [correlated views](group-mean.md), the child receives a share of the
 outer weight on each view. The group combines sparse fills before computing
 moments so each independent draw contributes once to each bin's uncertainty.
 
+## Smooth-reference moments
+
+GammaBoard prepares each draw's contribution with GammaLoop's
+`EvaluationResult::prepare_observable_sample`, which needs GammaLoop
+`91c6ffaca5b90fa70519e24feb191a938982c402` or later. A state prepared with
+`[subtraction.smooth_reference]` reports per-bin integrands of one discrete
+observable, typically all moments of a `computation = "moments"` quantity with
+`domain = { type = "moments" }` and `covariance = { type = "full" }`. That
+observable is filled from these bins in a single pass, never also from the
+events. Other observables keep their event fills. Quad and Arb evaluations
+(for example `use_f128 = true`) sum events and bins at their own precision and
+round once per bin and draw.
+
+Smooth reference subtraction must be part of the prepared state:
+`runtime_overrides` cannot add or change `subtraction`. Moments fill every
+selected object, so their `entry_selection` must remain `all`.
+
+[Observable components](config.md) select the moments by canonical index, for
+example with `M0`, `M1`, `M2` in bins 0, 1, 2:
+
+```toml
+[evaluator.observable_components.sigma_T]
+observable = "moments"
+bins = [[0, -1.0], [2, 5.0]]
+
+[evaluator.observable_components.residual_afb]
+observable = "moments"
+bins = [[1, 1.5], [0, -0.42]]
+```
+
+Like other components, they divide out the sampler weight, so accumulators
+apply it once. They work in `sample`, `plot_line`, `image` and `group_mean` tasks.
+The `gammaloop` accumulator records the full covariance of all moments. GammaLoop
+checks the stability of every smooth bin, not only the primary integrand, and
+sets `is_nan` if any bin is nonfinite, so a draw with an unstable non-primary moment is
+[flagged](#invalid-native-results) like any other.
+
 ## Invalid native results
 
 GammaLoop sets `is_nan` when it replaces a NaN or infinite part of a value by
@@ -142,6 +179,9 @@ count both cases in `count_nan_or_unstable`. The evaluator uses the same rule.
   configurations and metadata omit the field.
 - A nonfinite value, for example from the parameterization Jacobian, always fails.
   This error and the component rejection contain `row=… point_sha256=…`.
+- A nonfinite [smooth-reference bin](#smooth-reference-moments) also always fails
+  (`non-finite GammaLoop smooth-reference bin`). GammaLoop itself flags such a draw
+  as NaN and drops its bins, so this only guards that contract.
 - Other evaluation errors of a row, such as a failed GammaLoop evaluation, observable
   preparation or component value, start with `row=… point_sha256=…: ` followed by the
   original message. Other error kinds are unchanged.
