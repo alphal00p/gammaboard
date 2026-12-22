@@ -29,13 +29,34 @@ pub struct Description {
     pub domain: Domain,
 }
 
-/// `value` as JSON without the defaults of GammaLoop types.
+// Whether GammaLoop and FeynKit types serialize their defaults is a process-global
+// policy, and describing or saving a state on another thread switches it. Each
+// helper below holds the policy for one serialization, so its output is
+// independent of that timing. The policy guard is not reentrant: neither `value`
+// nor a caller may hold one.
+
+/// `value` as JSON with every default spelled out.
 ///
-/// Whether GammaLoop types serialize their defaults is a process-global policy,
-/// and describing or saving a state on another thread switches it on. Holding it
-/// off keeps descriptors, observable schemas and recorded metadata independent of
-/// that timing. The policy guard is not reentrant: neither `value` nor a caller
-/// may hold one.
+/// Use this for whatever is deserialized again, such as observable definitions
+/// and schemas: some FeynKit fields omit their defaults without accepting their
+/// absence, for example a particle quantity's `pdgs = []`.
+pub fn to_value_with_defaults<T: serde::Serialize + ?Sized>(
+    value: &T,
+) -> serde_json::Result<Value> {
+    let _defaults = gammalooprs::utils::serde_utils::ShowDefaultsGuard::new(true);
+    serde_json::to_value(value)
+}
+
+/// [`to_value_with_defaults`] as JSON bytes, for content hashes.
+pub fn to_vec_with_defaults<T: serde::Serialize + ?Sized>(
+    value: &T,
+) -> serde_json::Result<Vec<u8>> {
+    let _defaults = gammalooprs::utils::serde_utils::ShowDefaultsGuard::new(true);
+    serde_json::to_vec(value)
+}
+
+/// `value` as JSON without the defaults of GammaLoop types, for compact display
+/// and audit metadata that is never deserialized into those types again.
 pub fn to_value_without_defaults<T: serde::Serialize + ?Sized>(
     value: &T,
 ) -> serde_json::Result<Value> {
@@ -203,7 +224,7 @@ impl Description {
             .integrand
             .observables
             .as_ref()
-            .map(|o| to_value_without_defaults(&o.definition))
+            .map(|o| to_value_with_defaults(&o.definition))
             .transpose()
             .map_err(error)?;
         descriptor.validate().map_err(error)?;

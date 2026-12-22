@@ -73,7 +73,7 @@ impl Evaluator for Worker {
                     if definition.is_none() {
                         // Every batch must send the same definition JSON.
                         definition = Some(
-                            crate::metadata::to_value_without_defaults(shared)
+                            crate::metadata::to_value_with_defaults(shared)
                                 .map_err(|e| failed(&e))?,
                         );
                     }

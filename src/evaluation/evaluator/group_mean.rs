@@ -162,8 +162,11 @@ pub(crate) struct GroupMeanEvaluator {
 }
 
 impl GroupMeanEvaluator {
+    /// Only [`EvaluatorConfig::build_native`] calls this, inside the build's one
+    /// floating-point observation: building the child with its own observation
+    /// would restore and discard what loading it changed.
     pub(crate) fn new(params: &GroupMeanParams) -> Result<Self, EngineError> {
-        Self::with_child(params.views, params.child.build()?)
+        Self::with_child(params.views, params.child.build_native()?)
     }
 
     fn with_child(views: NonZeroUsize, child: Box<dyn Evaluator>) -> Result<Self, EngineError> {

@@ -152,4 +152,73 @@ mod tests {
         let check = DeclaredObservables::from_descriptor(&descriptor).unwrap();
         check.check(&batch(&definition(2.))).unwrap();
     }
+
+    /// A particle quantity over every outgoing particle has `pdgs = []`, a
+    /// default FeynKit omits but cannot read back as absent. Declared schemas
+    /// spell it out whatever policy other threads hold meanwhile.
+    #[cfg(feature = "gammaloop")]
+    #[test]
+    fn schemas_of_quantities_over_all_particles_roundtrip_under_any_default_policy() {
+        use feynkit_observables::{
+            EventProcessingSettings, ParticleQuantitySettings, QuantitySettings,
+        };
+        use gammaboard_gammaloop::metadata::{to_value_with_defaults, to_value_without_defaults};
+        use gammalooprs::utils::serde_utils::ShowDefaultsGuard;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let mut settings: EventProcessingSettings = serde_json::from_value(
+            serde_json::json!({"quantities":{"x":{"type":"particle","pdgs":[1],"quantity":"Px"}},
+                "observables":{"h":{"quantity":"x","x_min":0.,"x_max":1.,"n_bins":2}}}),
+        )
+        .unwrap();
+        let Some(QuantitySettings::Particle(particle)) = settings.quantities.get_mut("x") else {
+            unreachable!()
+        };
+        *particle = ParticleQuantitySettings {
+            pdgs: vec![],
+            ..particle.clone()
+        };
+        let all = ObservableBundleDefinition::new(&settings).unwrap();
+        let compact = to_value_without_defaults(&all).unwrap();
+        assert!(
+            serde_json::from_value::<ObservableBundleDefinition>(compact).is_err(),
+            "the compact schema must fail to load, or this test checks nothing"
+        );
+        let expected = {
+            let _defaults = ShowDefaultsGuard::new(true);
+            serde_json::to_value(&all).unwrap()
+        };
+        let mut descriptor = EvaluatorDescriptor::complex(
+            crate::Domain::continuous(1),
+            ObservableTrainingProjection::Abs,
+        );
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut show_defaults = false;
+                while !stop.load(Ordering::Relaxed) {
+                    let _defaults = ShowDefaultsGuard::new(show_defaults);
+                    show_defaults = !show_defaults;
+                    std::thread::yield_now();
+                }
+            });
+            let declare = scope.spawn(|| {
+                // Briefly: the policy changes for every test running meanwhile.
+                for _ in 0..20 {
+                    let schema = to_value_with_defaults(&all).unwrap();
+                    assert_eq!(schema, expected);
+                    let read: ObservableBundleDefinition =
+                        serde_json::from_value(schema.clone()).unwrap();
+                    assert_eq!(read, all);
+                    descriptor.observable_schema = Some(schema);
+                    DeclaredObservables::from_descriptor(&descriptor)
+                        .unwrap()
+                        .check(&batch(&all))
+                        .unwrap();
+                }
+            });
+            let result = declare.join();
+            stop.store(true, Ordering::Relaxed);
+            result.unwrap();
+        });
+    }
 }

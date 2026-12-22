@@ -609,36 +609,47 @@ fn descriptors_do_not_depend_on_the_process_wide_default_policy() {
         .as_ref()
         .unwrap()
         .definition;
-    // The schema is sensitive to the policy, so a regression would show.
+    // The schema is sensitive to the policy, so a regression would show. It
+    // spells defaults out, as some cannot be read back when omitted; the
+    // compact metadata, which is never read back, omits them.
     let with_defaults = {
         let _defaults = ShowDefaultsGuard::new(true);
         serde_json::to_value(definition).unwrap()
     };
-    let schema = gammaboard_gammaloop::metadata::to_value_without_defaults(definition).unwrap();
-    assert_ne!(schema, with_defaults);
+    let schema = gammaboard_gammaloop::metadata::to_value_with_defaults(definition).unwrap();
+    assert_eq!(schema, with_defaults);
+    assert_ne!(
+        schema,
+        gammaboard_gammaloop::metadata::to_value_without_defaults(definition).unwrap()
+    );
     let expected = config.resolve_descriptor().unwrap();
     assert_eq!(expected.observable_schema.as_ref(), Some(&schema));
+    let expected_metadata = config.resolve_metadata().unwrap();
 
-    // Describing a state on another thread holds the policy on: a descriptor
-    // built meanwhile waits for it and still omits the defaults.
-    let held = Barrier::new(2);
-    std::thread::scope(|scope| {
-        scope.spawn(|| {
-            let _defaults = ShowDefaultsGuard::new(true);
+    // Describing or saving a state on another thread holds the policy: a
+    // descriptor or metadata built meanwhile waits for it and is unchanged.
+    for show_defaults in [true, false] {
+        let held = Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let _defaults = ShowDefaultsGuard::new(show_defaults);
+                held.wait();
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            });
             held.wait();
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert_eq!(descriptor(&description, &params).unwrap(), expected);
+            assert_eq!(description.metadata(&params), expected_metadata);
         });
-        held.wait();
-        assert_eq!(descriptor(&description, &params).unwrap(), expected);
-    });
+    }
 
     // Concurrent descriptors and metadata while other threads toggle the policy.
     let stop = AtomicBool::new(false);
-    let expected_metadata = config.resolve_metadata().unwrap();
     std::thread::scope(|scope| {
         scope.spawn(|| {
+            let mut show_defaults = true;
             while !stop.load(Ordering::Relaxed) {
-                let _defaults = ShowDefaultsGuard::new(true);
+                let _defaults = ShowDefaultsGuard::new(show_defaults);
+                show_defaults = !show_defaults;
                 std::thread::yield_now();
             }
         });

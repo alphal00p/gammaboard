@@ -29,6 +29,13 @@ pub use process::ProcessEvaluatorParams;
 pub use symbolica_config::SymbolicaParams;
 pub use unit::{UnitEvaluatorParams, UnitObservablesParams};
 
+#[cfg(test)]
+thread_local! {
+    /// Native code a test runs on this thread as if every leaf evaluator build
+    /// loaded it first.
+    static LEAF_BUILD_HOOK: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
+}
+
 /// Side effects of building an evaluator; see [`EvaluatorConfig::build_with_report`].
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct BuildReport {
@@ -152,7 +159,14 @@ impl EvaluatorConfig {
         }
     }
 
-    fn build_native(&self) -> Result<Box<dyn Evaluator>, EngineError> {
+    /// Build without observing the floating-point environment. Only
+    /// [`Self::build_with_report`] and a group building its child call this, so
+    /// one observation covers the whole tree and reports what its native code changed.
+    pub(crate) fn build_native(&self) -> Result<Box<dyn Evaluator>, EngineError> {
+        #[cfg(test)]
+        if !matches!(self, Self::GroupMean { .. }) {
+            LEAF_BUILD_HOOK.with(|hook| hook.get().map(|hook| hook()));
+        }
         // `FpControlGuard` restores only x86-64's MXCSR. Elsewhere a loaded library
         // could leave flush-to-zero set (FPCR.FZ on aarch64) and break histogram
         // moments, so the untested platforms are refused.
@@ -858,5 +872,47 @@ mod grouped_gammaloop_tests {
         assert!(built.is_err());
         assert!(report.warnings.is_empty());
         assert!(group(unit()).state_warnings(Some(&change)).is_empty());
+    }
+
+    /// A group builds its child inside its own observation, so what loading the
+    /// child changed reaches the group's build report and warnings.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn grouped_builds_report_and_restore_what_loading_the_child_changed() {
+        use crate::utils::float_env::tests::{load_fast_math_library, on_default_thread};
+        use crate::utils::float_env::{FpControl, mxcsr};
+        let root = tempfile::tempdir().unwrap();
+        let child = direct(&state(root.path(), None));
+        let build = |config: &EvaluatorConfig| {
+            on_default_thread(|| {
+                LEAF_BUILD_HOOK.with(|hook| hook.set(Some(load_fast_math_library)));
+                let (built, report) = config.build_with_report();
+                LEAF_BUILD_HOOK.with(|hook| hook.set(None));
+                (built.is_ok(), report, mxcsr::read() & mxcsr::CONTROL)
+            })
+        };
+        let (child_built, direct_report, _) = build(&child);
+        let (built, report, restored) = build(&group(child.clone()));
+        assert_eq!(built, child_built);
+        assert_eq!(restored, mxcsr::DEFAULT & mxcsr::CONTROL);
+        let change = report
+            .float_environment_change
+            .expect("the group's build observes the child's change");
+        assert_eq!(change.before, FpControl::IEEE_DEFAULT);
+        assert_eq!(
+            change.after,
+            FpControl::from_mxcsr(
+                mxcsr::DEFAULT | mxcsr::FLUSH_TO_ZERO | mxcsr::DENORMALS_ARE_ZERO
+            )
+        );
+        assert_eq!(Some(change), direct_report.float_environment_change);
+        assert_eq!(report.warnings, direct_report.warnings);
+        assert_eq!(report.warnings, child.state_warnings(Some(&change)));
+        assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+        assert!(
+            report.warnings[0].contains("loading it changed the floating-point environment"),
+            "{:?}",
+            report.warnings
+        );
     }
 }
