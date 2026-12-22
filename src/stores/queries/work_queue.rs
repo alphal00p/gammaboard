@@ -385,6 +385,21 @@ pub(crate) async fn claim_batch<'e>(
             SELECT b.id, b.created_at FROM batches b
             WHERE EXISTS (SELECT 1 FROM may_claim)
               AND b.run_id = $2 AND b.status = 'pending' AND b.view_node_uuid IS NULL
+              -- A process that rejects a batch immediately can otherwise
+              -- consume every retry before a peer finishes its current batch.
+              -- Keep working on other inputs. Only check peers for a recent
+              -- rejection of this very batch by the requesting worker; a
+              -- requeued batch is always shared.
+              AND CASE WHEN b.claimed_by_node_uuid = $1 AND b.retry_count > 0
+                         AND b.claimed_at > statement_timestamp() - interval '2 seconds'
+                  THEN NOT EXISTS (
+                      SELECT 1 FROM nodes peer
+                      WHERE peer.active_run_id = $2 AND peer.active_role = 'evaluator'
+                        AND peer.uuid <> $1 AND peer.shutdown_requested_at IS NULL
+                        AND peer.lease_expires_at > statement_timestamp()
+                  )
+                  ELSE TRUE
+              END
             ORDER BY b.created_at, b.id
             LIMIT 1
             FOR UPDATE SKIP LOCKED
@@ -820,10 +835,12 @@ pub(crate) async fn fail_batch(
         }
         .to_owned();
         // Retain the token/owner until the next claim to recognize a repeated
-        // failure notification after a lost commit acknowledgement.
+        // failure notification after a lost commit acknowledgement. Keep its
+        // original timestamp on a requeue to bound the peer retry preference.
         sqlx::query(
             "UPDATE batches SET status=$2, retry_count=$3, last_error=$4,
-                     claimed_at=NULL, completed_at=NULL WHERE id=$1",
+                     claimed_at=CASE WHEN $2='pending' THEN claimed_at END,
+                     completed_at=NULL WHERE id=$1",
         )
         .bind(batch_id)
         .bind(&status)

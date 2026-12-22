@@ -19,7 +19,7 @@ use std::{
 
 // gammaloop-api keeps its manifest version private. The fresh-state regression
 // below checks this value against a state saved by the pinned dependency.
-pub const STATE_FORMAT_VERSION: u32 = 27;
+pub const STATE_FORMAT_VERSION: u32 = 28;
 
 #[derive(Debug, Clone)]
 pub struct Description {
@@ -27,6 +27,41 @@ pub struct Description {
     pub reader: StateMetadataReader,
     pub integrand: IntegrandDescription,
     pub domain: Domain,
+}
+
+// Whether GammaLoop and FeynKit types serialize their defaults is a process-global
+// policy, and describing or saving a state on another thread switches it. Each
+// helper below holds the policy for one serialization, so its output is
+// independent of that timing. The policy guard is not reentrant: neither `value`
+// nor a caller may hold one.
+
+/// `value` as JSON with every default spelled out.
+///
+/// Use this for whatever is deserialized again, such as observable definitions
+/// and schemas: some FeynKit fields omit their defaults without accepting their
+/// absence, for example a particle quantity's `pdgs = []`.
+pub fn to_value_with_defaults<T: serde::Serialize + ?Sized>(
+    value: &T,
+) -> serde_json::Result<Value> {
+    let _defaults = gammalooprs::utils::serde_utils::ShowDefaultsGuard::new(true);
+    serde_json::to_value(value)
+}
+
+/// [`to_value_with_defaults`] as JSON bytes, for content hashes.
+pub fn to_vec_with_defaults<T: serde::Serialize + ?Sized>(
+    value: &T,
+) -> serde_json::Result<Vec<u8>> {
+    let _defaults = gammalooprs::utils::serde_utils::ShowDefaultsGuard::new(true);
+    serde_json::to_vec(value)
+}
+
+/// `value` as JSON without the defaults of GammaLoop types, for compact display
+/// and audit metadata that is never deserialized into those types again.
+pub fn to_value_without_defaults<T: serde::Serialize + ?Sized>(
+    value: &T,
+) -> serde_json::Result<Value> {
+    let _defaults = gammalooprs::utils::serde_utils::ShowDefaultsGuard::new(false);
+    serde_json::to_value(value)
 }
 
 pub fn error(error: impl std::fmt::Display) -> Error {
@@ -189,7 +224,7 @@ impl Description {
             .integrand
             .observables
             .as_ref()
-            .map(|o| serde_json::to_value(&o.definition))
+            .map(|o| to_value_with_defaults(&o.definition))
             .transpose()
             .map_err(error)?;
         descriptor.validate().map_err(error)?;
@@ -197,7 +232,7 @@ impl Description {
     }
 
     pub fn metadata(&self, params: &GammaLoopParams) -> Value {
-        let mut value = serde_json::to_value(&self.integrand).expect("data-only metadata");
+        let mut value = to_value_without_defaults(&self.integrand).expect("data-only metadata");
         let object = value.as_object_mut().expect("metadata object");
         object.insert("kind".into(), json!("gammaloop"));
         object.insert("integrand_kind".into(), json!(self.integrand.kind));
@@ -224,6 +259,13 @@ impl Description {
         );
         if let Some(reference) = &params.reference_gaussian {
             object.insert("reference_gaussian".into(), json!(reference));
+        }
+        // Recorded only when set, so default metadata stays unchanged.
+        if params.reject_flagged_rows {
+            object.insert("reject_flagged_rows".into(), json!(true));
+        }
+        if params.zero_flagged_rows {
+            object.insert("zero_flagged_rows".into(), json!(true));
         }
         value
     }
@@ -278,6 +320,7 @@ type Slot = Arc<Mutex<Option<Arc<Description>>>>;
 static CACHE: LazyLock<Mutex<BTreeMap<String, Slot>>> = LazyLock::new(Mutex::default);
 
 pub fn inspect(params: &GammaLoopParams) -> Result<Arc<Description>, Error> {
+    params.validate_outputs().map_err(error)?;
     let mut params = params.clone();
     params.state_folder = params.state_folder.canonicalize().map_err(error)?;
     let key = serde_json::to_string(&params).map_err(error)?;

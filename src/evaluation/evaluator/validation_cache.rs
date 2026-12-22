@@ -14,6 +14,10 @@ pub(crate) struct ValidationResources(BTreeMap<PathBuf, String>);
 
 impl ValidationResources {
     pub(crate) fn include(&mut self, evaluator: &EvaluatorConfig) -> Result<(), EngineError> {
+        // A group reads its child's state.
+        if let EvaluatorConfig::GroupMean { params } = evaluator {
+            return self.include(params.child());
+        }
         if let EvaluatorConfig::Gammaloop { params } = evaluator {
             if !params.preprocessing.read_only || !params.preprocessing.commands.is_empty() {
                 return Ok(());

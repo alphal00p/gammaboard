@@ -3,6 +3,13 @@
 Install matching service, client, workers, dashboard, process SDK and deployment
 helper revisions. Package versions alone do not establish format compatibility.
 
+The optional [input weight negotiation](../process_api/protocol.md) keeps
+the existing v3 framing for evaluators that do not opt in. A current
+`gammaloop_process` worker requires a host that sends the negotiated
+weights even on values-only requests. Upgrade the host first. Deploy
+[grouped draws](group-mean.md) and cross-observable component selectors
+only on workers that understand the new run-card fields.
+
 ## Version matrix
 
 | Contract | Current version |
@@ -27,7 +34,7 @@ migration chain is again a single initial schema, and there are no readers for
 earlier observable snapshots, accumulator payloads, checkpoints, campaign baselines
 or result bundles. Recreate the database and runs from their cards. This decision is
 specific to that upgrade; it does not prohibit database migrations for subsequent
-changes. Generate GammaLoop states (format 27, metadata schema 5) with the pinned
+changes. Generate GammaLoop states (format 28, metadata schema 5) with the pinned
 helper; see [state preparation and observable contracts](gammaloop-observables.md).
 
 GammaLoop state provenance is an optional file written by the pinned preparation

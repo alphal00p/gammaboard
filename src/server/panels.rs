@@ -221,9 +221,11 @@ pub enum PanelState {
         panel_id: String,
         width: usize,
         height: usize,
-        values: Vec<f32>,
+        /// Pixels in row-major order. Binary64, because integrands in natural units
+        /// routinely leave the binary32 range.
+        values: Vec<f64>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        imag_values: Option<Vec<f32>>,
+        imag_values: Option<Vec<f64>>,
         #[serde(skip_serializing_if = "Option::is_none")]
         invalid_indices: Option<Vec<usize>>,
         x_range: [f64; 2],

@@ -772,3 +772,110 @@ test.each([
   expect(screen.getAllByTestId("histogram-chart").length).toBeGreaterThan(0);
   expect(screen.getByText("1 incompatible observable was omitted from the combined result.")).toBeInTheDocument();
 });
+
+describe("signed log scale of raster slices", () => {
+  // A threshold singularity, its counterterm and their small difference.
+  const xs = [-200, -100, 0, 100, 200];
+  const curves = { bare: [1e5, 1e7, null, -1e7, -1e5], ct: [-1e5, -1e7, 0, 1e7, 1e5], net: [2e-2, 3e-2, 0, -3e-2, -2e-2] };
+  const lineSpec = { panel_id: "line_components", label: "Components", kind: "multi_timeseries" };
+  const lineState = {
+    panel_id: "line_components",
+    kind: "multi_timeseries",
+    series: Object.entries(curves).map(([name, ys]) => ({ id: name, label: name, points: xs.map((x, i) => ({ x, y: ys[i] })) })),
+  };
+  const Stateful = ({ spec, state, initial }) => {
+    const [value, setValue] = useState(initial);
+    return <>
+      <PanelCollection panelSpecs={[spec]} panelStates={[state]} panelValues={{ [spec.panel_id]: value }}
+        onPanelValueChange={(_id, next) => setValue(next)} />
+      <output data-testid="view">{JSON.stringify(value)}</output>
+    </>;
+  };
+  const choose = (control, option) => {
+    fireEvent.mouseDown(screen.getByRole("combobox", { name: control }));
+    fireEvent.click(screen.getByRole("option", { name: option }));
+  };
+  const view = () => JSON.parse(screen.getByTestId("view").textContent);
+  const lastOption = () => renderChart.mock.lastCall[0].option;
+  const named = (option, name) => option.series.find((series) => series.name === name);
+
+  test("lines start linear, and missing values leave a gap instead of reaching zero", () => {
+    render(<Stateful spec={lineSpec} state={lineState} />);
+    const option = lastOption();
+    expect(named(option, "bare").data).toEqual(xs.map((x, i) => [x, curves.bare[i]]));
+    expect(option.yAxis.axisTick.customValues).toBeNull();
+    expect(screen.queryByLabelText("Linear below")).not.toBeInTheDocument();
+    expect(new Set(option.series.map((series) => series.itemStyle.color)).size).toBe(3);
+  });
+
+  test("lines scale every component alike and keep raw values for the tooltip", () => {
+    render(<Stateful spec={lineSpec} state={lineState} initial={{ yZoom: { start: 40, end: 60 } }} />);
+    choose("Value scale", "Signed log");
+    expect(view()).toMatchObject({ scale: "symlog", yZoom: { start: 0, end: 100 } });
+    const option = lastOption();
+    const [bare, ct, net] = ["bare", "ct", "net"].map((name) => named(option, name).data);
+    expect(bare.map(([, , raw]) => raw)).toEqual(curves.bare);
+    expect(bare[2][1]).toBeNull();
+    expect(net[2][1]).toBe(0);
+    // Automatic threshold 1e-2: opposite terms mirror, the residual stays visible.
+    expect(bare[1][1]).toBeCloseTo(9, 6);
+    expect(ct[1][1]).toBe(-bare[1][1]);
+    expect(net[1][1]).toBeCloseTo(Math.log10(4), 12);
+    expect(option.yAxis.min).toBeLessThan(-9);
+    expect(option.yAxis.max).toBeGreaterThan(9);
+    const ticks = option.yAxis.axisTick.customValues;
+    expect(ticks.map(option.yAxis.axisLabel.formatter)).toContain("0");
+    const guide = option.series[0];
+    expect(guide.name).toBe("linear: |y| < 1.000e-2");
+    expect(guide.data).toEqual([[-200, 0], [200, 0]]);
+    expect(guide.markArea.data[0][1].yAxis).toBeCloseTo(Math.log10(2), 12);
+    const tooltip = option.tooltip.formatter([
+      { seriesType: "line", seriesId: guide.id, seriesName: guide.name, axisValue: -100, value: [-200, 0] },
+      { seriesType: "line", seriesId: "bare", seriesName: "bare", axisValue: -100, value: bare[1] },
+      { seriesType: "line", seriesId: "net", seriesName: "net", axisValue: -100, value: net[1] },
+    ]);
+    expect(tooltip).toContain("bare: 1.000000e+7");
+    expect(tooltip).toContain("net: 3.000000e-2");
+    expect(tooltip).not.toContain("linear");
+  });
+
+  test("a typed threshold applies once valid; an invalid one is marked and falls back to automatic", () => {
+    render(<Stateful spec={lineSpec} state={lineState} initial={{ scale: "symlog" }} />);
+    const input = screen.getByLabelText("Linear below");
+    expect(input).toHaveAttribute("placeholder", "auto: 1.00e-2");
+    fireEvent.change(input, { target: { value: "1e3" } });
+    expect(input).toHaveAttribute("aria-invalid", "false");
+    expect(named(lastOption(), "bare").data[1][1]).toBeCloseTo(Math.log10(10001), 12);
+    fireEvent.change(input, { target: { value: "-1" } });
+    expect(input).toHaveAttribute("aria-invalid", "true");
+    expect(named(lastOption(), "bare").data[1][1]).toBeCloseTo(9, 6);
+    choose("Value scale", "Linear");
+    // The chart merges options; leftover ticks would label the linear axis wrongly.
+    expect(lastOption().yAxis).toMatchObject({ axisTick: { customValues: null }, axisLabel: { customValues: null } });
+    expect(named(lastOption(), "bare").data[1]).toEqual([-100, 1e7]);
+  });
+
+  test("single-component lines offer the scale and histories do not", () => {
+    const points = xs.map((x, i) => ({ x, y: curves.net[i] }));
+    render(<PanelCollection panelSpecs={[
+      { panel_id: "line_real", label: "Value", kind: "scalar_timeseries" },
+      { panel_id: "mean_history", label: "Mean", kind: "scalar_timeseries" },
+    ]} panelStates={["line_real", "mean_history"].map((panel_id) => ({ panel_id, kind: "scalar_timeseries", points }))} />);
+    // Without stored panel values the choice stays in the panel.
+    choose("Value scale", "Signed log");
+    const [, sample] = renderChart.mock.calls.map(([props]) => named(props.option, "Value")).findLast(Boolean).data;
+    expect(sample).toEqual([-100, expect.closeTo(Math.log10(4), 12), 3e-2]);
+  });
+
+  test("images label a symmetric signed legend and keep their zoom", () => {
+    const zoom = { zoom: { start: 10, end: 60 }, yZoom: { start: 20, end: 90 } };
+    render(<Stateful spec={imageSpec} initial={zoom} state={{
+      panel_id: "image_view", kind: "image2d", width: 3, height: 2, color_mode: "scalar_heatmap", metric_label: "net",
+      values: [-1e6, -1e-3, 0, 1e-3, 1e6, null], x_range: [-500, 500], y_range: [-500, 500],
+    }} />);
+    choose("Colour scale", "Signed log");
+    expect(view()).toEqual({ ...zoom, scale: "symlog" });
+    expect(screen.getByLabelText("Linear below")).toHaveAttribute("placeholder", "auto: 1.00e-3");
+    for (const label of ["1.000e+6", "-1.000e+6", "0"]) expect(screen.getByText(label)).toBeInTheDocument();
+  });
+});

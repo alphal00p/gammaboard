@@ -1,6 +1,7 @@
 //! One loaded GammaLoop integrand, evaluated point by point.
 use crate::config::{BoundObservableComponent, GammaLoopParams};
 use crate::metadata::{self, Description};
+use crate::row_failure::{AcceptedFailures, FlaggedRows, RowFailure, WarningSink, locate};
 use crate::{Error, ResultExt as _};
 use feynkit_observables::{ObservableBundleDefinition, ObservableDefinitionId, ObservableSample};
 use gammaboard_process::{EvaluatorDescriptor, Row, SampleDetails, SampleDiagnostics};
@@ -28,6 +29,13 @@ pub struct GammaLoopEvaluator {
     /// Bound against the saved observable definition identified here.
     observable_components: Vec<(String, BoundObservableComponent)>,
     observable_definition: Option<ObservableDefinitionId>,
+    /// See [`GammaLoopParams::reject_flagged_rows`].
+    reject_flagged_rows: bool,
+    /// See [`GammaLoopParams::zero_flagged_rows`].
+    zero_flagged_rows: bool,
+    /// Also receives the accepted- or zeroed-row warnings; see
+    /// [`Self::set_warning_sink`].
+    warning_sink: Option<Box<WarningSink>>,
 }
 
 /// One evaluated point.
@@ -37,6 +45,57 @@ pub struct PointOutput<'a> {
     pub result: &'a EvaluationResult,
     /// The weighted sparse contribution and its definition, when requested.
     pub observable: Option<(&'a ObservableBundleDefinition, ObservableSample)>,
+    /// Whether [`GammaLoopParams::zero_flagged_rows`] replaced this flagged row:
+    /// `values` are zero, `observable` is an empty draw, and [`Self::details`]
+    /// reports a zero integrand beside the returned Jacobian. `result` is the
+    /// row's own evaluation, which the diagnostics still count.
+    pub zeroed: bool,
+}
+
+impl<'a> PointOutput<'a> {
+    /// The output that [`GammaLoopParams::zero_flagged_rows`] emits for a flagged
+    /// `result`: zero for each of the `width` requested components and, with the
+    /// observable `definition` of an observable request, an empty draw that
+    /// advances the draw count without filling a bin.
+    pub(crate) fn zeroed(
+        width: usize,
+        result: &'a EvaluationResult,
+        definition: Option<&'a ObservableBundleDefinition>,
+    ) -> Result<Self, Error> {
+        let observable = definition
+            .map(|definition| {
+                ObservableSample::new(definition, Vec::new())
+                    .map(|empty| (definition, empty))
+                    .map_err(|error| {
+                        Error::eval(format!(
+                            "failed to prepare an empty observable draw: {error}"
+                        ))
+                    })
+            })
+            .transpose()?;
+        Ok(Self {
+            values: vec![0.0; width],
+            result,
+            observable,
+            zeroed: true,
+        })
+    }
+
+    /// The raw integrand value and its parameterization Jacobian; zero for a
+    /// [zeroed](Self::zeroed) row.
+    pub fn details(&self) -> SampleDetails {
+        let mut details = details(self.result);
+        if self.zeroed {
+            details.integrand_value_re = 0.0;
+            details.integrand_value_im = 0.0;
+        }
+        details
+    }
+
+    /// Counters and timings of the row's evaluation, flagged rows included.
+    pub fn diagnostics(&self) -> SampleDiagnostics {
+        diagnostics(self.result)
+    }
 }
 
 impl GammaLoopEvaluator {
@@ -172,6 +231,9 @@ impl GammaLoopEvaluator {
                 graph_groups,
                 observable_components,
                 observable_definition,
+                reject_flagged_rows: params.reject_flagged_rows,
+                zero_flagged_rows: params.zero_flagged_rows,
+                warning_sink: None,
             })
         })) {
             Ok(result) => result,
@@ -307,7 +369,24 @@ impl GammaLoopEvaluator {
 
     /// Evaluate one point. Non-finite values are errors.
     pub fn evaluate_point(&mut self, point: &Row<'_>) -> Result<EvaluationResult, Error> {
-        let result = if self.momentum_space {
+        let result = self.evaluate_unchecked(point)?;
+        let value = Self::project_result_value(&result);
+        if !value.re.is_finite() || !value.im.is_finite() {
+            return Err(Error::eval("non-finite GammaLoop integrand value"));
+        }
+        Ok(result)
+    }
+
+    /// Copies warnings about accepted or zeroed NaN or unstable rows to `sink` as plain
+    /// `WARN …` lines, besides logging them. Failed writes do not interrupt
+    /// evaluation.
+    pub fn set_warning_sink(&mut self, sink: Box<WarningSink>) {
+        self.warning_sink = Some(sink);
+    }
+
+    /// GammaLoop's result for one point, unchecked; `evaluate` classifies each row.
+    fn evaluate_unchecked(&mut self, point: &Row<'_>) -> Result<EvaluationResult, Error> {
+        Ok(if self.momentum_space {
             let input = self.momentum_input(point)?;
             Self::call_external("evaluate_momentum_configuration", || {
                 self.integrand
@@ -341,12 +420,7 @@ impl GammaLoopEvaluator {
                     )
                     .map(|mut batch| batch.samples.remove(0)),
             })?
-        };
-        let value = Self::project_result_value(&result);
-        if !value.re.is_finite() || !value.im.is_finite() {
-            return Err(Error::eval("non-finite GammaLoop integrand value"));
-        }
-        Ok(result)
+        })
     }
 
     /// The loaded integrand and its model, for direct GammaLoop calls.
@@ -358,6 +432,18 @@ impl GammaLoopEvaluator {
         &self.descriptor
     }
 
+    /// Whether every request fails at the first row that GammaLoop flags as NaN
+    /// or unstable; see [`GammaLoopParams::reject_flagged_rows`].
+    pub fn reject_flagged_rows(&self) -> bool {
+        self.reject_flagged_rows
+    }
+
+    /// Whether every request replaces a row that GammaLoop flags as NaN or
+    /// unstable by zero; see [`GammaLoopParams::zero_flagged_rows`].
+    pub fn zero_flagged_rows(&self) -> bool {
+        self.zero_flagged_rows
+    }
+
     pub fn metadata(&self) -> &JsonValue {
         &self.metadata
     }
@@ -367,6 +453,13 @@ impl GammaLoopEvaluator {
     /// `components` are `real`, `imag` or configured observable components.
     /// With `observables`, every output carries the draw's sparse contribution,
     /// already weighted by the point's weight.
+    ///
+    /// A row that GammaLoop flags as NaN or unstable is replaced by zero in every
+    /// request with [`GammaLoopParams::zero_flagged_rows`]. Otherwise it fails a
+    /// request for named observable components, or any request with
+    /// [`GammaLoopParams::reject_flagged_rows`], and is kept and logged by its row
+    /// and input hash in the remaining requests. A nonfinite value always fails. Evaluation errors
+    /// of a row carry the same `row=… point_sha256=…` locator.
     pub fn evaluate<'a, E: From<Error>>(
         &mut self,
         points: impl IntoIterator<Item = Row<'a>>,
@@ -392,11 +485,16 @@ impl GammaLoopEvaluator {
                     .ok_or_else(|| Error::eval(format!("unsupported GammaLoop component {name}"))),
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let named_components = outputs
+            .iter()
+            .any(|output| matches!(output, Output::Observable(_)));
+        let flagged = FlaggedRows::new(
+            named_components,
+            self.reject_flagged_rows,
+            self.zero_flagged_rows,
+        );
         // Observable components need each draw's events, not its histograms.
-        let prepare = observables
-            || outputs
-                .iter()
-                .any(|output| matches!(output, Output::Observable(_)));
+        let prepare = observables || named_components;
         let mut accumulator = if prepare {
             let runtime = Self::call_external("new_observable_accumulator", || {
                 self.integrand.new_observable_accumulator()
@@ -413,27 +511,55 @@ impl GammaLoopEvaluator {
         } else {
             None
         };
-        for point in points {
-            let result = self.evaluate_point(&point)?;
+        let mut accepted_failures = AcceptedFailures::new(flagged);
+        for (row, point) in points.into_iter().enumerate() {
+            let result = self
+                .evaluate_unchecked(&point)
+                .map_err(|error| locate(error, row, &point))?;
             let value = Self::project_result_value(&result);
+            // Valid rows only pay for this classification; it precedes observable preparation.
+            if let Some(failure) = RowFailure::of(&result, value) {
+                if let Some(error) = failure.rejection(flagged, row, &point) {
+                    return Err(error.into());
+                }
+                accepted_failures.record(failure, row, &point, self.warning_sink.as_deref_mut());
+                if flagged == FlaggedRows::Zero {
+                    // Never prepare the flagged result: an unstable row may still
+                    // carry inaccurate events and smooth bins. An empty draw
+                    // advances the draw count without filling a bin.
+                    let definition = accumulator
+                        .as_ref()
+                        .filter(|_| observables)
+                        .map(|accumulator| accumulator.definition());
+                    emit(
+                        PointOutput::zeroed(outputs.len(), &result, definition)
+                            .map_err(|error| locate(error, row, &point))?,
+                    )?;
+                    continue;
+                }
+            }
             let prepared = accumulator
                 .as_mut()
                 .map(|accumulator| {
+                    // Fills the smooth-reference observable from its bins and
+                    // sums Quad/Arb results at their evaluation precision.
                     Self::call_external("prepare_observable_sample", || {
-                        accumulator.prepare_sample(&result.event_groups, &F(point.weight))
+                        result.prepare_observable_sample(accumulator, &F(point.weight))
                     })
                 })
-                .transpose()?;
+                .transpose()
+                .map_err(|error| locate(error, row, &point))?;
             let values = outputs
                 .iter()
                 .map(|output| match output {
-                    Output::Real => value.re,
-                    Output::Imag => value.im,
+                    Output::Real => Ok(value.re),
+                    Output::Imag => Ok(value.im),
                     Output::Observable(index) => self.observable_components[*index]
                         .1
                         .value(prepared.as_ref().expect("prepared above"), point.weight),
                 })
-                .collect();
+                .collect::<Result<Vec<_>, Error>>()
+                .map_err(|error| locate(error, row, &point))?;
             emit(PointOutput {
                 values,
                 result: &result,
@@ -443,8 +569,10 @@ impl GammaLoopEvaluator {
                     }
                     _ => None,
                 },
+                zeroed: false,
             })?;
         }
+        accepted_failures.finish(self.warning_sink.as_deref_mut());
         Ok(())
     }
 }
@@ -484,12 +612,9 @@ pub fn details(result: &EvaluationResult) -> SampleDetails {
 
 /// Counters and timings of one evaluation.
 pub fn diagnostics(result: &EvaluationResult) -> SampleDiagnostics {
-    use gammalooprs::integrands::evaluation::StabilityStatus;
     let metadata = &result.evaluation_metadata;
     let ms = |duration: std::time::Duration| duration.as_secs_f64() * 1000.0;
     let stability = metadata.stability_results.last();
-    let unstable =
-        stability.is_some_and(|entry| matches!(entry.status, StabilityStatus::Unstable(_)));
     let precision = stability.map_or(Precision::Double, |entry| entry.precision);
     SampleDiagnostics {
         count_total: 1,
@@ -497,7 +622,7 @@ pub fn diagnostics(result: &EvaluationResult) -> SampleDiagnostics {
         count_quad_precision: i64::from(precision == Precision::Quad),
         count_arb_precision: i64::from(precision == Precision::Arb),
         count_nan: i64::from(metadata.is_nan),
-        count_nan_or_unstable: i64::from(metadata.is_nan || unstable),
+        count_nan_or_unstable: i64::from(crate::is_nan_or_unstable(result)),
         count_loop_momenta_escalated: i64::from(metadata.loop_momenta_escalation.is_some()),
         total_generated_events: metadata.generated_event_count as i64,
         total_accepted_events: metadata.accepted_event_count as i64,

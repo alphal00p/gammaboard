@@ -25,6 +25,7 @@ and [hybrid](../ops/hybrid/README.md), with UBELIX examples.
 | Follow packet allocation, feedback, asynchronous work and checkpoints | [Training pipeline](training-pipeline.md) and [packet source map](sampler-to-evaluator-pipeline.md) |
 | Understand dashboard refresh, caching and campaign reductions | [Dashboard resources](dashboard-resources.md) |
 | Configure external process workers | [Process-worker guide](../process_api/README.md) |
+| Average correlated evaluations before estimating the uncertainty | [Grouped views](group-mean.md) |
 | Integrate and check an external evaluator | [Evaluator integration](../process_api/integration.md) |
 | Browse small worker implementations | [Process tutorials](../process_api/examples/README.md) |
 | Implement the process transport | [Wire protocol](../process_api/protocol.md) |

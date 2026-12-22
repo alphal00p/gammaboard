@@ -1,5 +1,7 @@
+mod binary64_preflight;
+
 use super::shared::with_cli_store;
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use clap::Args;
 use gammaboard::{
     config::RuntimeConfig,
@@ -53,6 +55,9 @@ fn capabilities_from_pairs(pairs: Vec<(String, u64)>) -> Result<NodeCapabilities
 pub async fn run_node(args: NodeRunArgs, config: &RuntimeConfig, quiet: bool) -> Result<()> {
     let node_name = args.name.clone();
     let capabilities = capabilities_from_pairs(args.capabilities)?;
+    // Reject faulty arithmetic before registration, regardless of the future role.
+    binary64_preflight::preflight()
+        .with_context(|| format!("node '{node_name}' refuses to start"))?;
     println!(
         "starting node runner: name={} max_start_failures={} capabilities={:?}",
         node_name, args.max_start_failures, capabilities

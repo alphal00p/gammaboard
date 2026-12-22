@@ -3468,6 +3468,162 @@ async fn completed_fetch_and_counts_isolate_tasks_before_ordering_and_limit() {
 
 #[tokio::test]
 #[ignore = "requires postgres with project migrations applied"]
+async fn a_fast_rejection_gives_another_active_evaluator_the_same_batch() {
+    let (_guard, store) = locked_test_store().await;
+    let (run, task, first, ids) = reliability_fixture(&store, 2).await;
+    let peer = unique_id("retry-peer");
+    store
+        .announce_node(&peer, &peer, &Default::default())
+        .await
+        .unwrap();
+    store
+        .set_current_assignment(&peer, WorkerRole::Evaluator, run)
+        .await
+        .unwrap();
+
+    let token = unique_id("reject");
+    let original = store
+        .claim_batch(run, &first, &token)
+        .await
+        .unwrap()
+        .unwrap();
+    for _ in 0..2 {
+        assert!(matches!(
+            store
+                .fail_batch(ids[0], &first, &token, "local failure", 3)
+                .await
+                .unwrap(),
+            BatchFailOutcome::Requeued { retry_count: 1, .. }
+        ));
+    }
+    let blocker = store
+        .get_queue_blocker(run, task, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(blocker.batch_id, ids[0]);
+    assert_eq!(blocker.status, "pending");
+    assert!(blocker.node_name.is_none() && blocker.claimed_at.is_none());
+    let other = store
+        .claim_batch(run, &first, &unique_id("other"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        other.batch_id, ids[1],
+        "the rejecting worker can still process fresh work"
+    );
+    let retry_token = unique_id("retry");
+    let retry = store
+        .claim_batch(run, &peer, &retry_token)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(retry.batch_id, ids[0]);
+    assert_eq!(retry.latent_batch, original.latent_batch);
+    assert!(
+        store
+            .fail_batch(ids[0], &first, &token, "late", 3)
+            .await
+            .unwrap_err()
+            .is_batch_ownership_lost()
+    );
+    let result = empty_batch_result();
+    store
+        .submit_batch_results(ids[0], &peer, &retry_token, &result, 1.0)
+        .await
+        .unwrap();
+    for uuid in [&first, &peer] {
+        sqlx::query("DELETE FROM nodes WHERE uuid=$1")
+            .bind(uuid)
+            .execute(store.pool())
+            .await
+            .unwrap();
+    }
+    store.remove_run(run).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires postgres with project migrations applied"]
+async fn a_retry_can_progress_when_no_peer_can_take_it() {
+    let (_guard, store) = locked_test_store().await;
+    let (run, _, worker, ids) = reliability_fixture(&store, 1).await;
+    let peer = unique_id("warming-peer");
+    store
+        .announce_node(&peer, &peer, &Default::default())
+        .await
+        .unwrap();
+    let mut token = unique_id("first");
+    store
+        .claim_batch(run, &worker, &token)
+        .await
+        .unwrap()
+        .unwrap();
+    store
+        .fail_batch(ids[0], &worker, &token, "retry", 3)
+        .await
+        .unwrap();
+    token = unique_id("second");
+    // An idle peer cannot evaluate batches from this run.
+    assert_eq!(
+        store
+            .claim_batch(run, &worker, &token)
+            .await
+            .unwrap()
+            .unwrap()
+            .batch_id,
+        ids[0]
+    );
+    store
+        .set_current_assignment(&peer, WorkerRole::Evaluator, run)
+        .await
+        .unwrap();
+    store
+        .fail_batch(ids[0], &worker, &token, "retry", 3)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .claim_batch(run, &worker, &unique_id("wait"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // Even with an occupied peer the opportunity to take over is bounded.
+    sqlx::query("UPDATE batches SET claimed_at=clock_timestamp()-interval '3 seconds' WHERE id=$1")
+        .bind(ids[0])
+        .execute(store.pool())
+        .await
+        .unwrap();
+    let last = unique_id("last");
+    assert_eq!(
+        store
+            .claim_batch(run, &worker, &last)
+            .await
+            .unwrap()
+            .unwrap()
+            .batch_id,
+        ids[0]
+    );
+    assert!(matches!(
+        store
+            .fail_batch(ids[0], &worker, &last, "persistent", 3)
+            .await
+            .unwrap(),
+        BatchFailOutcome::PermanentlyFailed { retry_count: 3, .. }
+    ));
+    for uuid in [&worker, &peer] {
+        sqlx::query("DELETE FROM nodes WHERE uuid=$1")
+            .bind(uuid)
+            .execute(store.pool())
+            .await
+            .unwrap();
+    }
+    store.remove_run(run).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires postgres with project migrations applied"]
 async fn claim_and_submission_retries_are_idempotent_and_fence_old_generations() {
     let (_guard, store) = locked_test_store().await;
     let (run, _, node, ids) = reliability_fixture(&store, 2).await;

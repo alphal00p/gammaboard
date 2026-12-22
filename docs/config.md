@@ -53,6 +53,7 @@ and target bands in the dashboard.
 | `symbolica` evaluator | `args`, tagged `source` with expression/constants or compiled-library settings |
 | `gammaloop` evaluator | `state_folder`, integrand selection; dimensions inferred from state |
 | `process_evaluator` | `command`, `args`, optional `cwd`/`descriptor`; [process guide](../process_api/README.md) |
+| `group_mean` evaluator | `views`, `child`. Pack correlated views of a draw into one point. [Layout, weights and examples](group-mean.md) |
 | `naive_monte_carlo` sampler | Optional `seed` |
 | `havana_training` sampler | `seed`, `bins`, `samples_for_update`, `initial_training_rate`, `final_training_rate` |
 | `havana_inference` sampler | Trained source and optional `seed` |
@@ -66,6 +67,14 @@ observables and stability). Unsupported physics changes or nonempty
 `preprocessing.commands` require explicit state preparation; validation never
 executes them. `use_f128 = true` skips double-precision stability levels. See the
 [GammaLoop card](../resources/templates/runs/gammaloop-four-phases.toml) for field names.
+With `reject_flagged_rows = true`, values-only and histogram requests fail on
+the first row GammaLoop flags as NaN or unstable. The default is `false`,
+which retains finite substitutes and emits warnings. With
+`zero_flagged_rows = true`, every request, including named observable
+components, replaces such a row by zero with a warning, counts it in
+`count_nan_or_unstable` and gives histograms an empty draw. Nonfinite values
+still fail. The two settings are mutually exclusive. See the
+[numerical checks and limits](gammaloop-observables.md#invalid-native-results).
 
 The evaluator's `training_projection` selects the per-draw value used for sampler
 training, Voronoi stratification, training ESS and campaign allocation/stopping under the
@@ -75,8 +84,8 @@ integrand, or `{ component = "<name>" }` to train on one of the evaluator's obse
 components. `vector` tasks ignore it and set their own; see
 [`gammaloop` and `vector` tasks](#gammaloop-and-vector-tasks).
 
-Observable components are extra real outputs beside `real` and `imag`, each a weighted
-combination of one configured observable's bins:
+An observable component is an additional real output beside `real` and
+`imag`. It combines weighted bins from one or more observables in a single draw.
 
 ```toml
 [evaluator]
@@ -94,28 +103,44 @@ channel_asymmetry = { observable = "channel", bins = [["forward", 1.0], ["backwa
 afb_sq = { observable = "b_hemispheres", bins = [[0, -1.0], [1, 1.0]], projection = "abs_sq" }
 # One bin as the training target (by label or index), e.g. `training_projection = { component = "signed" }`.
 signed = { observable = "afb_electron", bins = [["signed", 1.0]] }
+# This component subtracts 0.37 times bin 0 of denominator from the accepted bin.
+residual = { observable = "numerator", bins = [["accepted", 1.0], [{ observable = "denominator", bin = 0 }, -0.37]] }
 ```
 
-Per draw, a component is `c = Σ λᵢ hᵢ / w`, where `hᵢ` is the draw's weighted contribution
-to bin `i` and `w` its sampler weight, so `c` is unweighted like `real` and `imag` and every
-accumulator applies `w` once. The optional `projection` (`real` by default, `abs`, `abs_sq`)
-gives `c`, `|c|` or `c²`: the mean of `afb` estimates F − B, of an `abs` component `∫|c|`,
-and of an `abs_sq` component `∫c²`, a training target rather than an observable. Each
-histogram is phase-projected by its definition, so `imag` is rejected; configure a
-real/imaginary observable pair with identical binning to combine complex values. A draw
-without the histogram contributes zero. Component names must differ from `real`, `imag`
-and `value`.
+For sampler weight `w` and weighted bin contributions `hᵢ`, the component
+returns `c = Σ λᵢ hᵢ / w`. The accumulator applies `w` once. Combinations
+across observables use a compensated dot product to reduce roundoff in
+cancellations. Single-observable combinations retain their original summation
+order and arithmetic. An empty bin contributes zero. A reported invalid fill
+in any selected histogram fails the evaluation, as does a draw that GammaLoop
+flags as NaN or unstable ([invalid native results](gammaloop-observables.md#invalid-native-results)).
 
-`bins` holds `[bin, weight]` pairs with finite weights, each bin selected once. A bin is a
-canonical index or a label. Continuous bins use their order; for `B` bins, `B` is
-underflow and `B + 1` overflow. A discrete bin's index is `bin_id − min_bin_id`, not its
-display position. A label is the one a discrete bin carries in the definition, whether
-configured (`custom`) or inferred (for example `graph_name` or `bin_id`'s `#3`), and must
-name exactly one bin; flows have no label. Observables, labels and indices are checked
-against the state's observables when the run is configured. Tasks keep the components as
-written, so the dashboard shows the labels; evaluator workers bind them to canonical indices
-when they load the state. `reference_gaussian` forbids native observables and so cannot
-use them.
+The optional `projection` acts on the complete combination. The default
+`real` returns `c`, `abs` returns `|c|`, and `abs_sq` returns `c²`.
+For example, the mean of `afb` estimates F − B, while `afb_sq` trains
+on its squared contribution. Each histogram already selects a phase,
+so a component cannot use `imag`. With [`group_mean`](group-mean.md),
+all components must use `real` so the views average linearly.
+Component names must differ from `real`, `imag` and `value`.
+
+Each `[bin, weight]` pair needs a finite weight. A bin label or canonical
+index selects a bin from the component's default `observable`. To select
+another histogram, use `{ observable = "<other>", bin = … }` with exactly
+those fields and a label or index for `bin`. Qualified selectors cannot nest.
+
+* Continuous bins follow their numeric order. For `B` bins, index `B`
+  selects underflow and `B + 1` selects overflow.
+* A discrete bin's canonical index is `bin_id − min_bin_id`. Display order
+  has no effect. Configured or inferred labels such as graph names must
+  identify exactly one bin. Flow bins have no labels.
+* Select each bin at most once per component, including aliases. GammaBoard
+  checks the configuration against the saved definition, retains the labels
+  in the task and binds them to canonical indices at worker startup.
+  `reference_gaussian` cannot use native observables.
+
+Check the event selection, normalization and phase of the contributing
+histograms. For N − aD, the selections must be compatible and `a` must
+convert D to the units of N.
 
 #### `gammaloop` and `vector` tasks
 
@@ -219,6 +244,71 @@ means the complex pair `["real", "imag"]`. Images provide one selector for compo
 and the full vector magnitude; complex phase is offered only for real/imag output.
 Use a task-local evaluator returning `real` and `imag` when a complex view is
 wanted for part of a higher-dimensional output.
+
+#### Integrand slices in momentum space
+
+Raster points are `offset + t·direction` for lines and
+`offset + t·u_vector + s·v_vector` for planes. They need not lie in the unit
+cube: only the number of coordinates and the discrete branch must fit the run's
+domain, which run creation checks. With `momentum_space = true`, GammaLoop reads
+them as spatial loop momenta `(x, y, z)` in GeV, one triple per loop, and its values
+contain no parameterization Jacobian. In a [`group_mean`](group-mean.md), the
+triples of each view follow one another.
+
+```toml
+name = "threshold-slices"
+
+[evaluator]
+kind = "gammaloop"
+state_folder = "states/my_process"
+integrand_name = "default"
+momentum_space = true
+reject_flagged_rows = true
+
+# Observables saved with the state; see "Evaluators and samplers" above.
+[evaluator.observable_components]
+M0 = { observable = "moments", bins = [["M0", 1.0]] }
+M1 = { observable = "moments", bins = [["M1", 1.0]] }
+M2 = { observable = "moments", bins = [["M2", 1.0]] }
+residual = { observable = "moments", bins = [["M0", 1.0], ["M1", -1.0], ["M2", -1.0]] }
+
+# A ray through one loop momentum, from -500 to 500 GeV along z.
+[[task_queue]]
+name = "ray"
+kind = "plot_line"
+display = "components"
+accumulator = { components = ["real", "M0", "M1", "M2", "residual"] }
+[task_queue.geometry]
+offset = [0.0, 35.0, 0.0]
+direction = [0.0, 0.0, 1.0]
+linspace = { start = -500.0, stop = 500.0, count = 1001 }
+
+# The x-z plane of the same momentum. t runs along u_vector, s along v_vector.
+[[task_queue]]
+name = "plane"
+kind = "image"
+accumulator = { components = ["real", "M0", "M1", "M2", "residual"] }
+[task_queue.geometry]
+offset = [0.0, 35.0, 0.0]
+u_vector = [1.0, 0.0, 0.0]
+v_vector = [0.0, 0.0, 1.0]
+u_linspace = { start = -500.0, stop = 500.0, count = 201 }
+v_linspace = { start = -500.0, stop = 500.0, count = 201 }
+```
+
+The example has one loop. Give three coordinates per loop and view otherwise.
+A point that GammaLoop flags as NaN or unstable
+[fails the task](gammaloop-observables.md#invalid-native-results) after its batch
+retries, because named components and `reject_flagged_rows` never replace a value.
+The failure reason identifies the point by `point_sha256`. Shift `offset` or the
+range slightly to avoid a singular point, or use `use_f128 = true`. Replacing
+`reject_flagged_rows` by `zero_flagged_rows = true` instead plots such a point as
+zero, with a worker warning.
+
+Dashboard line and image panels offer a
+[signed log scale](operations.md#signed-log-scale-of-slices) for terms that
+cancel. `gb run task raster` exports the grid with
+[every component](local-cli.md#raster-slices).
 
 ### Checkpoint policy
 

@@ -156,6 +156,14 @@ pub enum TaskAction {
         #[serde(deserialize_with = "deserialize_id")]
         id: i64,
     },
+    /// Values of a `plot_line` or `image` task in grid order.
+    Raster {
+        #[serde(deserialize_with = "deserialize_id")]
+        id: i64,
+        /// Return only the axes, which define every point of a large plane.
+        #[serde(default)]
+        omit_coordinates: bool,
+    },
     Append {
         toml: String,
         #[serde(default)]

@@ -13,6 +13,7 @@ use {
 };
 
 pub(super) fn inspect(params: &GammaLoopParams) -> Result<Arc<Description>, EngineError> {
+    params.validate_outputs().map_err(error)?;
     let mut params = params.clone();
     params.state_folder =
         crate::resources::resolve_resource_path(&params.state_folder).map_err(error)?;
@@ -46,4 +47,4 @@ pub(super) fn host_descriptor(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

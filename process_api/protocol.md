@@ -68,7 +68,8 @@ Additional parameters:
 All roles return `{"ok":true}` without binary data. Evaluators also return the
 required descriptor contract below and can additionally
 return `metadata`, which GammaBoard forwards to sampler initialization. An absent
-metadata field means `{}`. Evaluator components are ordered, unique names; their
+metadata field means `{}`. Evaluators can opt in to [input weights](#input-weights).
+Evaluator components are ordered, unique names; their
 order fixes the component axis in returned value arrays.
 
 Sampler workers may additionally return `"checkpoint_committed": true` to opt in
@@ -131,16 +132,20 @@ loading and explicit paths. Fixed `output` configuration is not supported; the
 accumulator and task select output channels per request.
 
 Each `evaluate` request contains the usual `nr_samples` and coordinate offsets,
-plus `outputs`. When `observable_weights=true`, append `N` f64 outer
-weights after the coordinates. Weights must be finite; zero and signed weights
-are allowed. The SDK exposes them as `request.weights`. Numerical values remain
-unweighted; use the weights exactly once when preparing sparse observables.
-Requests without this flag retain the coordinate-only layout:
+plus `outputs`. A flagged request appends `N` f64 outer weights
+after the coordinates: each point's total weight, the product of its sampler weight
+and later weight factors, copied bit for bit. Weights must be finite; zero and
+signed weights are allowed. By default only observable requests carry them, flagged
+`observable_weights=true`. The SDK exposes them as `request.weights`. Numerical
+values remain unweighted; use the weights exactly once when preparing sparse
+observables. Requests without a flag retain the coordinate-only layout:
 
 ```json
 {"nr_samples":2,"outputs":{"components":["imag","real"],"observables":false,
                              "details":true,"diagnostics":true}}
 ```
+
+Evaluators that need the weights on every request use [input weights](#input-weights).
 
 The response carries one row per input in its binary block, laid out as described
 under [Sample rows](#sample-rows). Omit unrequested channels. There must be exactly
@@ -192,6 +197,27 @@ compatibility.
 Evaluators must implement this descriptor-based contract. Samplers, materializers
 and transforms use their role-specific v10 methods. Python evaluator providers
 implement `descriptor()` and `evaluate(...)`; `eval_batch` and `eval` are not accepted.
+
+### Input weights
+
+An evaluator whose numerical evaluation depends on the weights, for example to
+choose its precision, returns `"input_weights": true` from `initialize`. GammaBoard
+then flags every `evaluate` request, including value-only and empty batches, with
+`input_weights=true` and appends the same weight block. It never also sends
+`observable_weights`, so a request carries at most one weight block. An omitted or
+false capability keeps the default requests unchanged; any other value fails
+initialization. This optional extension does not change the v10 version string.
+Hosts that predate it ignore the capability, so an evaluator that advertises it must
+reject requests without `input_weights=true` instead of assuming unit weights.
+
+The weights are inputs only. Values, details and dense snapshots remain unweighted,
+and sparse observable contributions include their weight exactly once, as above.
+GammaBoard applies each outer weight to values, feedback and snapshots exactly once.
+The [GammaLoop wrapper](examples/rust_gammaloop/README.md) advertises this
+capability. Python SDK evaluators advertise it only when they set `input_weights = True`,
+and Rust SDK evaluators when they set `const INPUT_WEIGHTS: bool = true`. The SDKs then
+expose the weights on every request, as `request.weights` and `batch.weights()`, and
+reject requests without them.
 
 ## Domains and sample arrays
 

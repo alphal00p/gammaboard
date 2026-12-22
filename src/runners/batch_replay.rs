@@ -254,21 +254,11 @@ async fn load(pool: &sqlx::PgPool, options: &ReplayOptions) -> anyhow::Result<Re
     // The same resolution as an evaluator worker starting this task.
     let resolved = resolve_stage_context(&store, run_id, &task, task.sequence_nr, None).await?;
     let mut evaluator_config = resolved.evaluator_config;
-    let mut state_folder = None;
-    if let EvaluatorConfig::Gammaloop { params } = &mut evaluator_config {
-        if let Some(folder) = &options.state_folder {
-            params.state_folder = folder.clone();
-        }
-        state_folder = Some(
-            crate::resources::resolve_resource_path(&params.state_folder)
-                .map_err(|err| anyhow::anyhow!("{err}"))?,
-        );
-    } else if options.state_folder.is_some() {
-        bail!(
-            "--state-folder applies to GammaLoop evaluators; task {task_id} uses a {} evaluator",
-            evaluator_config.kind_str()
-        );
-    }
+    let state_folder = override_state_folder(
+        &mut evaluator_config,
+        options.state_folder.as_ref(),
+        task_id,
+    )?;
     let evaluator_domain = evaluator_config
         .resolve_domain()
         .context("cannot resolve the evaluator domain")?;
@@ -287,6 +277,30 @@ async fn load(pool: &sqlx::PgPool, options: &ReplayOptions) -> anyhow::Result<Re
         batch_transforms: resolved.batch_transforms,
         state_folder,
     })
+}
+
+/// Applies `--state-folder` to the native GammaLoop configuration, also a
+/// group's child, and returns the resolved state folder to report.
+fn override_state_folder(
+    evaluator_config: &mut EvaluatorConfig,
+    folder: Option<&PathBuf>,
+    task_id: i64,
+) -> anyhow::Result<Option<PathBuf>> {
+    if let Some(folder) = folder
+        && !evaluator_config.set_gammaloop_state_folder(folder.clone())
+    {
+        bail!(
+            "--state-folder applies to GammaLoop evaluators; task {task_id} uses a {} evaluator",
+            evaluator_config.kind_str()
+        );
+    }
+    evaluator_config
+        .gammaloop_params()
+        .map(|params| {
+            crate::resources::resolve_resource_path(&params.state_folder)
+                .map_err(|err| anyhow::anyhow!("{err}"))
+        })
+        .transpose()
 }
 
 /// What happened on the evaluation thread.
@@ -542,4 +556,61 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
         .map(|message| (*message).to_owned())
         .or_else(|| payload.downcast_ref::<String>().cloned())
         .unwrap_or_else(|| "unknown panic payload".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(card: &str) -> EvaluatorConfig {
+        toml::from_str(card).unwrap()
+    }
+
+    #[test]
+    fn state_folder_overrides_reach_a_groups_native_gammaloop_child() {
+        let gammaloop = "kind = 'gammaloop'\nstate_folder = '/states/recorded'";
+        let group = "kind = 'group_mean'\nviews = 2\n\
+                     child = { kind = 'gammaloop', state_folder = '/states/recorded' }";
+        let replacement = PathBuf::from("/states/replacement");
+        for card in [gammaloop, group] {
+            let mut evaluator = config(card);
+            assert_eq!(
+                override_state_folder(&mut evaluator, None, 1).unwrap(),
+                Some(PathBuf::from("/states/recorded")),
+                "{card}"
+            );
+            assert_eq!(evaluator, config(card));
+            assert_eq!(
+                override_state_folder(&mut evaluator, Some(&replacement), 1).unwrap(),
+                Some(replacement.clone()),
+                "{card}"
+            );
+            let params = evaluator.gammaloop_params().unwrap();
+            assert_eq!(params.state_folder, replacement);
+            // Only the folder changes.
+            let mut expected = config(card);
+            expected.set_gammaloop_state_folder(replacement.clone());
+            assert_eq!(evaluator, expected);
+            assert_eq!(evaluator.kind_str(), config(card).kind_str());
+        }
+
+        for card in [
+            "kind = 'unit'\ncontinuous_dims = 1",
+            "kind = 'group_mean'\nviews = 2\nchild = { kind = 'unit', continuous_dims = 1 }",
+        ] {
+            let mut evaluator = config(card);
+            assert_eq!(
+                override_state_folder(&mut evaluator, None, 3).unwrap(),
+                None
+            );
+            let error = override_state_folder(&mut evaluator, Some(&replacement), 3)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(&format!("task 3 uses a {} evaluator", evaluator.kind_str())),
+                "{error}"
+            );
+            assert_eq!(evaluator, config(card));
+        }
+    }
 }

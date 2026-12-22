@@ -731,7 +731,7 @@ mod tests {
         use super::*;
         use crate::evaluation::Accumulator;
         use crate::evaluation::evaluator::gammaloop::{
-            CombinationProjection, ObservableComponent, TrainingProjection,
+            BinSelector, CombinationProjection, ObservableComponent, TrainingProjection,
         };
         use crate::evaluation::observables::*;
 
@@ -842,12 +842,12 @@ mod tests {
                             .components
                             .iter()
                             .map(|name| match name.as_str() {
-                                "real" => 100.0,
-                                "imag" => -100.0,
-                                "afb" => afb.value(&sample, weight),
+                                "real" => Ok(100.0),
+                                "imag" => Ok(-100.0),
+                                "afb" => afb.value(&sample, weight).map_err(EngineError::from),
                                 _ => unreachable!("validated request"),
                             })
-                            .collect(),
+                            .collect::<Result<Vec<_>, EngineError>>()?,
                     );
                     if request.observables {
                         output.observable_sample = Some(SampleContribution {
@@ -914,6 +914,17 @@ mod tests {
                 .collect()
         }
 
+        /// Plain statistics of these unweighted values at the [`SIGNED`] draws.
+        fn reference(unweighted: &[f64]) -> crate::evaluation::ScalarAccumulatorState {
+            let mut reference = crate::evaluation::ScalarAccumulatorState::plain();
+            for (&(draw, weight), &value) in SIGNED.iter().zip(unweighted) {
+                reference
+                    .add_sample(value, &Point::new(vec![draw as f64], vec![], weight))
+                    .unwrap();
+            }
+            reference
+        }
+
         #[test]
         fn gammaloop_accumulators_train_on_the_component_beside_the_complex_estimate() {
             let real_mean = gammaloop_state(TrainingProjection::Real, &SIGNED).real_mean();
@@ -929,12 +940,7 @@ mod tests {
                     feedback(&unweighted)
                 );
                 let state = result.accumulator.gammaloop().unwrap();
-                let mut reference = crate::evaluation::ScalarAccumulatorState::plain();
-                for (&(draw, weight), value) in SIGNED.iter().zip(unweighted) {
-                    reference
-                        .add_sample(value, &Point::new(vec![draw as f64], vec![], weight))
-                        .unwrap();
-                }
+                let reference = reference(&unweighted);
                 let training = state.training_statistics().unwrap();
                 assert_eq!(training.count, SIGNED.len() as i64);
                 assert_eq!(training.mean(), reference.mean());
@@ -968,17 +974,60 @@ mod tests {
                     let AccumulatorState::Vector(state) = &result.accumulator else {
                         panic!("vector accumulators carry no observable data")
                     };
-                    let mut reference = crate::evaluation::ScalarAccumulatorState::plain();
-                    for (&(draw, weight), value) in SIGNED.iter().zip(unweighted) {
-                        reference
-                            .add_sample(value, &Point::new(vec![draw as f64], vec![], weight))
-                            .unwrap();
-                    }
                     assert_eq!(
                         state.component(component).unwrap().state.mean(),
-                        reference.mean()
+                        reference(&unweighted).mean()
                     );
                 }
+            }
+        }
+
+        #[test]
+        fn cross_observable_components_train_on_the_complete_combination() {
+            // `b`'s forward bin less half of `a`'s middle bin, which every draw fills
+            // with 1: 3 − ½, `b` absent, `b`'s forward bin unfilled, 5 − ½.
+            const CROSS: [(CombinationProjection, [f64; 5]); 3] = [
+                (CombinationProjection::Real, [2.5, -0.5, -0.5, 4.5, 0.0]),
+                (CombinationProjection::Abs, [2.5, 0.5, 0.5, 4.5, 0.0]),
+                (CombinationProjection::AbsSq, [6.25, 0.25, 0.25, 20.25, 0.0]),
+            ];
+            let vector = AccumulatorConfig::vector(
+                vec!["afb".into()],
+                crate::core::TrainingProjection::component("afb"),
+            );
+            for (projection, unweighted) in CROSS {
+                let mut evaluator = Hemispheres {
+                    afb: ObservableComponent {
+                        observable: "b".into(),
+                        bins: vec![(BinSelector::qualified("a", 1), -0.5), (1.into(), 1.0)],
+                        projection,
+                    },
+                    ..Hemispheres::new(TrainingProjection::Component("afb".into()), projection)
+                };
+                let native =
+                    evaluate(&mut evaluator, &AccumulatorConfig::Gammaloop, &SIGNED).unwrap();
+                let separate = evaluate(&mut evaluator, &vector, &SIGNED).unwrap();
+                for result in [&native, &separate] {
+                    assert_eq!(
+                        result.feedback.as_ref().unwrap().unmasked_values,
+                        feedback(&unweighted)
+                    );
+                }
+                let reference = reference(&unweighted);
+                let training = native
+                    .accumulator
+                    .gammaloop()
+                    .unwrap()
+                    .training_statistics()
+                    .unwrap();
+                assert_eq!(training.mean(), reference.mean());
+                let AccumulatorState::Vector(state) = &separate.accumulator else {
+                    panic!("vector accumulators carry no observable data")
+                };
+                assert_eq!(
+                    state.component("afb").unwrap().state.mean(),
+                    reference.mean()
+                );
             }
         }
 
@@ -1164,6 +1213,51 @@ mod tests {
                         .0
                 };
                 assert_eq!(restored, value);
+            }
+        }
+
+        #[test]
+        fn qualified_components_validate_when_configured_and_average_only_linearly() {
+            let grouped = |projection: &str| {
+                toml::from_str::<crate::EvaluatorConfig>(&format!(
+                    "kind = 'group_mean'\nviews = 2\nchild = {{ kind = 'gammaloop', \
+                     state_folder = '/missing', observable_components = {{ ratio = {{ \
+                     observable = 'b', bins = [[1, 1.0], [{{ observable = 'a', bin = 1 }}, -0.5]], \
+                     projection = '{projection}' }} }} }}"
+                ))
+            };
+            // Views average a linear combination of their observables exactly.
+            grouped("real").unwrap();
+            for projection in ["abs", "abs_sq"] {
+                let error = grouped(projection).unwrap_err();
+                assert!(
+                    error.to_string().contains("whole draw's combination"),
+                    "{error}"
+                );
+            }
+            for (bins, message) in [
+                (
+                    "[[{ observable = ' ', bin = 0 }, 1.0]]",
+                    "needs an observable for bin 0 of ' '",
+                ),
+                ("[[{ observable = 'a', bin = '' }, 1.0]]", "empty bin label"),
+                (
+                    "[[{ observable = 'a', bin = 1 }, 1.0], [{ observable = 'a', bin = 1 }, 2.0]]",
+                    "repeats bin 1 of 'a'",
+                ),
+                (
+                    "[[{ observable = 'a', bin = 1 }, inf]]",
+                    "non-finite weight for bin 1 of 'a'",
+                ),
+            ] {
+                let params = toml::from_str(&format!(
+                    "observable_components = {{ ratio = {{ observable = 'b', bins = {bins} }} }}"
+                ))
+                .unwrap();
+                let error = crate::EvaluatorConfig::Gammaloop { params }
+                    .descriptor_for_domain(Domain::continuous(1))
+                    .unwrap_err();
+                assert!(error.to_string().contains(message), "{error}");
             }
         }
     }

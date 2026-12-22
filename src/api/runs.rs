@@ -2,12 +2,13 @@ use crate::api::{ApiError, toml_template};
 use crate::core::traits::TaskQueueChange;
 use crate::core::{
     AccumulatorConfig, AggregationStore, ControlPlaneStore, EvaluatorConfig, RunTask, RunTaskInput,
-    RunTaskState, RunTaskStore, SamplerQueueTuning, SourceRefSpec,
+    RunTaskSpec, RunTaskState, RunTaskStore, SamplerQueueTuning, SourceRefSpec,
 };
 use crate::core::{IntegrationParams, SamplingConfig};
 use crate::evaluation::evaluator::validation_cache::ValidationResources;
 use crate::preprocess::{IntegrationDefinition, PreparedRun, RunDefinition, prepare_run};
 use crate::provenance::RunProvenance;
+use crate::sampling::sampler_aggregator::RasterGeometry;
 use crate::stores::RunProgress;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1026,6 +1027,26 @@ impl TaskPreflightContext {
         if let Some(effective_evaluator) = effective_evaluator.as_ref() {
             self.validate_evaluator_domain(effective_evaluator)?;
         }
+        // These rasters feed the evaluator directly, so a slice that does not select
+        // a concrete leaf of its domain is already known to fail in the sampler.
+        match &task.task {
+            RunTaskSpec::Image { geometry, .. } => geometry
+                .validate_domain(&self.run_domain)
+                .map_err(|err| err.to_string())
+                .and_then(|()| {
+                    self.run_domain
+                        .validate_point_parts(&geometry.discrete, &geometry.offset)
+                }),
+            RunTaskSpec::PlotLine { geometry, .. } => geometry
+                .validate_domain(&self.run_domain)
+                .map_err(|err| err.to_string())
+                .and_then(|()| {
+                    self.run_domain
+                        .validate_point_parts(&geometry.discrete, &geometry.offset)
+                }),
+            _ => Ok(()),
+        }
+        .map_err(|err| ApiError::BadRequest(format!("task '{task_name}': {err}")))?;
         if let Some(config) = effective_accumulator.as_ref() {
             if task.task.is_controller() {
                 // Controllers own no evaluator or accumulator stage state.
@@ -2092,6 +2113,36 @@ accumulator = { config = "scalar" }
     }
 
     #[test]
+    fn group_mean_run_samples_packed_views_and_rejects_discrete_children() {
+        let raw = r#"
+name = "group-mean"
+
+[evaluator]
+kind = "group_mean"
+views = 2
+child = { kind = "unit", continuous_dims = 2 }
+
+[[task_queue]]
+kind = "sample"
+stop_condition = { max_samples = 8 }
+accumulator = { config = "scalar" }
+sampler = { config = { kind = "naive_monte_carlo" } }
+"#;
+        let processed = prepare_run(parse_run_add_config_toml(raw).unwrap()).unwrap();
+        assert_eq!(processed.domain, Domain::continuous(4));
+        let validation = validate_run(parse_run_add_config_toml(raw).unwrap(), true).unwrap();
+        assert_eq!(validation.runtime_probes, 1);
+
+        let discrete = raw.replace(
+            "continuous_dims = 2",
+            "continuous_dims = 2, discrete_dims = 1",
+        );
+        let error = prepare_run(parse_run_add_config_toml(&discrete).unwrap())
+            .expect_err("discrete views must be rejected");
+        assert!(error.to_string().contains("purely continuous"), "{error}");
+    }
+
+    #[test]
     fn parse_run_add_allows_controller_only_run_without_root_evaluator() {
         let config = parse_run_add_config_toml(
             r#"
@@ -2208,5 +2259,37 @@ discrete_dims = 0
                 .to_string()
                 .contains("unsupported evaluation components")
         );
+    }
+
+    #[test]
+    fn preflight_rejects_slices_outside_the_run_domain_shape() {
+        let preflight = |geometry: &str| {
+            let task = toml::from_str::<RunTaskInput>(&format!(
+                "name = 'slice'\nkind = 'plot_line'\naccumulator = 'scalar'\n[geometry]\n{geometry}"
+            ))
+            .unwrap();
+            TaskPreflightContext::from_existing_tasks(
+                &[],
+                Some(scalar_unit_evaluator()),
+                Domain::rectangular(1, 0),
+            )
+            .unwrap()
+            .validate_batch(&[task])
+        };
+        // Coordinates need not lie in the unit cube.
+        preflight(
+            "offset = [-400.0]\ndirection = [1.0]\nlinspace = { start = -500.0, stop = 500.0, count = 5 }",
+        )
+        .unwrap();
+        for geometry in [
+            "offset = [0.0, 0.0]\ndirection = [1.0, 0.0]\nlinspace = { start = 0.0, stop = 1.0, count = 5 }",
+            "offset = [0.0]\ndirection = [1.0]\ndiscrete = [0]\nlinspace = { start = 0.0, stop = 1.0, count = 5 }",
+        ] {
+            let error = preflight(geometry).unwrap_err();
+            assert!(
+                matches!(error, ApiError::BadRequest(_)) && error.to_string().contains("'slice'"),
+                "{error}"
+            );
+        }
     }
 }

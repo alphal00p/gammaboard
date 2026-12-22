@@ -257,8 +257,13 @@ impl QueueEncoder {
                     .as_ref()
                     .is_none_or(|(old, _)| old != &definitions)
                 {
-                    let bytes = serde_json::to_vec(&definitions)
-                        .map_err(|e| StoreError::store(e.to_string()))?;
+                    // Hashes and later loads need the same bytes for the same
+                    // definitions, whatever the process-wide default policy is.
+                    #[cfg(feature = "gammaloop")]
+                    let bytes = gammaboard_gammaloop::metadata::to_vec_with_defaults(&definitions);
+                    #[cfg(not(feature = "gammaloop"))]
+                    let bytes = serde_json::to_vec(&definitions);
+                    let bytes = bytes.map_err(|e| StoreError::store(e.to_string()))?;
                     let id = format!("{:x}", Sha256::digest(&bytes));
                     self.cached = Some((definitions, Arc::new(SchemaRecord { id, bytes })));
                 }
@@ -416,10 +421,15 @@ mod tests {
     use super::*;
     #[cfg(feature = "symbolica")]
     fn histogram_state_with(weight: f64, bins: usize) -> AccumulatorState {
+        histogram_state_for(&[1], weight, bins)
+    }
+    /// An empty `pdgs` selects every outgoing particle.
+    #[cfg(feature = "symbolica")]
+    fn histogram_state_for(pdgs: &[isize], weight: f64, bins: usize) -> AccumulatorState {
         use crate::evaluation::observables::*;
         use serde_json::json;
         let histogram = json!({"quantity":"x","title":"H E","x_min":0.0,"x_max":1.0,"n_bins":bins,"covariance":{"type":"full"}});
-        let settings = serde_json::from_value(json!({"quantities":{"x":{"type":"particle","pdgs":[1],"quantity":"Px"}},"observables":{"h_002":histogram,"h_010":histogram}})).unwrap();
+        let settings = serde_json::from_value(json!({"quantities":{"x":{"type":"particle","pdgs":pdgs,"quantity":"Px"}},"observables":{"h_002":histogram,"h_010":histogram}})).unwrap();
         let definition = ObservableBundleDefinition::new(&settings).unwrap();
         let mut worker = definition.worker();
         let mut state = crate::GammaLoopAccumulatorState::default();
@@ -623,9 +633,9 @@ mod tests {
         };
         state.histogram_batches[1] = replacement.histogram_batches.pop().unwrap();
         state.validate().unwrap();
-        let before = receiver.to_json().unwrap();
+        let before = semantic_json(&receiver);
         assert!(receiver.merge(bad).is_err());
-        assert_eq!(receiver.to_json().unwrap(), before);
+        assert_eq!(semantic_json(&receiver), before);
     }
 
     #[cfg(feature = "symbolica")]
@@ -682,18 +692,57 @@ mod tests {
 
     #[cfg(feature = "gammaloop")]
     #[test]
-    fn concurrent_metadata_default_display_cannot_corrupt_queue_schemas() {
-        let state = histogram_state();
+    fn concurrent_default_policy_changes_cannot_change_or_corrupt_queue_schemas() {
+        use gammalooprs::utils::serde_utils::ShowDefaultsGuard;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        // `pdgs = []` is a default its type omits but cannot read back as absent.
+        let states = [histogram_state(), histogram_state_for(&[], 2.0, 2)];
+        let definition = |state: &AccumulatorState| {
+            let AccumulatorState::Gammaloop(state) = state else {
+                unreachable!()
+            };
+            state.observable_batch.as_ref().unwrap().definition.clone()
+        };
+        let bytes = |state: &AccumulatorState, show_defaults: bool| {
+            let definitions = [definition(state)];
+            let _defaults = ShowDefaultsGuard::new(show_defaults);
+            serde_json::to_vec(&definitions).unwrap()
+        };
+        let id = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+        let compact = bytes(&states[1], false);
+        assert!(
+            load_schema(&id(&compact), &compact).is_err(),
+            "a schema without its defaults must not load, or this test checks nothing"
+        );
+        let expected = states.each_ref().map(|state| bytes(state, true));
+        let stop = AtomicBool::new(false);
         std::thread::scope(|scope| {
             scope.spawn(|| {
-                for _ in 0..500 {
-                    let _display = gammalooprs::utils::serde_utils::ShowDefaultsGuard::new(true);
+                let mut show_defaults = false;
+                while !stop.load(Ordering::Relaxed) {
+                    let _defaults = ShowDefaultsGuard::new(show_defaults);
+                    show_defaults = !show_defaults;
                     std::thread::yield_now();
                 }
             });
-            for _ in 0..100 {
-                queue_roundtrip(&state);
-            }
+            let encoders = scope.spawn(|| {
+                // Briefly: the policy changes for every test running meanwhile.
+                for _ in 0..20 {
+                    for (state, expected) in states.iter().zip(&expected) {
+                        let encoded = QueueEncoder::default().encode(state).unwrap();
+                        let record = encoded.schema.as_ref().unwrap();
+                        assert_eq!(&record.bytes, expected);
+                        assert_eq!(record.id, id(expected));
+                        assert_eq!(definition(&unpack_queue(&encoded)), definition(state));
+                    }
+                    // `semantic_json` reads definitions back from compact JSON,
+                    // which other tests' policy changes make fail for `pdgs = []`.
+                    queue_roundtrip(&states[0]);
+                }
+            });
+            let result = encoders.join();
+            stop.store(true, Ordering::Relaxed);
+            result.unwrap();
         });
     }
 

@@ -32,7 +32,7 @@ def load_json(value):
     return json.loads(Path(value[1:]).read_text() if value.startswith("@") else value)
 
 
-def inputs(points):
+def inputs(points, input_weights=False):
     discrete = []
     continuous = []
     do = [0]
@@ -45,11 +45,18 @@ def inputs(points):
     binary = struct.pack(
         "<" + "q" * len(discrete) + "d" * len(continuous), *discrete, *continuous
     )
-    return {
+    params = {
         "nr_samples": len(points),
         "xs_discrete_offsets": do,
         "xs_continuous_offsets": co,
-    }, binary
+    }
+    if input_weights:
+        # Negotiated evaluators receive every point's outer weight after its coordinates.
+        params["input_weights"] = True
+        binary += struct.pack(
+            f"<{len(points)}d", *(float(p.get("weight", 1.0)) for p in points)
+        )
+    return params, binary
 
 
 def comparable(value):
@@ -140,13 +147,16 @@ class EvaluatorWorker(RpcWorker):
                 )
             self.descriptor = EvaluatorDescriptor(**self.initialized["descriptor"])
             self.decoder = EvaluationDecoder(self.descriptor.observable_schema)
+            self.input_weights = self.initialized.get("input_weights", False)
+            if type(self.input_weights) is not bool:
+                raise CheckError("input_weights capability must be a boolean")
         except BaseException:
             self.close()
             raise
 
     def evaluate(self, points, request):
         request.validate(self.descriptor)
-        params, binary = inputs(points)
+        params, binary = inputs(points, self.input_weights)
         response, output = self.call(
             "evaluate",
             params | {"outputs": outputs(request)},
@@ -224,7 +234,7 @@ def check(options):
                     reason="no reference file; physics normalization is not certified",
                 )
             )
-        base, binary = inputs(options.points)
+        base, binary = inputs(options.points, worker.input_weights)
         base |= {"outputs": outputs(request)}
         bad = [
             (
@@ -240,6 +250,14 @@ def check(options):
                 binary,
             ),
         ]
+        if worker.input_weights:
+            # Advertising evaluators must not fall back to unit weights for older hosts.
+            unflagged = {k: v for k, v in base.items() if k != "input_weights"}
+            nan_weight = binary[:-8] + struct.pack("<d", float("nan"))
+            bad += [
+                ("missing input weights", unflagged, inputs(options.points)[1]),
+                ("non-finite input weight", base, nan_weight),
+            ]
         for channel in ("observables", "details", "diagnostics"):
             if not getattr(descriptor, channel):
                 bad.append(
@@ -275,7 +293,7 @@ def check(options):
             ):
                 points = copy.deepcopy(options.points)
                 points[index][coordinate][0] = value
-                params, blob = inputs(points)
+                params, blob = inputs(points, worker.input_weights)
                 bad.append((f"invalid {coordinate} {value}", base | params, blob))
         for name, params, blob in bad:
             try:
@@ -319,7 +337,8 @@ def main(argv=None):
         "--points",
         type=Path,
         required=True,
-        help="JSON array of {discrete:[],continuous:[]} physical points",
+        help="JSON array of {discrete:[],continuous:[]} physical points; an optional "
+        "finite weight (default 1) is sent to evaluators advertising input_weights",
     )
     parser.add_argument(
         "--reference", type=Path, help="expected per-sample selected-output records"
@@ -350,9 +369,11 @@ def main(argv=None):
             raise ValueError("provide at least one physical point")
         for p in args.points:
             if (
-                set(p) != {"discrete", "continuous"}
+                set(p) - {"weight"} != {"discrete", "continuous"}
                 or any(type(d) is not int or d < 0 for d in p["discrete"])
                 or any(not math.isfinite(x) for x in p["continuous"])
+                or type(p.get("weight", 1.0)) not in (int, float)
+                or not math.isfinite(p.get("weight", 1.0))
             ):
                 raise ValueError("invalid fixture point")
         if any(not math.isfinite(v) or v < 0 for v in (args.rtol, args.atol)) or any(

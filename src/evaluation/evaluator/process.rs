@@ -83,32 +83,13 @@ impl Evaluator for ProcessEvaluator {
         request
             .validate(&self.worker.descriptor)
             .map_err(EngineError::invalid_input)?;
-        let weights = if request.observables {
-            Weights::Observable
-        } else {
-            Weights::Unit
-        };
-        // The encoder walks the rows several times; multiply the weight
-        // factors once, and only when the weights are sent.
-        let totals: Vec<f64> = if request.observables {
-            batch
-                .points()
-                .iter()
-                .map(|point| point.total_weight())
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let rows = batch.points().iter().enumerate().map(|(index, point)| Row {
-            discrete: &point.discrete,
-            continuous: &point.continuous,
-            weight: totals.get(index).copied().unwrap_or(1.0),
-        });
-        let (layout, inputs) = self.worker.codec.encode_rows(rows, weights);
+        let flag = self.worker.weights.request_flag(request);
+        let (layout, inputs) = encode_inputs(&self.worker.codec, batch, flag.is_some())?;
         let params = EvaluateParams {
             nr_samples: batch.len(),
             outputs: request,
-            observable_weights: request.observables,
+            observable_weights: flag == Some(OBSERVABLE_WEIGHTS),
+            input_weights: flag == Some(INPUT_WEIGHTS),
             layout,
         };
         let (response, binary) = self
@@ -131,8 +112,94 @@ struct EvaluateParams<'a> {
     outputs: &'a crate::EvaluationRequest,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     observable_weights: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    input_weights: bool,
     #[serde(flatten)]
     layout: Layout,
+}
+
+/// Initialization capability, and request flag, of evaluators needing every outer weight.
+const INPUT_WEIGHTS: &str = "input_weights";
+/// Request flag of the default transport, which weights only observable requests.
+const OBSERVABLE_WEIGHTS: &str = "observable_weights";
+
+/// Which `evaluate` requests append the points' outer weights after the coordinates.
+///
+/// The weights are inputs, for example to select a numerical precision. The worker
+/// returns unweighted values and snapshots, and weights sparse observable contributions
+/// once; the host applies the weights to everything else exactly once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WeightTransport {
+    /// Protocol default: observable requests only, flagged `observable_weights`.
+    ObservableRequests,
+    /// Negotiated `input_weights` capability: every request, flagged `input_weights`.
+    EveryRequest,
+}
+
+impl WeightTransport {
+    /// Read the optional capability; absent or `false` keeps the legacy requests.
+    fn negotiate(initialized: &Value) -> Result<Self, EngineError> {
+        match initialized.get(INPUT_WEIGHTS) {
+            None | Some(Value::Bool(false)) => Ok(Self::ObservableRequests),
+            Some(Value::Bool(true)) => Ok(Self::EveryRequest),
+            Some(other) => Err(EngineError::build(format!(
+                "evaluator capability '{INPUT_WEIGHTS}' must be a boolean, got {other}"
+            ))),
+        }
+    }
+
+    /// The flag announcing this request's weight block; at most one flag is ever sent.
+    fn request_flag(self, request: &crate::EvaluationRequest) -> Option<&'static str> {
+        match self {
+            Self::EveryRequest => Some(INPUT_WEIGHTS),
+            Self::ObservableRequests => request.observables.then_some(OBSERVABLE_WEIGHTS),
+        }
+    }
+}
+
+/// The coordinate layout and binary block of `batch`; when `weighted`, each
+/// point's total weight follows the coordinates bit for bit.
+///
+/// # Errors
+///
+/// Rejects a non-finite total weight before anything is sent. Zero and signed
+/// weights are valid.
+fn encode_inputs(
+    codec: &BatchCodec,
+    batch: &Batch,
+    weighted: bool,
+) -> Result<(Layout, Vec<u8>), EngineError> {
+    // The encoder walks the rows several times; multiply the weight
+    // factors once, and only when the weights are sent.
+    let totals = if weighted {
+        batch
+            .points()
+            .iter()
+            .map(|point| {
+                let weight = point.total_weight();
+                if weight.is_finite() {
+                    Ok(weight)
+                } else {
+                    Err(EngineError::eval(format!(
+                        "cannot send non-finite outer weight {weight} to a process evaluator"
+                    )))
+                }
+            })
+            .collect::<Result<Vec<f64>, _>>()?
+    } else {
+        Vec::new()
+    };
+    let rows = batch.points().iter().enumerate().map(|(index, point)| Row {
+        discrete: &point.discrete,
+        continuous: &point.continuous,
+        weight: totals.get(index).copied().unwrap_or(1.0),
+    });
+    let weights = if weighted {
+        Weights::Observable
+    } else {
+        Weights::Unit
+    };
+    Ok(codec.encode_rows(rows, weights))
 }
 
 struct ProcessRuntimeWorker {
@@ -141,6 +208,7 @@ struct ProcessRuntimeWorker {
     metadata: Value,
     descriptor: crate::EvaluatorDescriptor,
     decoder: crate::evaluation::wire::Decoder,
+    weights: WeightTransport,
 }
 
 impl ProcessRuntimeWorker {
@@ -193,6 +261,7 @@ impl ProcessRuntimeWorker {
         let decoder =
             crate::evaluation::wire::Decoder::with_schema(descriptor.observable_schema.clone());
         client::expect_ack(&response).map_err(EngineError::build)?;
+        let weights = WeightTransport::negotiate(&response)?;
         let metadata = response
             .get("metadata")
             .cloned()
@@ -203,14 +272,220 @@ impl ProcessRuntimeWorker {
             metadata,
             descriptor,
             decoder,
+            weights,
         })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::ProcessEvaluatorParams;
+    use super::{ProcessEvaluator, ProcessEvaluatorParams, WeightTransport, encode_inputs};
+    use crate::evaluation::{Evaluator, EvaluatorBatch};
+    use crate::{
+        AccumulatorConfig, AccumulatorState, Batch, EngineError, EvalBatchOptions,
+        EvaluationRequest, Point, ProcessConfig,
+    };
+    use gammaboard_process::BatchCodec;
     use serde_json::json;
+    use std::env;
+
+    /// Binary64 edge cases, and a total weight formed by two factors (2.5 · 3).
+    fn weighted_batch() -> Batch {
+        let mut transformed = Point::new(vec![0.875], vec![], 2.5);
+        transformed.add_weight_factor("transform_jacobian", 3.0);
+        Batch::new(vec![
+            Point::new(vec![0.125], vec![], 0.1 + 0.2),
+            Point::new(vec![0.25], vec![], -0.0),
+            Point::new(vec![0.375], vec![], f64::from_bits(1)),
+            Point::new(vec![0.5], vec![], -1.25e-3),
+            Point::new(vec![0.625], vec![], 0.0),
+            transformed,
+        ])
+    }
+
+    fn overflowing_point() -> Point {
+        let mut point = Point::new(vec![0.5], vec![], f64::MAX);
+        point.add_weight_factor("transform_jacobian", 2.0);
+        point
+    }
+
+    /// The independent wire peer in `tests/fixtures/weight_probe_evaluator.py`.
+    fn probe(mode: &str) -> Result<ProcessEvaluator, EngineError> {
+        let python = env::var("GAMMABOARD_TEST_PYTHON").unwrap_or_else(|_| "python3".into());
+        ProcessEvaluator::from_params(ProcessEvaluatorParams {
+            process: ProcessConfig {
+                command: vec![
+                    python,
+                    "-u".into(),
+                    concat!(
+                        env!("CARGO_MANIFEST_DIR"),
+                        "/tests/fixtures/weight_probe_evaluator.py"
+                    )
+                    .into(),
+                    mode.into(),
+                ],
+                cwd: None,
+                args: json!({}),
+                shutdown_grace_seconds: 30,
+            },
+            domain: None,
+            descriptor: None,
+        })
+    }
+
+    #[test]
+    fn input_weight_capability_is_optional_and_strictly_boolean() {
+        for (initialized, expected) in [
+            (
+                json!({"ok": true}),
+                Some(WeightTransport::ObservableRequests),
+            ),
+            (
+                json!({"ok": true, "input_weights": false}),
+                Some(WeightTransport::ObservableRequests),
+            ),
+            (
+                json!({"ok": true, "input_weights": true}),
+                Some(WeightTransport::EveryRequest),
+            ),
+            (json!({"ok": true, "input_weights": "true"}), None),
+            (json!({"ok": true, "input_weights": 1}), None),
+            (json!({"ok": true, "input_weights": null}), None),
+        ] {
+            assert_eq!(
+                WeightTransport::negotiate(&initialized).ok(),
+                expected,
+                "{initialized}"
+            );
+        }
+    }
+
+    #[test]
+    fn one_flag_announces_weights_and_legacy_value_requests_carry_none() {
+        let values = EvaluationRequest::values(["value"]);
+        let observables = EvaluationRequest {
+            observables: true,
+            ..values.clone()
+        };
+        // Legacy evaluators keep the exact v10 requests.
+        assert_eq!(
+            WeightTransport::ObservableRequests.request_flag(&values),
+            None
+        );
+        assert_eq!(
+            WeightTransport::ObservableRequests.request_flag(&observables),
+            Some("observable_weights")
+        );
+        // The negotiated block replaces, never duplicates, the observable weights.
+        for request in [&values, &observables] {
+            assert_eq!(
+                WeightTransport::EveryRequest.request_flag(request),
+                Some("input_weights")
+            );
+        }
+    }
+
+    #[test]
+    fn appended_weights_follow_the_coordinates_bit_for_bit() {
+        let batch = weighted_batch();
+        let codec = BatchCodec::new(crate::Domain::continuous(1)).unwrap();
+        let (_, coordinates) = encode_inputs(&codec, &batch, false).unwrap();
+        let (_, inputs) = encode_inputs(&codec, &batch, true).unwrap();
+        let (head, weights) = inputs.split_at(coordinates.len());
+        assert_eq!(head, coordinates);
+        let expected: Vec<u8> = batch
+            .points()
+            .iter()
+            .flat_map(|point| point.total_weight().to_le_bytes())
+            .collect();
+        assert_eq!(weights, expected);
+        assert_eq!(&weights[..8], &0x3fd3_3333_3333_3334_u64.to_le_bytes());
+        assert_eq!(&weights[8..16], &[0, 0, 0, 0, 0, 0, 0, 0x80], "signed zero");
+        assert_eq!(&weights[16..24], &1_u64.to_le_bytes(), "subnormal");
+        assert_eq!(&weights[40..], &7.5_f64.to_le_bytes(), "total weight");
+        for point in [overflowing_point(), Point::new(vec![0.5], vec![], f64::NAN)] {
+            let batch = Batch::new(vec![point]);
+            assert!(encode_inputs(&codec, &batch, true).is_err());
+            // Unweighted requests never read the weights.
+            assert!(encode_inputs(&codec, &batch, false).is_ok());
+        }
+    }
+
+    #[test]
+    fn negotiated_input_weights_reach_value_requests_and_are_applied_once() {
+        let mut evaluator = probe("input_weights").expect("probe evaluator");
+        let batch = weighted_batch();
+        // The probe returns the received weight beside its unweighted value.
+        let rows = evaluator
+            .eval_values(&batch, &["weight".into(), "value".into()])
+            .expect("value request");
+        assert_eq!(rows.len(), 2 * batch.len());
+        for (row, point) in rows.as_chunks::<2>().0.iter().zip(batch.points()) {
+            assert_eq!(row[0].to_bits(), point.total_weight().to_bits());
+            assert_eq!(row[1], point.continuous[0]);
+        }
+        let result = evaluator
+            .eval_batch(
+                &batch,
+                &AccumulatorConfig::FullVector {
+                    components: vec!["value".into()],
+                },
+                EvalBatchOptions::default(),
+            )
+            .expect("host reduction");
+        let AccumulatorState::FullVector(state) = result.accumulator else {
+            panic!("full vector result");
+        };
+        let weighted_once: Vec<f64> = batch
+            .points()
+            .iter()
+            .map(|point| point.continuous[0] * point.total_weight())
+            .collect();
+        assert_eq!(state.values_row_major, weighted_once);
+        assert!(
+            evaluator
+                .eval_values(&Batch::new(vec![]), &["weight".into()])
+                .expect("empty batch")
+                .is_empty()
+        );
+        // A non-finite total weight is rejected before any frame is written.
+        assert!(
+            evaluator
+                .eval_values(&Batch::new(vec![overflowing_point()]), &["value".into()])
+                .is_err()
+        );
+        assert_eq!(
+            evaluator
+                .eval_values(&batch, &["weight".into(), "value".into()])
+                .expect("request after a rejected batch"),
+            rows
+        );
+    }
+
+    #[test]
+    fn legacy_evaluators_keep_coordinate_only_value_requests() {
+        // The probe rejects any weight flag or block in an unflagged value request.
+        let mut evaluator = probe("legacy").expect("probe evaluator");
+        let batch = weighted_batch();
+        assert_eq!(
+            evaluator
+                .eval_values(&batch, &["value".into()])
+                .expect("legacy value request"),
+            batch
+                .points()
+                .iter()
+                .map(|point| point.continuous[0])
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn malformed_input_weight_capability_fails_initialization() {
+        let Err(error) = probe("malformed") else {
+            panic!("a non-boolean capability must not initialize");
+        };
+        assert!(error.to_string().contains("input_weights"), "{error}");
+    }
 
     #[test]
     fn process_evaluator_deserializes_command_and_args() {

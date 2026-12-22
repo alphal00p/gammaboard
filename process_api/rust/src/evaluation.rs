@@ -302,10 +302,21 @@ impl SampleDiagnostics {
 
     /// One sample, nonnegative counters, finite nonnegative timings.
     pub fn validate(&self) -> Result<()> {
+        self.validate_evaluations(1)
+    }
+
+    /// [`Self::validate`] for one sample formed from `evaluations` evaluations,
+    /// which `count_total` must count exactly, such as averaged correlated views.
+    pub fn validate_evaluations(&self, evaluations: usize) -> Result<()> {
         let (counts, times, optional) = self.fields();
         ensure!(
-            self.count_total == 1,
-            "diagnostics must describe one sample"
+            usize::try_from(self.count_total).ok() == Some(evaluations),
+            "{}",
+            if evaluations == 1 {
+                "diagnostics must describe one sample".to_owned()
+            } else {
+                format!("diagnostics must describe one sample of {evaluations} evaluations")
+            }
         );
         ensure!(
             counts.iter().all(|count| *count >= 0),

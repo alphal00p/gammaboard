@@ -101,6 +101,77 @@
   [Slurm guide](ops/slurm/README.md#debian-13-trixie-image).
 - The unit evaluator gains `observables.weight_scale` and
   `emulate_fast_math_library` for reproducing subnormal-weight failures.
+- GammaLoop draws are prepared with `EvaluationResult::prepare_observable_sample`
+  (GammaLoop `91c6ffaca5b9` or later). A state prepared with smooth reference
+  subtraction fills its moments observable from its smooth bins in a single
+  pass, never also from the events, and Quad or Arb draws are summed at their
+  own precision. Components such as `sigma_T = 5·M2 − M0` work in sample,
+  raster and grouped tasks. A nonfinite smooth bin always fails its row. See
+  [smooth-reference moments](docs/gammaloop-observables.md#smooth-reference-moments).
+  GammaBoard now pins GammaLoop/FeynKit to `0871704c06`, which saves state
+  format 28: regenerate native states.
+
+- The [grouped evaluator](docs/group-mean.md) treats several correlated views as
+  one independent draw for feedback, estimates, bin moments, stops and retries.
+  A view that reports a numerical failure causes the batch to fail.
+- GammaLoop components can combine bins from several observables on the same
+  draw. A bin selector can name its observable explicitly. See the
+  [component examples](docs/config.md).
+- A GammaLoop draw flagged as NaN (a nonfinite value replaced by zero) or with
+  a failed final stability level now fails requests for named observable
+  components before its events are used, including scalar, vector and grouped
+  tasks. Values-only and histogram requests still keep it and log its row and a
+  SHA-256 of the evaluated point, at most 8 rows per call. Component rejections,
+  nonfinite-value errors and other evaluation errors of a row carry the same
+  locator. `gammaboard_gammaloop::GammaLoopEvaluator::set_warning_sink` also writes
+  these warnings to a caller's stream. The process wrapper uses stderr. See
+  [invalid native results](docs/gammaloop-observables.md#invalid-native-results).
+- The opt-in GammaLoop evaluator setting `reject_flagged_rows = true` also fails
+  values-only and histogram requests at such a draw, in the native evaluator and
+  the process wrapper, with the same row locator. The default and stored default
+  configurations and metadata are unchanged. Rust callers using exhaustive
+  `GammaLoopParams` literals should supply `reject_flagged_rows: false` to
+  preserve the previous behaviour. A retry evaluates the same draw again
+  and normally fails at the same row.
+- The opt-in GammaLoop evaluator setting `zero_flagged_rows = true` instead
+  replaces such a draw by zero in every request, including named observable
+  components, so long runs no longer fail on a rare flagged draw after their
+  batch retries. Every requested component and the integrand details are zero,
+  and histograms count an empty draw, never the flagged draw's events or smooth
+  bins. The draw still counts in `count_nan_or_unstable`, and the worker logs a
+  `zeroed a GammaLoop result flagged as NaN or unstable` warning with the same
+  row locator. Nonfinite values and smooth bins still fail, and `group_mean`
+  still rejects such a view. It cannot be combined with `reject_flagged_rows`.
+  The native evaluator and the process wrapper share it, and run metadata
+  records it only when set. Exhaustive `GammaLoopParams` literals should supply
+  `zero_flagged_rows: false`. See
+  [invalid native results](docs/gammaloop-observables.md#invalid-native-results).
+- `gb run task raster` exports `plot_line` and `image` results as JSON on their
+  parameter grid, with point coordinates and one array per component. See
+  [raster slices](docs/local-cli.md#raster-slices).
+- Slice plots offer a [signed log scale](docs/operations.md#signed-log-scale-of-slices)
+  with an automatic or explicit linear threshold, so cancelling terms and their
+  remainder are visible together. Line components have distinct colours, missing
+  line values leave a gap instead of reaching zero, and image pixels keep binary64
+  values, which previously overflowed or vanished outside the binary32 range.
+- Run creation rejects `plot_line` and `image` geometries that do not fit the run's
+  domain. Coordinates may lie outside the unit cube, as needed for
+  [momentum-space slices](docs/config.md#integrand-slices-in-momentum-space).
+- Process evaluators can request the total point weight on every call through
+  [`input_weights`](process_api/protocol.md). The GammaLoop wrapper requires a
+  host that supports this capability. Upgrade the host before using the new
+  wrapper. The Python and Rust SDKs opt in per evaluator.
+- Workers can recover their intended assignment across a short database
+  outage. A replacement, pause or unassignment during recovery takes effect
+  before work resumes. PostgreSQL checks sampler ownership and checkpoint
+  generation on durable writes. Repeated run starts avoid locking the fleet.
+- Slurm shutdown can confirm an acknowledged stop after the last HTTP response
+  is lost by checking the matching final receipt and owned jobs.
+- When a batch fails quickly, another active evaluator gets first chance at
+  the retry. This limits repeated failures on a single worker.
+- Workers check binary64 arithmetic before registering. A failing worker
+  exits with the operation and the expected and observed bits. See the
+  [arithmetic preflight](docs/operations.md#arithmetic-preflight) for limits.
 - Performance telemetry is stored as additive series. Each report is one statement
   that adds the change since the worker's previous report to 2-second bins covering
   the task's last five minutes, to all-time bins (at most 600 per role, coarsened by

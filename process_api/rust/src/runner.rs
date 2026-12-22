@@ -169,6 +169,9 @@ struct EvaluateParams {
     outputs: EvaluationRequest,
     #[serde(default)]
     observable_weights: bool,
+    /// Sent on every request to evaluators advertising [`Evaluator::INPUT_WEIGHTS`].
+    #[serde(default)]
+    input_weights: bool,
     #[serde(flatten)]
     layout: Layout,
 }
@@ -184,12 +187,16 @@ impl<E: Evaluator> Handler for EvaluatorHandler<E> {
                 init.domain.is_none_or(|domain| domain == descriptor.domain),
                 "configured domain does not match evaluator descriptor"
             );
-            let result = json!({
+            let mut result = json!({
                 "ok": true,
                 "metadata": evaluator.metadata(),
                 "evaluation_protocol": EVALUATION_PROTOCOL,
                 "descriptor": descriptor,
             });
+            if E::INPUT_WEIGHTS {
+                // Advertised only on explicit opt-in.
+                result["input_weights"] = json!(true);
+            }
             let codec = BatchCodec::new(descriptor.domain.clone())?;
             self.state = Some((evaluator, descriptor, codec, EvaluationEncoder::default()));
             return plain(result);
@@ -201,11 +208,22 @@ impl<E: Evaluator> Handler for EvaluatorHandler<E> {
                 let params = EvaluateParams::deserialize(params)?;
                 let request = params.outputs;
                 request.validate(descriptor)?;
+                // A request carries at most one block of outer weights: on every
+                // request for an opted-in evaluator, else only for observables.
                 ensure!(
-                    request.observables || !params.observable_weights,
+                    E::INPUT_WEIGHTS || !params.input_weights,
+                    "unexpected input weights"
+                );
+                ensure!(
+                    !E::INPUT_WEIGHTS || params.input_weights,
+                    "missing input weights: this evaluator needs a GammaBoard host \
+                     that sends every point's outer weight"
+                );
+                ensure!(
+                    !params.observable_weights || (request.observables && !E::INPUT_WEIGHTS),
                     "unexpected observable weights"
                 );
-                let weights = if params.observable_weights {
+                let weights = if params.observable_weights || params.input_weights {
                     Weights::Observable
                 } else {
                     Weights::Unit

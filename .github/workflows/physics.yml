@@ -102,6 +102,27 @@ jobs:
           export GAMMABOARD_TEST_GAMMALOOP_ARGS="$PHYSICS/gammaloop-args.json"
           cargo test --locked --features gammaloop --test rust_gammaloop_process -- --ignored 2>&1 \
             | tee "$PHYSICS/logs/rust_gammaloop_process.log"
+      - name: Reject a marked row in both native and process evaluation
+        run: |
+          # Generate a rotated state, then pick up its stable and unstable rows from diagnostics.
+          assets="$PHYSICS/strict-inputs"
+          mkdir -p "$assets/tools/prepare-gammaloop"
+          cp tools/prepare-gammaloop/gg-hhh-gl15.dot "$assets/tools/prepare-gammaloop/"
+          sed 's/^rotation_axis = \[\]$/rotation_axis = [{ type = "euler_angles", alpha = 0.1, beta = 0.2, gamma = 0.3 }]/' \
+            tools/prepare-gammaloop/generation.toml > "$assets/strict.toml"
+          grep -q '^rotation_axis = \[{ type = "euler_angles"' "$assets/strict.toml"
+          target/debug/examples/prepare_gammaloop --cwd "$assets" \
+            --card strict.toml --command "run generate" --output "$PHYSICS/strict"
+          export GAMMABOARD_TEST_GAMMALOOP_STRICT_ARGS="$PHYSICS/strict-args.json"
+          jq --arg state "$PHYSICS/strict" '
+            .state_folder = $state |
+            .runtime_overrides.stability.levels = [{
+              precision: "Double", required_precision_for_re: 1e-12,
+              required_precision_for_im: 1e-12, escalate_for_large_weight_threshold: -1
+            }]' process_api/examples/rust_gammaloop/args.json > "$GAMMABOARD_TEST_GAMMALOOP_STRICT_ARGS"
+          export GAMMABOARD_TEST_GAMMALOOP_PROCESS="$PWD/target/debug/gammaloop_process"
+          cargo test --locked --features gammaloop --test rust_gammaloop_strict -- --ignored 2>&1 \
+            | tee "$PHYSICS/logs/rust_gammaloop_strict.log"
       - name: Full-stack physics adapters
         # GammaLoop reference training/inference and the Symbolica Havana PDF run.
         run: |

@@ -24,6 +24,12 @@ class Evaluator(ABC):
     domain is None during discovery.
     """
 
+    #: Opt in to the ``input_weights`` capability when numerical evaluation depends on
+    #: the weights, for example to choose a precision. Every request, including
+    #: value-only and empty ones, then carries each point's exact outer weight as
+    #: ``request.weights``; requests without it are rejected. Values stay unweighted.
+    input_weights: bool = False
+
     def metadata(self) -> Any:
         """Return JSON-safe evaluator metadata passed to sampler initialization."""
         return {}

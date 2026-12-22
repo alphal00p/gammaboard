@@ -1,9 +1,12 @@
 use super::*;
-use feynkit_observables::ObservableBundleDefinition;
+use feynkit_observables::{
+    BinContribution, HistogramSample, HistogramStatisticsSnapshot, ObservableBundleDefinition,
+    ObservableSample,
+};
 use gammaloop_api::state_metadata::*;
 use gammalooprs::integrands::process::sampling::SamplingCatalogueInputs;
 use std::{fs, path::Path};
-fn fixture_metadata() -> StateMetadata {
+pub(crate) fn fixture_metadata() -> StateMetadata {
     let groups = (0..2)
         .map(|index| GroupMetadata {
             original_id: OriginalGroupIndex(index),
@@ -89,7 +92,7 @@ fn fixture_metadata() -> StateMetadata {
     }
 }
 
-fn save(root: &Path, metadata: StateMetadata) {
+pub(crate) fn save(root: &Path, metadata: StateMetadata) {
     fs::write(
         root.join("state_manifest.toml"),
         format!("version={}", metadata.state_format_version),
@@ -195,6 +198,83 @@ fn discovery_uses_no_integrand_and_preserves_reordered_indices() {
     assert!(first.descriptor(&params).unwrap().observables);
     assert_eq!(first.metadata(&params)["state_folder"], json!(root.path()));
     assert!(!root.path().join("symbolica_state.bin").exists());
+}
+
+#[test]
+fn flagged_row_rejection_appears_in_metadata_only_when_set() {
+    let root = tempfile::tempdir().unwrap();
+    save(root.path(), fixture_metadata());
+    let params = GammaLoopParams {
+        state_folder: root.path().into(),
+        ..Default::default()
+    };
+    let strict = GammaLoopParams {
+        reject_flagged_rows: true,
+        ..params.clone()
+    };
+    let description = inspect(&params).unwrap();
+    let mut metadata = description.metadata(&params);
+    assert!(metadata.get("reject_flagged_rows").is_none());
+    let strict_description = inspect(&strict).unwrap();
+    assert_eq!(
+        strict_description.descriptor(&strict).unwrap(),
+        description.descriptor(&params).unwrap()
+    );
+    metadata["reject_flagged_rows"] = json!(true);
+    assert_eq!(strict_description.metadata(&strict), metadata);
+}
+
+#[test]
+fn flagged_row_zeroing_appears_in_metadata_only_when_set_and_excludes_rejection() {
+    let root = tempfile::tempdir().unwrap();
+    save(root.path(), fixture_metadata());
+    let params = GammaLoopParams {
+        state_folder: root.path().into(),
+        ..Default::default()
+    };
+    let zeroing = GammaLoopParams {
+        zero_flagged_rows: true,
+        ..params.clone()
+    };
+    let description = inspect(&params).unwrap();
+    let mut metadata = description.metadata(&params);
+    assert!(metadata.get("zero_flagged_rows").is_none());
+    let zeroing_description = inspect(&zeroing).unwrap();
+    assert_eq!(
+        zeroing_description.descriptor(&zeroing).unwrap(),
+        description.descriptor(&params).unwrap()
+    );
+    assert!(zeroing_description.observable_components(&zeroing).is_ok());
+    metadata["zero_flagged_rows"] = json!(true);
+    assert_eq!(zeroing_description.metadata(&zeroing), metadata);
+    assert!(
+        zeroing_description
+            .metadata(&zeroing)
+            .get("reject_flagged_rows")
+            .is_none()
+    );
+
+    let both = GammaLoopParams {
+        reject_flagged_rows: true,
+        ..zeroing
+    };
+    let both_config = crate::EvaluatorConfig::Gammaloop {
+        params: both.clone(),
+    };
+    for error in [
+        description
+            .observable_components(&both)
+            .unwrap_err()
+            .to_string(),
+        inspect(&both).unwrap_err().to_string(),
+        both_config.resolve_metadata().unwrap_err().to_string(),
+        both_config.resolve_domain().unwrap_err().to_string(),
+    ] {
+        assert!(
+            error.contains("reject_flagged_rows and zero_flagged_rows are mutually exclusive"),
+            "{error}"
+        );
+    }
 }
 
 #[test]
@@ -324,12 +404,15 @@ fn observable_components_bind_against_the_saved_definition() {
     use gammaboard_gammaloop::config::{
         BinSelector, CombinationProjection, ObservableComponent, TrainingProjection,
     };
-    // The two-bin CosTheta replacement for the removed `afb` quantity.
+    // The two-bin CosTheta replacement for the removed `afb` quantity, beside a
+    // one-bin total `b_all` that precedes it in the definition.
     let settings = json!({
         "quantities":{"b_cos":{"type":"particle","pdgs":[5],"computation":"scalar",
             "quantity":"CosTheta","beam_pdg":11}},
         "observables":{"b_hemispheres":{"quantity":"b_cos","phase":"real","x_min":-1.0,
-            "x_max":1.0,"n_bins":2,"include_upper_edge":true,"covariance":{"type":"full"}}}
+            "x_max":1.0,"n_bins":2,"include_upper_edge":true,"covariance":{"type":"full"}},
+            "b_all":{"quantity":"b_cos","phase":"real","x_min":-1.0,"x_max":1.0,"n_bins":1,
+            "include_upper_edge":true}}
     });
     let definition =
         ObservableBundleDefinition::new(&serde_json::from_value(settings.clone()).unwrap())
@@ -368,10 +451,14 @@ fn observable_components_bind_against_the_saved_definition() {
             }),
             ..Default::default()
         };
-        descriptor(&*inspect(&params)?, &params)
+        let description = inspect(&params)?;
+        Ok::<_, EngineError>((
+            descriptor(&description, &params)?,
+            description.observable_components(&params)?,
+        ))
     };
     let valid = component("b_hemispheres", 1.into());
-    let bound = descriptor(true, true, valid.clone(), false).unwrap();
+    let (bound, _) = descriptor(true, true, valid.clone(), false).unwrap();
     assert_eq!(bound.components, ["real", "imag", "afb"]);
     assert_eq!(
         bound.scalar_projection,
@@ -420,4 +507,171 @@ fn observable_components_bind_against_the_saved_definition() {
         let error = descriptor(observables, accumulation, component, gaussian).unwrap_err();
         assert!(error.to_string().contains(message), "{error}");
     }
+    // F − B − ⅛·all with a qualified `b_all`, bound to the saved definition's
+    // positions, which prepared samples carry.
+    let ratio = ObservableComponent {
+        bins: vec![
+            (1.into(), 1.0),
+            (0.into(), -1.0),
+            (BinSelector::qualified("b_all", 0), -0.125),
+        ],
+        ..valid.clone()
+    };
+    let (bound, components) = descriptor(true, true, ratio.clone(), false).unwrap();
+    assert_eq!(bound.components, ["real", "imag", "afb"]);
+    let fill = |index, weight| BinContribution {
+        index,
+        weight,
+        entry_count: 1,
+        mitigated_fill_count: 0,
+    };
+    let in_range = |entries| HistogramStatisticsSnapshot {
+        in_range_entry_count: entries,
+        ..Default::default()
+    };
+    let sample = ObservableSample::new(
+        &definition,
+        vec![
+            HistogramSample {
+                observable_index: 0,
+                bins: vec![fill(0, 8.0)],
+                statistics: in_range(1),
+            },
+            HistogramSample {
+                observable_index: 1,
+                bins: vec![fill(0, 3.0), fill(1, 5.0)],
+                statistics: in_range(2),
+            },
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        components[0].1.value(&sample, 2.0).unwrap(),
+        (5.0 - 3.0 - 8.0 / 8.0) / 2.0
+    );
+    for (bin, message) in [
+        (
+            BinSelector::qualified("b_all", 3),
+            "selects bin 3 of 'b_all'",
+        ),
+        (
+            BinSelector::qualified("b_hemispheres", 1),
+            "selects canonical bin 1 of 'b_hemispheres' twice",
+        ),
+        (
+            BinSelector::qualified("b", 0),
+            "names 'b', which is not a configured observable",
+        ),
+    ] {
+        let mut component = ratio.clone();
+        component.bins.push((bin, 1.0));
+        let error = descriptor(true, true, component, false).unwrap_err();
+        assert!(error.to_string().contains(message), "{error}");
+    }
+}
+
+#[test]
+fn descriptors_do_not_depend_on_the_process_wide_default_policy() {
+    use gammalooprs::utils::serde_utils::ShowDefaultsGuard;
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let settings = json!({
+        "quantities":{"b_cos":{"type":"particle","pdgs":[5],"computation":"scalar",
+            "quantity":"CosTheta","beam_pdg":11}},
+        "observables":{"b_hemispheres":{"quantity":"b_cos","phase":"real","x_min":-1.0,
+            "x_max":1.0,"n_bins":2}}
+    });
+    let saved = ObservableBundleDefinition::new(&serde_json::from_value(settings.clone()).unwrap())
+        .unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let mut metadata = fixture_metadata();
+    let integrand = &mut metadata.processes[0].integrands[0];
+    for key in ["quantities", "observables"] {
+        integrand.settings[key] = settings[key].clone();
+    }
+    integrand.observables = Some(ObservableMetadata {
+        definition_id: saved.id(),
+        definition: saved,
+        histograms: BTreeMap::new(),
+    });
+    save(root.path(), metadata);
+    let params = GammaLoopParams {
+        state_folder: root.path().into(),
+        ..Default::default()
+    };
+    let config = crate::EvaluatorConfig::Gammaloop {
+        params: params.clone(),
+    };
+    let description = inspect(&params).unwrap();
+    let definition = &description
+        .integrand
+        .observables
+        .as_ref()
+        .unwrap()
+        .definition;
+    // The schema is sensitive to the policy, so a regression would show. It
+    // spells defaults out, as some cannot be read back when omitted; the
+    // compact metadata, which is never read back, omits them.
+    let with_defaults = {
+        let _defaults = ShowDefaultsGuard::new(true);
+        serde_json::to_value(definition).unwrap()
+    };
+    let schema = gammaboard_gammaloop::metadata::to_value_with_defaults(definition).unwrap();
+    assert_eq!(schema, with_defaults);
+    assert_ne!(
+        schema,
+        gammaboard_gammaloop::metadata::to_value_without_defaults(definition).unwrap()
+    );
+    let expected = config.resolve_descriptor().unwrap();
+    assert_eq!(expected.observable_schema.as_ref(), Some(&schema));
+    let expected_metadata = config.resolve_metadata().unwrap();
+
+    // Describing or saving a state on another thread holds the policy: a
+    // descriptor or metadata built meanwhile waits for it and is unchanged.
+    for show_defaults in [true, false] {
+        let held = Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let _defaults = ShowDefaultsGuard::new(show_defaults);
+                held.wait();
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            });
+            held.wait();
+            assert_eq!(descriptor(&description, &params).unwrap(), expected);
+            assert_eq!(description.metadata(&params), expected_metadata);
+        });
+    }
+
+    // Concurrent descriptors and metadata while other threads toggle the policy.
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut show_defaults = true;
+            while !stop.load(Ordering::Relaxed) {
+                let _defaults = ShowDefaultsGuard::new(show_defaults);
+                show_defaults = !show_defaults;
+                std::thread::yield_now();
+            }
+        });
+        let workers: Vec<_> = (0..4)
+            .map(|_| {
+                scope.spawn(|| {
+                    for _ in 0..50 {
+                        assert_eq!(config.resolve_descriptor().unwrap(), expected);
+                        assert_eq!(
+                            description.descriptor(&params).unwrap().observable_schema,
+                            Some(schema.clone())
+                        );
+                        assert_eq!(config.resolve_metadata().unwrap(), expected_metadata);
+                    }
+                })
+            })
+            .collect();
+        for worker in workers {
+            let result = worker.join();
+            stop.store(true, Ordering::Relaxed);
+            result.unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+    });
 }

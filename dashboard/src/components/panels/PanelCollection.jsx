@@ -7,6 +7,7 @@ import {
   Card,
   CardContent,
   Typography,
+  useTheme,
 } from "@mui/material";
 import { estimatorLabel, formatDecimalSignificant, formatScientific } from "../../utils/formatters";
 import { asArray } from "../../utils/collections";
@@ -50,6 +51,7 @@ import { useHistogramBundles } from "./histogramBundles";
 import {
   baseAxisLabel,
   baseCartesianGrid,
+  BAND_FILL,
   buildBandSegments,
   buildBandSeries,
   buildErrorBarSeries,
@@ -58,6 +60,8 @@ import {
 } from "./chartPrimitives";
 import LazyChart from "./LazyChart";
 import Image2dPanel from "./Image2dPanel";
+import { ValueScaleControls, resolveLinthresh, useValueScale } from "./ValueScaleControls";
+import { symexp, symlog, symlogTicks } from "./symlog";
 
 const buildRenderablePanels = (panelSpecs, panelStates, panelValues) => {
   const stateMap = new Map(asArray(panelStates).map((panel) => [panel.panel_id, panel]));
@@ -172,12 +176,18 @@ const formatTimeseriesXAxisValue = (value, isTimestamp, originMs) => {
   if (!Number.isFinite(numeric)) return "n/a";
   return isTimestamp ? formatElapsedTime(numeric - originMs) : formatAxisValue(numeric);
 };
+// A missing or nonfinite value breaks the line instead of reaching zero.
+const finiteOrNull = (value) => (value != null && Number.isFinite(Number(value)) ? Number(value) : null);
+const lineSample = (point) =>
+  point.raw === undefined
+    ? [Number(point.x), finiteOrNull(point.y)]
+    : [Number(point.x), finiteOrNull(point.y), point.raw];
 const formatActivityPercent = (value) => `${formatDecimalSignificant(value, 3)}%`;
 const buildTimeseriesTooltipFormatter = (isTimestamp, originMs, sources = [], formatValue = formatScientific, target = null) => (params) => {
   const seen = new Set();
   const entries = asArray(params).filter((entry) => {
     // ECharts axis tooltips can include silent custom series (range/error bars).
-    if (entry.seriesType === "custom") return false;
+    if (entry.seriesType === "custom" || entry.seriesId === SIGNED_LOG_GUIDE) return false;
     const key = entry.seriesId ?? entry.seriesName;
     if (seen.has(key)) return false;
     seen.add(key);
@@ -189,7 +199,8 @@ const buildTimeseriesTooltipFormatter = (isTimestamp, originMs, sources = [], fo
     ? `${formatElapsedTime(axisValue - originMs)}<br/>${escapeXml(formatAbsoluteLocalTime(axisValue))}`
     : escapeXml(formatAxisValue(axisValue));
   const lines = entries.map((entry) => {
-    const rawValue = Array.isArray(entry?.value) ? entry.value[1] : entry?.value;
+    // A signed-log sample carries its unscaled value in a third entry.
+    const rawValue = Array.isArray(entry?.value) ? entry.value[2] ?? entry.value[1] : entry?.value;
     const label = `${entry?.marker ?? ""}${escapeXml(entry?.seriesName ?? "")}: ${rawValue != null && Number.isFinite(Number(rawValue)) ? formatValue(Number(rawValue)) : "n/a"}`;
     if (entry.seriesName === "target" && target) {
       return `${label}<br/>target error (1σ): ${formatScientific(target.error)}${target.error > 0
@@ -221,6 +232,72 @@ const sortTimeseriesPoints = (points) =>
     .sort((left, right) => left.x - right.x);
 
 const lineColors = ["#00838f", "#bb3e03", "#0a9396", "#df5353", "#ca6702"];
+// Slices overlay many components, so neighbours need more distinct hues.
+const componentColors = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"];
+
+const SIGNED_LOG_GUIDE = "signed-log-guide";
+const isLineSlice = (panelId) => panelId === "line_components" || panelId === "line_real";
+
+/**
+ * The user's y scale of a line slice. `points` replaces each y by its scaled value
+ * and keeps the original in `raw`.
+ */
+const useLineSliceScale = (panelId, value, onValueChange, curves) => {
+  const settings = useValueScale(panelId, value, onValueChange, { yZoom: FULL_ZOOM });
+  if (!isLineSlice(panelId)) return { controls: null, signed: null };
+  const linthresh =
+    settings.scale === "symlog"
+      ? resolveLinthresh(settings.text, curves.map((points) => points.map((point) => point.y)))
+      : null;
+  return {
+    controls: <ValueScaleControls label="Value scale" settings={settings} linthresh={linthresh} />,
+    signed: linthresh == null ? null : {
+      linthresh,
+      points: (points) => points.map((point) => ({ ...point, y: symlog(point.y, linthresh), raw: finiteOrNull(point.y) })),
+    },
+  };
+};
+
+const signedLogAxis = ({ linthresh }, domain, yZoomRange) => {
+  const visible = visibleXRangeFromZoom(domain, yZoomRange);
+  const customValues = visible ? symlogTicks(visible.min, visible.max, linthresh) : [];
+  return {
+    axisTick: { customValues },
+    axisLabel: {
+      ...baseAxisLabel,
+      customValues,
+      formatter: (tick) => (tick === 0 ? "0" : formatAxisValue(symexp(tick, linthresh))),
+    },
+  };
+};
+
+// Charts merge options, so the linear axis has to withdraw the signed-log ticks.
+const automaticTicks = { axisTick: { customValues: null }, axisLabel: { ...baseAxisLabel, customValues: null } };
+const lineSliceAxis = (panelId, signed, domain, yZoomRange) => {
+  if (signed) return signedLogAxis(signed, domain, yZoomRange);
+  return isLineSlice(panelId) ? automaticTicks : null;
+};
+
+/** Marks zero and shades |y| < linthresh, where the scale is linear. */
+const signedLogGuide = ({ linthresh }, xDomain, color) => {
+  const edge = symlog(linthresh, linthresh);
+  return {
+    id: SIGNED_LOG_GUIDE,
+    type: "line",
+    name: `linear: |y| < ${formatScientific(linthresh, 3)}`,
+    data: xDomain.map((x) => [x, 0]),
+    showSymbol: false,
+    silent: true,
+    z: 1,
+    lineStyle: { width: 1.4, color },
+    itemStyle: { color },
+    markArea: {
+      silent: true,
+      itemStyle: { color: BAND_FILL },
+      data: [[{ yAxis: -edge }, { yAxis: edge }]],
+    },
+  };
+};
 
 const panelColumnSpan = (descriptor) => {
   if (descriptor?.panel_id === "campaign_progress") return "1 / -1";
@@ -295,12 +372,15 @@ const ScalarTimeseriesPanel = ({ title, state, value = undefined, onValueChange 
   const panelId = state?.panel_id || null;
   const isHistoryPanel = useMemo(() => String(panelId || "").includes("_history"), [panelId]);
   const xUnits = state?.x_axis || "numeric";
-  const points = sortTimeseriesPoints(state?.points);
+  const { palette } = useTheme();
+  const sourcePoints = sortTimeseriesPoints(state?.points);
+  const { controls, signed } = useLineSliceScale(panelId, value, onValueChange, [sourcePoints]);
+  const points = signed ? signed.points(sourcePoints) : sourcePoints;
   const estimatorLabel = estimatorCaption(points);
   const meanLabel = estimatorLabel ? `${title} (${estimatorLabel})` : title;
   const errorLabel = estimatorLabel ? `uncertainty (${estimatorLabel})` : "uncertainty";
   const { selected, onLegendChanged } = useTimeseriesLegend(panelId, value, onValueChange);
-  const meanData = points.map((point) => [Number(point?.x), Number(point?.y)]);
+  const meanData = points.map(lineSample);
   const targetValue = Number(state?.target);
   const targetError = Math.max(0, Number(state?.target_error) || 0);
   const hasTargetLine = state?.target != null && Number.isFinite(targetValue);
@@ -315,11 +395,11 @@ const ScalarTimeseriesPanel = ({ title, state, value = undefined, onValueChange 
   const visibleDomain = useMemo(() => fitTimeseriesYDomain(points, visibleXRange, {
     mean: selected[meanLabel || "Value"] !== false,
     uncertainty: selected[errorLabel] !== false,
-    extraValues: hasTargetLine && selected.target !== false ? [targetValue - targetError, targetValue + targetError] : [],
-  }), [hasTargetLine, points, targetValue, targetError, visibleXRange, selected, meanLabel, errorLabel]);
+    extraValues: signed ? [0] : hasTargetLine && selected.target !== false ? [targetValue - targetError, targetValue + targetError] : [],
+  }), [hasTargetLine, points, signed, targetValue, targetError, visibleXRange, selected, meanLabel, errorLabel]);
   const bandSegments = useMemo(() => buildBandSegments(points), [points]);
   const hasUncertaintyBand = isHistoryPanel && bandSegments.length > 0;
-  const showLegend = hasUncertaintyBand || errorBarData.length > 0 || hasTargetLine || estimatorLabel != null;
+  const showLegend = signed != null || hasUncertaintyBand || errorBarData.length > 0 || hasTargetLine || estimatorLabel != null;
   useEffect(() => {
     if (!isHistoryPanel || !tailPinned || typeof onValueChange !== "function" || !panelId) return;
     const normalized = normalizeZoomRange(zoomRange) || FULL_ZOOM;
@@ -382,6 +462,7 @@ const ScalarTimeseriesPanel = ({ title, state, value = undefined, onValueChange 
         min: visibleDomain[0],
         max: visibleDomain[1],
         axisLabel: baseAxisLabel,
+        ...lineSliceAxis(panelId, signed, visibleDomain, yZoomRange),
       },
       tooltip: {
         trigger: "axis",
@@ -390,6 +471,7 @@ const ScalarTimeseriesPanel = ({ title, state, value = undefined, onValueChange 
       },
       dataZoom: buildDataZoom(zoomRange, true, true, yZoomRange, true),
       series: [
+        ...(signed ? [signedLogGuide(signed, xDomain, palette.text.secondary)] : []),
         ...(hasUncertaintyBand
           ? [buildBandSeries({ name: errorLabel, data: bandSegments })]
           : errorBarData.length > 0
@@ -448,6 +530,9 @@ const ScalarTimeseriesPanel = ({ title, state, value = undefined, onValueChange 
       yZoomRange,
       zoomRange,
       selected,
+      panelId,
+      signed,
+      palette,
     ],
   );
   if (points.length === 0) return null;
@@ -455,9 +540,15 @@ const ScalarTimeseriesPanel = ({ title, state, value = undefined, onValueChange 
     <Card variant="outlined">
       <CardContent>
         <PanelHeader title={title}>
+          {controls}
           <FigureExportActions
             baseName={state?.panel_id || title || "scalar_timeseries"}
-            payload={{ panel_id: state?.panel_id ?? null, kind: "scalar_timeseries", state }}
+            payload={{
+              panel_id: state?.panel_id ?? null,
+              kind: "scalar_timeseries",
+              state,
+              ...(signed ? { y_scale: "symlog", linthresh: signed.linthresh } : null),
+            }}
             elementRef={figureRef}
             echartsRef={echartsRef}
             onResetView={
@@ -496,11 +587,19 @@ const MultiTimeseriesPanel = ({ title, state, value = undefined, onValueChange =
   const percentAxis = panelId === "busy_history";
   const isHistoryPanel = useMemo(() => String(panelId || "").includes("_history"), [panelId]);
   const xUnits = state?.x_axis || "numeric";
-  const series = asArray(state?.series).map((item) => ({
+  const { palette } = useTheme();
+  const colors = isLineSlice(panelId) ? componentColors : lineColors;
+  const sourceSeries = asArray(state?.series).map((item) => ({
     ...item,
     label: estimateSeriesLabel(item.label, item.points),
     points: sortTimeseriesPoints(item?.points),
   }));
+  const { controls, signed } = useLineSliceScale(
+    panelId, value, onValueChange, sourceSeries.map((item) => item.points),
+  );
+  const series = signed
+    ? sourceSeries.map((item) => ({ ...item, points: signed.points(item.points) }))
+    : sourceSeries;
   const { selected, onLegendChanged } = useTimeseriesLegend(panelId, value, onValueChange);
   const points = series.flatMap((item) => item.points);
   const xDomain = state?.x_range ?? fitXDomain(points.map((point) => point.x));
@@ -509,7 +608,9 @@ const MultiTimeseriesPanel = ({ title, state, value = undefined, onValueChange =
   const visibleXRange = visibleXRangeFromZoom(xDomain, zoomRange);
   const visibleSeries = series.filter((item) => selected[item.label] !== false);
   // Explicit ranges (e.g. worker utilization at 0–100%) remain fixed.
-  const domain = state?.y_range ?? fitTimeseriesYDomain(visibleSeries.flatMap((item) => item.points), visibleXRange);
+  const domain = state?.y_range ?? fitTimeseriesYDomain(
+    visibleSeries.flatMap((item) => item.points), visibleXRange, { extraValues: signed ? [0] : [] },
+  );
   const tailPinned = readTailPinnedFromPanelValue(value, isHistoryPanel);
   const usesTimestampXAxis = xUnits === "wall_time";
   const xAxisOriginMs = useMemo(() => (usesTimestampXAxis ? Number(xDomain[0]) : 0), [usesTimestampXAxis, xDomain]);
@@ -572,20 +673,21 @@ const MultiTimeseriesPanel = ({ title, state, value = undefined, onValueChange =
         min: domain[0],
         max: domain[1],
         axisLabel: percentAxis ? { ...baseAxisLabel, formatter: formatActivityPercent } : baseAxisLabel,
+        ...lineSliceAxis(panelId, signed, domain, yZoomRange),
       },
       tooltip: {
         trigger: "axis",
         formatter: buildTimeseriesTooltipFormatter(usesTimestampXAxis, xAxisOriginMs, series, percentAxis ? formatActivityPercent : formatScientific),
       },
       dataZoom: buildDataZoom(zoomRange, true, true, yZoomRange, true),
-      series: series.flatMap((item, index) => {
-        const color = item.color || lineColors[index % lineColors.length];
+      series: (signed ? [signedLogGuide(signed, xDomain, palette.text.secondary)] : []).concat(series.flatMap((item, index) => {
+        const color = item.color || colors[index % colors.length];
         const lineSeries = {
           id: item.id,
           type: "line",
           name: item.label,
           data: asArray(item.points).flatMap((point) => {
-            const sample = [Number(point?.x), Number(point?.y)];
+            const sample = lineSample(point);
             return point?.break_before ? [[sample[0], null], sample] : [sample];
           }),
           smooth: Boolean(item?.smooth),
@@ -607,18 +709,24 @@ const MultiTimeseriesPanel = ({ title, state, value = undefined, onValueChange =
         const errorBarData = buildErrorBarData(item.points);
         if (errorBarData.length === 0) return [lineSeries];
         return [buildErrorBarSeries({ name: item.label, data: errorBarData, color }), lineSeries];
-      }),
+      })),
     }),
-    [domain, isHistoryPanel, panelId, percentAxis, series, usesTimestampXAxis, xUnits, xAxisOriginMs, xDomain, yZoomRange, zoomRange, selected],
+    [colors, palette, signed, domain, isHistoryPanel, panelId, percentAxis, series, usesTimestampXAxis, xUnits, xAxisOriginMs, xDomain, yZoomRange, zoomRange, selected],
   );
   if (points.length === 0) return null;
   return (
     <Card variant="outlined">
       <CardContent>
         <PanelHeader title={title}>
+          {controls}
           <FigureExportActions
             baseName={state?.panel_id || title || "multi_timeseries"}
-            payload={{ panel_id: state?.panel_id ?? null, kind: "multi_timeseries", state }}
+            payload={{
+              panel_id: state?.panel_id ?? null,
+              kind: "multi_timeseries",
+              state,
+              ...(signed ? { y_scale: "symlog", linthresh: signed.linthresh } : null),
+            }}
             elementRef={figureRef}
             echartsRef={echartsRef}
             onResetView={

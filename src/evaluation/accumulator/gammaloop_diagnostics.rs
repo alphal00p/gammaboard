@@ -137,6 +137,33 @@ impl From<gammaboard_process::SampleDiagnostics> for GammaLoopDiagnostics {
     }
 }
 
+/// The per-sample wire form of merged diagnostics, such as the views of one
+/// grouped draw; `count_total` then counts the merged evaluations.
+impl From<GammaLoopDiagnostics> for gammaboard_process::SampleDiagnostics {
+    fn from(d: GammaLoopDiagnostics) -> Self {
+        Self {
+            count_total: d.count_total,
+            count_double_precision: d.count_double_precision,
+            count_quad_precision: d.count_quad_precision,
+            count_arb_precision: d.count_arb_precision,
+            count_nan: d.count_nan,
+            count_nan_or_unstable: d.count_nan_or_unstable,
+            count_loop_momenta_escalated: d.count_loop_momenta_escalated,
+            total_generated_events: d.total_generated_events,
+            total_accepted_events: d.total_accepted_events,
+            total_eval_time_ms: d.total_eval_time_ms,
+            total_integrand_eval_time_ms: d.total_integrand_eval_time_ms,
+            total_evaluator_eval_time_ms: d.total_evaluator_eval_time_ms,
+            total_parameterization_time_ms: d.total_parameterization_time_ms,
+            total_event_processing_time_ms: d.total_event_processing_time_ms,
+            total_canonical_sampling_preparation_time_ms: d
+                .total_canonical_sampling_preparation_time_ms,
+            total_canonical_physical_preparation_time_ms: d
+                .total_canonical_physical_preparation_time_ms,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

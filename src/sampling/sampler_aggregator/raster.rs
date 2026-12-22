@@ -728,6 +728,21 @@ fn validate_line_geometry(
     Ok(())
 }
 
+/// Returns the values of a raster of `total` points, given in evaluation order, in
+/// canonical order: increasing line index, or row-major `s * width + t` for planes.
+/// Points without a value yet are `None`.
+pub(crate) fn canonical_raster_values<T: Clone>(
+    evaluated: impl IntoIterator<Item = T>,
+    total: usize,
+) -> Vec<Option<T>> {
+    let stride = coprime_stride(total);
+    let mut canonical = vec![None; total];
+    for (index, value) in evaluated.into_iter().take(total).enumerate() {
+        canonical[permuted_raster_index(index, total, stride)] = Some(value);
+    }
+    canonical
+}
+
 pub(crate) fn permuted_raster_index(index: usize, total_samples: usize, stride: usize) -> usize {
     if total_samples <= 1 {
         return index.min(total_samples.saturating_sub(1));

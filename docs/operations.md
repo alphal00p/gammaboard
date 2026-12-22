@@ -231,6 +231,24 @@ falling back to the first compatible entry. Uncheck the option to export only th
 run's observables. PDF generation shows progress and leaves the dashboard view
 unchanged.
 
+### Signed log scale of slices
+
+`plot_line` curves and `image` heatmaps start on a linear scale. **Signed log**
+shows `sgn(x)·log10(1 + |x|/linthresh)`, which is linear around zero and adds one
+unit per decade beyond `linthresh`. Large terms of opposite sign and their small
+difference then share one plot. Axis and legend labels, tooltips and exported data
+keep the original values.
+
+**Linear below** sets `linthresh`. Left empty, it is the power of ten below 95% of
+each curve's nonzero magnitudes, taken from the smallest curve and at most ten
+decades below the largest value. Set it explicitly to compare image components:
+each image otherwise derives its own from the selected component.
+
+Lines mark zero and shade `|y| < linthresh`. Image colours are blue below zero and
+red above, darker with size. Their step at zero keeps a sign change visible however
+small the values are, and only exact zeros are light grey. Missing or nonfinite
+pixels stay magenta, and missing line points leave a gap.
+
 ## Stratum plots and PDF inspection
 
 **Stratum output** shows allocation and hit-rate histories during training. Frozen
@@ -461,6 +479,35 @@ external artifacts required by saved stages and backups, even after receiving a
 commit notification. The [recovery contract](execution-model.md#tasks-checkpoints-and-failures)
 defines ordering, replay, notification retries and artifact responsibilities.
 
+## Arithmetic preflight
+
+Before registering, each `gammaboard node run` process checks binary64
+division, square root, multiplication and fused multiply-add. It repeats
+operations that have produced silent errors on a cluster worker. It also
+checks thousands of exact identities against integer calculations. The
+checks use normal operands and assume round-to-nearest arithmetic.
+
+On the first mismatch the process exits before it connects to the database.
+The error identifies the worker, operation, operands and expected and actual
+results as raw bits. The check runs once and adds no work per sample.
+
+If a worker fails this check, exclude the affected placement from new work
+and report it to the cluster operator. Check earlier results separately.
+In a [hybrid Slurm allocation](hybrid-slurm.md) a failed worker can end
+the allocation.
+
+A pass covers only the operations and CPU used during startup. Threads and
+child processes may run on other CPUs later. Vector instructions, GPUs,
+intermittent faults and prior evaluations require separate checks.
+
+The module needs only the Rust standard library. To test a specific allocated
+slot, run the following under the same CPU affinity as the worker.
+
+```sh
+rustc --edition 2024 -O --test src/cli/node/binary64_preflight.rs -o binary64-check
+./binary64-check --exact tests::native_arithmetic_passes --test-threads=1
+```
+
 ## Troubleshooting
 
 | Symptom | Check |
@@ -470,6 +517,7 @@ defines ordering, replay, notification retries and artifact responsibilities.
 | No workers start | Launch-request errors, capacity, and external launcher availability |
 | Run stops progressing | Task errors, worker leases, oldest unfinished batch, and database latency |
 | Worker/task failure | Dashboard Logs, then local worker or Slurm stderr |
+| Worker exits with `binary64 arithmetic preflight failed` | Exclude the affected host and follow the [arithmetic preflight](#arithmetic-preflight) instructions |
 | Growing database | Performance-history volume, payload size, and retention needs |
 
 Use `gb logs --service server`, `gb logs --service db`, or `gb logs --worker NAME`.

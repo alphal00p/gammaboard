@@ -119,3 +119,100 @@ def test_sparse_observable_requests_forward_outer_weights_once(monkeypatch):
     bad = np.array([0.1, 0.2, 0.3, -2.0, np.nan, 3.0], dtype="<f8").tobytes()
     with pytest.raises(ValueError, match="non-finite observable weight"):
         worker.handle("evaluate", params, bad)
+
+
+def test_input_weights_opt_in_reaches_every_request_and_legacy_requests_are_unchanged(
+    monkeypatch,
+):
+    from gammaboard_process import ObservableContribution
+
+    seen = []
+
+    class Weighted(Evaluator):
+        input_weights = True
+
+        def __init__(self, *, domain):
+            self.domain = domain or RectangularDomain((), 1)
+
+        def descriptor(self):
+            return EvaluatorDescriptor(self.domain, ["real", "imag"], observables=True)
+
+        def evaluate(self, discrete, continuous, request):
+            seen.append(request.weights.copy())
+            request.weights[:] = 99.0  # callback-owned, independent of later requests
+            n = len(continuous)
+            return EvaluationBatch(
+                {"real": continuous[:, 0], "imag": -continuous[:, 0]},
+                observable_samples=[ObservableContribution({"version": 1}, b"s")] * n
+                if request.observables
+                else None,
+            )
+
+    monkeypatch.setattr(runners, "ProtocolIo", lambda: None)
+    worker = runners._EvaluatorWorker(Weighted)
+    init = {"protocol": PROTOCOL, "role": "evaluator", "args": {}}
+    assert worker.handle("initialize", init)["input_weights"] is True
+    xs = [0.125, 0.25, 0.375, 0.5]
+    weights = [0.1 + 0.2, -0.0, 5e-324, -1.25e-3]
+    payload = np.array(xs + weights, dtype="<f8").tobytes()
+    values = {
+        "nr_samples": 4,
+        "input_weights": True,
+        "outputs": {"components": ["real", "imag"]},
+    }
+    observables = values | {"outputs": {"components": ["real"], "observables": True}}
+    for params in (values, observables):
+        for _ in range(2):  # repeated requests, values returned unweighted
+            reply = worker.handle("evaluate", params, payload)
+            if not params["outputs"].get("observables"):
+                rows = struct.unpack("<8d", reply["__binary__"])
+                assert list(rows[0::2]) == xs
+            assert [w.hex() for w in seen.pop()] == [w.hex() for w in weights]
+    empty = worker.handle("evaluate", values | {"nr_samples": 0}, b"")
+    assert empty["__binary__"] == b"" and seen.pop().shape == (0,)
+    coordinates = payload[:32]
+    nan = np.array(xs[:3] + weights[:3] + [np.nan], dtype="<f8").tobytes()
+    inf = np.array([0.5, np.inf], dtype="<f8").tobytes()
+    unflagged = {k: v for k, v in values.items() if k != "input_weights"}
+    for params, binary, message in [
+        (unflagged, coordinates, "missing input weights"),
+        (values | {"input_weights": False}, coordinates, "missing input weights"),
+        (unflagged | {"observable_weights": True}, payload, "missing input weights"),
+        (
+            values | {"observable_weights": True},
+            payload,
+            "unexpected observable weights",
+        ),
+        (values | {"input_weights": 1}, payload, "unexpected input weights"),
+        (values | {"input_weights": "true"}, payload, "unexpected input weights"),
+        (values, coordinates, "invalid evaluator input length"),  # missing block
+        (values, payload[:-8], "invalid evaluator input length"),
+        (values, payload + b"\0" * 8, "invalid evaluator input length"),
+        (values | {"nr_samples": 1}, b"", "truncated input weights"),
+        (values, nan, "non-finite input weight"),
+        (values | {"nr_samples": 1}, inf, "non-finite input weight"),
+    ]:
+        with pytest.raises(ValueError, match=message):
+            worker.handle("evaluate", params, binary)
+    assert not seen
+    worker.handle("evaluate", values, payload)  # recovers after rejected requests
+    assert [w.hex() for w in seen.pop()] == [w.hex() for w in weights]
+
+    for capability in (1, "true", None):
+        bad = type("Bad", (Weighted,), {"input_weights": capability})
+        with pytest.raises(TypeError, match="input_weights must be a boolean"):
+            runners._EvaluatorWorker(bad).handle("initialize", init)
+
+    # Without the opt-in nothing is advertised and the legacy layout is required.
+    legacy = runners._EvaluatorWorker(Selected)
+    assert "input_weights" not in legacy.handle("initialize", init)
+    plain = {"nr_samples": 1, "outputs": {"components": ["real"]}}
+    assert legacy.handle("evaluate", plain, payload[:8])["__binary__"] == payload[:8]
+    for params, binary in [
+        (plain | {"input_weights": True}, payload[:8] + payload[32:40]),
+        (plain | {"input_weights": True}, payload[:8]),
+        (plain | {"nr_samples": 0, "input_weights": True}, b""),
+        (plain | {"observable_weights": True}, payload[:8] + payload[32:40]),
+    ]:
+        with pytest.raises(ValueError, match="unexpected (input|observable) weights"):
+            legacy.handle("evaluate", params, binary)
