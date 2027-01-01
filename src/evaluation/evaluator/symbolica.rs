@@ -410,6 +410,21 @@ impl Evaluator for SymbolicaEngine {
         )
     }
 
+    /// `value` of a single expression is its real part, and an error unless the imaginary
+    /// one vanishes. Named expressions are independent of each other.
+    fn verification_components(&self) -> Vec<String> {
+        match self.vector_components {
+            None => vec!["real".into(), "imag".into()],
+            Some(_) => self.descriptor().components,
+        }
+    }
+
+    /// A single expression has one complex value, although its descriptor declares no
+    /// projection. Named expressions may be called `real` and `imag` without being its parts.
+    fn has_complex_output(&self) -> bool {
+        self.vector_components.is_none()
+    }
+
     fn evaluate(
         &mut self,
         batch: &Batch,

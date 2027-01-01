@@ -132,6 +132,11 @@ impl Evaluator for GammaLoopEvaluator {
     fn metadata(&self) -> JsonValue {
         self.inner.metadata().clone()
     }
+    /// `real` and `imag` are the parts of one integrand, also if the training projection
+    /// selects another component.
+    fn has_complex_output(&self) -> bool {
+        true
+    }
     fn evaluate(
         &mut self,
         batch: &Batch,

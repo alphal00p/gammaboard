@@ -61,6 +61,8 @@ impl CallSite {
 
 /// `EvaluatorConfig::build`, which loads compiled integrand libraries.
 pub(crate) static EVALUATOR_BUILD: CallSite = CallSite::new("evaluator build");
+/// `Evaluator::verify_startup`, which evaluates and may load further libraries.
+pub(crate) static EVALUATOR_STARTUP_CHECK: CallSite = CallSite::new("evaluator startup check");
 
 /// Restores the floating-point control state on drop, including during unwinding.
 /// Sticky exception status flags are left as they are.

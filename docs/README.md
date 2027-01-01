@@ -9,6 +9,7 @@
 | Define runs, tasks, tuning and campaigns | [Configuration reference](config.md) |
 | Use the dashboard, inspect results and recover work | [Operations](operations.md) |
 | Understand strata, weights and uncertainties | [Stratification](stratification.md) |
+| Remove rotations or an overall scale from momentum integrals | [Symmetry quotients](symmetry-quotient.md) |
 | Check supported formats and upgrade components | [Compatibility](compatibility.md) |
 | Measure throughput, protocol overhead and dashboard loading | [Benchmarking](benchmarking.md) |
 
