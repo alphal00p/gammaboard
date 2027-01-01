@@ -271,7 +271,7 @@ pub(super) fn evaluate_batch<T: Evaluator + ?Sized>(
 }
 
 #[cfg(feature = "symbolica")]
-fn rescale_bundle(
+pub(super) fn rescale_bundle(
     bundle: &mut crate::evaluation::observables::ObservableSnapshotBundle,
     factor: f64,
 ) -> Result<(), EngineError> {

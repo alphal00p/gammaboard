@@ -28,6 +28,7 @@ include = [
     "/benchmarks/gammaloop_transport/**",
     "/benchmarks/synthetic/**",
     "/tests/fixtures/json_worker.py",
+    "/tests/fixtures/momentum_evaluator.py",
     "/migrations/**",
     "/resources/templates/**",
     "/ops/slurm/examples/cpu-workers.toml",
@@ -37,6 +38,7 @@ include = [
     "/build.rs",
     "/README.md",
     "/CHANGELOG.md",
+    "/docs/symmetry-quotient.md",
     "/LICENSE",
 ]
 

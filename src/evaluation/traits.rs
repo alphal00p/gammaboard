@@ -121,6 +121,30 @@ pub trait Evaluator: Send {
         json!({})
     }
 
+    /// The components that determine all others, which startup checks compare. Only an
+    /// evaluator with aliases that are not valid for every value overrides this.
+    fn verification_components(&self) -> Vec<String> {
+        self.descriptor().components
+    }
+
+    /// Whether `"real"` and `"imag"` are the two parts of one complex output, so that
+    /// rounding noise in one part scales with the complex modulus, rather than independent
+    /// named components. A projection that selects one named component says nothing about
+    /// the others, so an evaluator that offers it beside a complex output overrides this.
+    fn has_complex_output(&self) -> bool {
+        self.descriptor()
+            .scalar_projection
+            .is_some_and(|projection| projection.component().is_none())
+    }
+
+    /// Checks made once, before the first evaluation, that evaluate the evaluator
+    /// itself. A build runs them after it has restored the floating-point environment,
+    /// which loading native code may change, and discards the evaluator if they fail.
+    /// A wrapper also runs those of the evaluator it wraps.
+    fn verify_startup(&mut self) -> Result<(), EngineError> {
+        Ok(())
+    }
+
     /// The single implementation hook. Components are descriptor names; callers
     /// use evaluate_requested for configuration-level scalar projections.
     fn evaluate(

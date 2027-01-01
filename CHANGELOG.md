@@ -2,6 +2,13 @@
 
 ## Unreleased — FeynKit observable protocol 5 (fresh deployment)
 
+- New evaluator `symmetry_quotient`: wraps any evaluator of `L` three-momenta and
+  integrates common rotations (`so2` about an axis, or `so3`) and, for integrands
+  homogeneous of degree `−3L`, the overall scale analytically. The sampler sees up to
+  four fewer continuous coordinates. Every build of the evaluator tests the symmetry of
+  all components and histograms on every discrete branch, between points of its own chart
+  and others on their orbits, and fails if it does not hold or cannot be decided. See
+  [the guide](docs/symmetry-quotient.md).
 - Process evaluators return samples only as binary rows. The selected-output contract
   is now `gammaboard-evaluation-v4`: `initialize` no longer lists
   `evaluation_encodings`, `evaluate` takes no `encoding`, and the result is the binary

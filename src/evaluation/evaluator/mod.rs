@@ -9,6 +9,7 @@ pub(crate) mod process;
 #[cfg(feature = "symbolica")]
 mod symbolica;
 mod symbolica_config;
+mod symmetry_quotient;
 pub(crate) mod unit;
 pub(crate) mod validation_cache;
 
@@ -20,10 +21,15 @@ use self::gammaloop::GammaLoopEvaluator;
 use self::process::ProcessEvaluator;
 #[cfg(feature = "symbolica")]
 use self::symbolica::SymbolicaEngine;
+use self::symmetry_quotient::SymmetryQuotientEvaluator;
 use self::unit::UnitEvaluator;
 pub use gammaloop::GammaLoopParams;
 pub use process::ProcessEvaluatorParams;
 pub use symbolica_config::SymbolicaParams;
+pub use symmetry_quotient::{
+    NamedAxis, SymmetryAxis, SymmetryMode, SymmetryQuotientParams, SymmetrySphereMap,
+    SymmetryVerificationConfig,
+};
 pub use unit::{UnitEvaluatorParams, UnitObservablesParams};
 
 /// Side effects of building an evaluator; see [`EvaluatorConfig::build_with_report`].
@@ -51,6 +57,31 @@ fn log_state_warnings_once(warnings: &[String]) {
     }
 }
 
+/// Runs `build` under one observation of the floating-point environment and, after it has
+/// been restored, the startup checks. `assess` turns what the build changed into warnings.
+fn build_and_verify(
+    build: impl FnOnce() -> Result<Box<dyn Evaluator>, EngineError>,
+    assess: impl FnOnce(Option<&crate::utils::float_env::FpControlChange>) -> Vec<String>,
+) -> (Result<Box<dyn Evaluator>, EngineError>, BuildReport) {
+    use crate::utils::float_env;
+    let (built, build_change) = float_env::observe(&float_env::EVALUATOR_BUILD, build);
+    let warnings = assess(build_change.as_ref());
+    log_state_warnings_once(&warnings);
+    let (verified, check_change) = float_env::observe(&float_env::EVALUATOR_STARTUP_CHECK, || {
+        built.and_then(|mut evaluator| {
+            evaluator.verify_startup()?;
+            Ok(evaluator)
+        })
+    });
+    (
+        verified,
+        BuildReport {
+            float_environment_change: build_change.or(check_change),
+            warnings,
+        },
+    )
+}
+
 impl EvaluatorConfig {
     pub fn kind_str(&self) -> &'static str {
         match self {
@@ -58,6 +89,16 @@ impl EvaluatorConfig {
             Self::Unit { .. } => "unit",
             Self::Symbolica { .. } => "symbolica",
             Self::ProcessEvaluator { .. } => "process_evaluator",
+            Self::SymmetryQuotient { .. } => "symmetry_quotient",
+        }
+    }
+
+    /// Whether [`Self::discover`] caches a process probe within this configuration.
+    pub fn needs_discovery(&self) -> bool {
+        match self {
+            Self::ProcessEvaluator { .. } => true,
+            Self::SymmetryQuotient { params } => params.child().needs_discovery(),
+            Self::Gammaloop { .. } | Self::Unit { .. } | Self::Symbolica { .. } => false,
         }
     }
 
@@ -70,31 +111,22 @@ impl EvaluatorConfig {
     /// Build, restoring the thread's floating-point environment, and report what
     /// native code changed together with warnings about the physics state's
     /// compiler provenance. Each distinct warning is also logged once per process.
+    /// The evaluator's own [startup checks](Evaluator::verify_startup) run in the
+    /// restored environment, and fail the build.
     pub fn build_with_report(&self) -> (Result<Box<dyn Evaluator>, EngineError>, BuildReport) {
-        use crate::utils::float_env;
-        let (built, change) =
-            float_env::observe(&float_env::EVALUATOR_BUILD, || self.build_native());
-        let warnings = self.state_warnings(change.as_ref());
-        log_state_warnings_once(&warnings);
-        (
-            built,
-            BuildReport {
-                float_environment_change: change,
-                warnings,
-            },
-        )
+        build_and_verify(|| self.build_native(), |change| self.state_warnings(change))
     }
 
-    /// Warnings about a GammaLoop state whose libraries change, or may change, the
-    /// floating-point environment. `build_change` is what building this
-    /// configuration did; without it only recorded provenance is assessed.
+    /// Warnings about a GammaLoop state, also as the child of a wrapper, whose libraries
+    /// change, or may change, the floating-point environment. `build_change` is what
+    /// building this configuration did; without it only recorded provenance is assessed.
     /// Reads metadata only; no library is loaded.
     pub fn state_warnings(
         &self,
         build_change: Option<&crate::utils::float_env::FpControlChange>,
     ) -> Vec<String> {
         #[cfg(feature = "gammaloop")]
-        if let Self::Gammaloop { params } = self {
+        if let Some(params) = self.gammaloop_params() {
             use crate::evaluation::gammaloop_provenance as provenance;
             // Failures to describe the state are reported by the build or validation itself.
             let Ok(description) = gammaloop_metadata::inspect(params) else {
@@ -110,6 +142,32 @@ impl EvaluatorConfig {
         Vec::new()
     }
 
+    /// The native GammaLoop configuration this evaluates, directly or as the child of a
+    /// wrapper.
+    pub fn gammaloop_params(&self) -> Option<&GammaLoopParams> {
+        match self {
+            Self::Gammaloop { params } => Some(params),
+            Self::SymmetryQuotient { params } => params.child().gammaloop_params(),
+            Self::Unit { .. } | Self::Symbolica { .. } | Self::ProcessEvaluator { .. } => None,
+        }
+    }
+
+    /// Points the native GammaLoop configuration, direct or the child of a wrapper, at
+    /// `folder`. Returns whether there is one.
+    pub fn set_gammaloop_state_folder(&mut self, folder: std::path::PathBuf) -> bool {
+        match self {
+            Self::Gammaloop { params } => {
+                params.state_folder = folder;
+                true
+            }
+            Self::SymmetryQuotient { params } => params.set_gammaloop_state_folder(folder),
+            Self::Unit { .. } | Self::Symbolica { .. } | Self::ProcessEvaluator { .. } => false,
+        }
+    }
+
+    /// Build without observing the floating-point environment. Only
+    /// [`Self::build_with_report`] and a wrapper building its child call this, so one
+    /// observation covers the whole tree and reports what its native code changed.
     fn build_native(&self) -> Result<Box<dyn Evaluator>, EngineError> {
         // `FpControlGuard` restores only x86-64's MXCSR. Elsewhere a loaded library
         // could leave flush-to-zero set (FPCR.FZ on aarch64) and break histogram
@@ -138,6 +196,9 @@ impl EvaluatorConfig {
             Self::ProcessEvaluator { params } => {
                 Ok(Box::new(ProcessEvaluator::from_params(params.clone())?))
             }
+            Self::SymmetryQuotient { params } => {
+                Ok(Box::new(SymmetryQuotientEvaluator::new(params)?))
+            }
         }
     }
 
@@ -163,15 +224,16 @@ impl EvaluatorConfig {
                 .clone()
                 .map(Ok)
                 .unwrap_or_else(|| params.resolve_descriptor().map(|d| d.domain)),
+            Self::SymmetryQuotient { params } => params.domain(&params.child().resolve_domain()?),
         }
     }
 
     /// Why building this configuration needs a fresh process, if it does: a
-    /// GammaLoop state cannot share a process with another one, whose symbols
-    /// may collide with its own. Reads metadata only.
+    /// GammaLoop state, also as the child of a wrapper, cannot share a process with
+    /// another one, whose symbols may collide with its own. Reads metadata only.
     pub fn process_restart_reason(&self) -> Result<Option<String>, EngineError> {
         #[cfg(feature = "gammaloop")]
-        if let Self::Gammaloop { params } = self {
+        if let Some(params) = self.gammaloop_params() {
             return GammaLoopEvaluator::process_restart_reason(params);
         }
         Ok(None)
@@ -182,6 +244,10 @@ impl EvaluatorConfig {
         if let Self::Gammaloop { params } = self {
             return Ok(gammaloop_metadata::inspect(params)?.metadata(params));
         }
+        // A GammaLoop child is inspected, not loaded and evaluated.
+        if let Self::SymmetryQuotient { params } = self {
+            return Ok(params.metadata(params.child().resolve_metadata()?));
+        }
         Ok(self.build()?.metadata())
     }
 
@@ -190,14 +256,18 @@ impl EvaluatorConfig {
         if let Self::Gammaloop { params } = self {
             return gammaloop_metadata::descriptor(&*gammaloop_metadata::inspect(params)?, params);
         }
-        if let Self::ProcessEvaluator { params } = self {
-            return params.resolve_descriptor();
+        match self {
+            Self::ProcessEvaluator { params } => params.resolve_descriptor(),
+            Self::SymmetryQuotient { params } => {
+                params.descriptor(params.child().resolve_descriptor()?)
+            }
+            _ => self.descriptor_for_domain(self.resolve_domain()?),
         }
-        self.descriptor_for_domain(self.resolve_domain()?)
     }
 
     /// The descriptor known without spawning a process: GammaLoop reads its
-    /// saved metadata, and a process evaluator needs a discovered descriptor.
+    /// saved metadata, and a process evaluator needs a discovered descriptor. A
+    /// wrapper adapts its child's descriptor, if that is known.
     pub fn declared_descriptor(
         &self,
         domain: &Domain,
@@ -207,6 +277,11 @@ impl EvaluatorConfig {
             Self::ProcessEvaluator { params } => params.resolve_descriptor().map(Some),
             #[cfg(feature = "gammaloop")]
             Self::Gammaloop { .. } => self.resolve_descriptor().map(Some),
+            Self::SymmetryQuotient { params } => params
+                .child()
+                .declared_descriptor(&params.child_domain(domain)?)?
+                .map(|child| params.descriptor(child))
+                .transpose(),
             _ => self.descriptor_for_domain(domain.clone()).map(Some),
         }
     }
@@ -247,11 +322,20 @@ impl EvaluatorConfig {
                 },
             ),
             Self::ProcessEvaluator { params } => return params.resolve_descriptor(),
+            Self::SymmetryQuotient { params } => {
+                let child = params
+                    .child()
+                    .descriptor_for_domain(params.child_domain(&domain)?)?;
+                return params.descriptor(child);
+            }
         };
         d.validate().map_err(EngineError::build)?;
         Ok(d)
     }
     pub fn discover(&mut self) -> Result<crate::EvaluatorDescriptor, EngineError> {
+        if let Self::SymmetryQuotient { params } = self {
+            return params.discover();
+        }
         let descriptor = self.resolve_descriptor()?;
         if let Self::ProcessEvaluator { params } = self {
             // Cache discovery so tasks do not spawn repeated metadata probes.

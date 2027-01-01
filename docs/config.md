@@ -53,6 +53,7 @@ and target bands in the dashboard.
 | `symbolica` evaluator | `args`, tagged `source` with expression/constants or compiled-library settings |
 | `gammaloop` evaluator | `state_folder`, integrand selection; dimensions inferred from state |
 | `process_evaluator` | `command`, `args`, optional `cwd`/`descriptor`; [process guide](../process_api/README.md) |
+| `symmetry_quotient` evaluator | `child`, `symmetry`, `axis`, `projective_scale`, `radial_scale`, `sphere_map`, `verify`; [guide](symmetry-quotient.md) |
 | `naive_monte_carlo` sampler | Optional `seed` |
 | `havana_training` sampler | `seed`, `bins`, `samples_for_update`, `initial_training_rate`, `final_training_rate` |
 | `havana_inference` sampler | Trained source and optional `seed` |
@@ -116,6 +117,44 @@ against the state's observables when the run is configured. Tasks keep the compo
 written, so the dashboard shows the labels; evaluator workers bind them to canonical indices
 when they load the state. `reference_gaussian` forbids native observables and so cannot
 use them.
+
+#### Symmetry quotients
+
+`symmetry_quotient` wraps an evaluator of `L` three-momenta whose integrand is invariant
+under rotations of all of them, or homogeneous of degree `−3L`, and integrates those
+directions analytically:
+
+```toml
+[evaluator]
+kind = "symmetry_quotient"
+symmetry = "so3"          # "none" (default), "so2" with an `axis`, or "so3"
+projective_scale = false  # true for integrands homogeneous of degree −3L
+radial_scale = 50.0       # default 1.0
+
+[evaluator.child]
+kind = "gammaloop"
+state_folder = "states/example"
+momentum_space = true     # required for a GammaLoop child
+```
+
+The sampler sees `3L − 1` coordinates for `so2` and `3L − 3` for `so3` (one for `L = 1`),
+and one fewer with `projective_scale`. Every evaluator build tests the symmetry of all
+components and histograms at random momenta and fails if it does not hold, or if the
+probes cannot decide. The table `verify` configures this check:
+
+| `verify` field | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | `true` | Run the check |
+| `samples` | `3` | Random momenta to compare; every discrete branch gets at least one |
+| `max_branches` | `64` | Reject a child with more discrete branches |
+| `allow_partial_branches` | `false` | Accept untested branches and probe `samples` momenta only |
+| `rtol` | `1e-8` | Relative tolerance |
+| `atol` | `0.0` | Absolute tolerance; must be below a thousandth of the largest probed value |
+| `allow_zero_probes` | `false` | Accept discrete branches, and histograms on them, that are zero at every probe |
+| `seed` | fixed | Selects the momenta |
+
+See [integrating modulo rotations and scale](symmetry-quotient.md) for the coordinates, the
+check and its limits, and the treatment of observables.
 
 #### `gammaloop` and `vector` tasks
 

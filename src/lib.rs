@@ -75,8 +75,9 @@ pub use evaluation::{
     EvaluatorBatch, EvaluatorDescriptor, FullAccumulatorProgress, FullVectorAccumulatorState,
     GammaLoopAccumulatorDigest, GammaLoopAccumulatorState, IngestScalar, IngestVector,
     Materializer, NamedScalarAccumulator, ObservableTrainingProjection, Point, SampleEvaluation,
-    SampleOutput, ScalarAccumulatorState, VectorAccumulatorState, WeightFactor, evaluate_requested,
-    extract_accumulator_metric, extract_accumulator_metric_with_runtime,
+    SampleOutput, ScalarAccumulatorState, SymmetryAxis, SymmetryMode, SymmetryQuotientParams,
+    SymmetrySphereMap, SymmetryVerificationConfig, VectorAccumulatorState, WeightFactor,
+    evaluate_requested, extract_accumulator_metric, extract_accumulator_metric_with_runtime,
 };
 pub use gammaboard_process::{DiscreteAxisRole, Domain, DomainBranch};
 pub use sampling::{
